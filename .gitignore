@@ -12,3 +12,6 @@ Package.resolved
 
 # macOS
 .DS_Store
+
+# xcodegen が project.yml から生成する
+SoundWalk/Info.plist
