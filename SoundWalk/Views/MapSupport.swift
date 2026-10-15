@@ -6,6 +6,7 @@ import SwiftUI
 /// マップに描く1曲分のデータ。TrackPlayRecord のJSONを毎フレームデコードしないようにまとめて持つ
 struct PlayOverlay: Identifiable, Equatable {
     let id: UUID
+    let trackID: String
     let title: String
     let artist: String
     let artworkURL: URL?
@@ -19,6 +20,7 @@ struct PlayOverlay: Identifiable, Equatable {
     init?(record: TrackPlayRecord, color: Color) {
         guard let route = record.route, !route.segments.isEmpty else { return nil }
         id = record.playID
+        trackID = record.trackID
         title = record.title
         artist = record.artist
         artworkURL = record.artworkURL

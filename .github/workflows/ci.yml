@@ -20,7 +20,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: swift test
         working-directory: Packages/SoundWalkCore
         run: |
@@ -30,9 +30,9 @@ jobs:
           # 結果をアノテーションに出す（ログを開かなくても API から読めるように）
           summary=$(grep -E "Executed [0-9]+ tests?, with [0-9]+ failures?" ../../core-test.log | tail -1 || true)
           echo "::notice title=Core tests::${summary:-no XCTest summary found} (exit ${status})"
-          grep -E "error:|failed \(" ../../core-test.log | head -10 | while IFS= read -r line; do
+          { grep -E "error:|failed \(" ../../core-test.log || true; } | head -10 | while IFS= read -r line; do
             echo "::error title=Core test failure::${line}"
-          done
+          done || true
           exit $status
       - name: Upload log
         if: always()
@@ -46,7 +46,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Generate project
@@ -64,15 +64,15 @@ jobs:
             > app-build.log 2>&1 || status=$?
           grep -E "\*\* BUILD (SUCCEEDED|FAILED) \*\*" app-build.log || true
           # 重複を除いた警告とエラーをアノテーションに出す
-          grep -E "^/.*: error: " app-build.log | sed 's|^.*/SoundWalk/||' | sort -u | head -20 | while IFS= read -r line; do
+          { grep -E "^/.*: error: " app-build.log || true; } | sed 's|^.*/SoundWalk/||' | sort -u | head -20 | while IFS= read -r line; do
             echo "::error title=Build error::${line}"
-          done
-          warnings=$(grep -E "^/.*: warning: " app-build.log | sed 's|^.*/SoundWalk/||' | sort -u || true)
+          done || true
+          warnings=$({ grep -E "^/.*: warning: " app-build.log || true; } | sed 's|^.*/SoundWalk/||' | sort -u)
           count=$(printf '%s' "$warnings" | grep -c . || true)
           echo "::notice title=Build result::exit ${status}, ${count} unique warnings"
           printf '%s\n' "$warnings" | head -40 | while IFS= read -r line; do
-            [ -n "$line" ] && echo "::notice title=Build warning::${line}"
-          done
+            if [ -n "$line" ]; then echo "::notice title=Build warning::${line}"; fi
+          done || true
           exit $status
       - name: Upload log
         if: always()

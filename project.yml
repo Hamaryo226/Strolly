@@ -35,6 +35,8 @@ targets:
         NSLocationTemporaryUsageDescriptionDictionary:
           RouteRecording: 曲ごとのルートを正確に記録するため、記録中は正確な位置情報を使います。
         UIBackgroundModes: [location]
+        # Spotifyアプリが入っているかの確認（LISTEN ON SPOTIFY / GET SPOTIFY FREE の出し分け）
+        LSApplicationQueriesSchemes: [spotify]
     scheme: {}
 
 # Spotify の Client ID はビルド設定ではなく、各ユーザーがアプリの初回設定で入力する

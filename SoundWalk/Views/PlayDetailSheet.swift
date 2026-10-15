@@ -43,17 +43,23 @@ struct PlayDetailSheet: View {
                     .overlay(Image(systemName: "music.note").foregroundStyle(overlay.color))
             }
             .frame(width: 52, height: 52)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .clipShape(RoundedRectangle(cornerRadius: SpotifyBrand.artworkCornerRadius))
 
             VStack(alignment: .leading, spacing: 2) {
+                // 省略表示しても長押しで全文を確認できるようにする（ガイドライン）
                 Text(overlay.title).font(.headline).lineLimit(1)
+                    .contextMenu { Text(overlay.title) }
                 Text(overlay.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    .contextMenu { Text(overlay.artist) }
             }
             Spacer(minLength: 0)
-            roadMatchBadge
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .labelStyle(.titleAndIcon)
+            VStack(alignment: .trailing, spacing: 6) {
+                SpotifyTrackLink(trackID: overlay.trackID)
+                roadMatchBadge
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .labelStyle(.titleAndIcon)
+            }
         }
     }
 

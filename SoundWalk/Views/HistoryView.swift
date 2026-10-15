@@ -28,12 +28,18 @@ struct HistoryView: View {
                 Text("GPSの揺れでずれたルートを、地図の道に沿うように直します。補正のため、ルートの区切りになる地点の座標をAppleの地図サービスに送ります。オフにするとGPSのままのルートに戻ります。")
             }
 
-            Section("再生履歴") {
+            Section {
                 if plays.isEmpty {
                     Text("まだ記録がありません").foregroundStyle(.secondary)
                 }
                 ForEach(plays) { play in
                     PlayRow(play: play)
+                }
+            } header: {
+                HStack {
+                    Text("再生履歴")
+                    Spacer()
+                    SpotifyMark(size: 21)
                 }
             }
 
@@ -66,6 +72,12 @@ private struct PlayRow: View {
             }
             .font(.caption)
             .foregroundStyle(.secondary)
+        }
+        .contextMenu {
+            // メタデータからSpotifyの該当の曲へのリンク（ガイドライン）
+            if let url = SpotifyBrand.trackURL(trackID: play.trackID) {
+                Link(destination: url) { Label("LISTEN ON SPOTIFY", systemImage: "arrow.up.right") }
+            }
         }
     }
 

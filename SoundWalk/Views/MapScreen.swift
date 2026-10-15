@@ -227,6 +227,8 @@ struct MapScreen: View {
                             .font(.subheadline.weight(.medium))
                             .lineLimit(1)
                     }
+                    Spacer(minLength: 8)
+                    SpotifyMark(size: 21)
                 } else {
                     Image(systemName: "music.note")
                     Text("再生を待っています…").font(.subheadline)
