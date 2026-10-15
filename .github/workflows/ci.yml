@@ -10,6 +10,10 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: bash --noprofile --norc -eo pipefail {0}
+
 jobs:
   core-tests:
     name: SoundWalkCore tests
@@ -17,14 +21,19 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Show toolchain
-        run: |
-          sw_vers
-          xcodebuild -version
-          swift --version
       - name: swift test
         working-directory: Packages/SoundWalkCore
-        run: swift test 2>&1 | tee ../../core-test.log
+        run: |
+          echo "::notice title=Toolchain::$(swift --version 2>&1 | head -1)"
+          status=0
+          swift test 2>&1 | tee ../../core-test.log || status=$?
+          # 結果をアノテーションに出す（ログを開かなくても API から読めるように）
+          summary=$(grep -E "Executed [0-9]+ tests?, with [0-9]+ failures?" ../../core-test.log | tail -1 || true)
+          echo "::notice title=Core tests::${summary:-no XCTest summary found} (exit ${status})"
+          grep -E "error:|failed \(" ../../core-test.log | head -10 | while IFS= read -r line; do
+            echo "::error title=Core test failure::${line}"
+          done
+          exit $status
       - name: Upload log
         if: always()
         uses: actions/upload-artifact@v4
@@ -44,15 +53,27 @@ jobs:
         run: xcodegen generate
       - name: Build
         run: |
-          set -o pipefail
+          echo "::notice title=Xcode::$(xcodebuild -version | tr '\n' ' ')"
+          status=0
           xcodebuild build \
             -project SoundWalk.xcodeproj \
             -scheme SoundWalk \
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
-            2>&1 | tee app-build.log | grep -E "error:|warning:|BUILD (SUCCEEDED|FAILED)" || true
-          grep -q "BUILD SUCCEEDED" app-build.log
+            > app-build.log 2>&1 || status=$?
+          grep -E "\*\* BUILD (SUCCEEDED|FAILED) \*\*" app-build.log || true
+          # 重複を除いた警告とエラーをアノテーションに出す
+          grep -E "^/.*: error: " app-build.log | sed 's|^.*/SoundWalk/||' | sort -u | head -20 | while IFS= read -r line; do
+            echo "::error title=Build error::${line}"
+          done
+          warnings=$(grep -E "^/.*: warning: " app-build.log | sed 's|^.*/SoundWalk/||' | sort -u || true)
+          count=$(printf '%s' "$warnings" | grep -c . || true)
+          echo "::notice title=Build result::exit ${status}, ${count} unique warnings"
+          printf '%s\n' "$warnings" | head -40 | while IFS= read -r line; do
+            [ -n "$line" ] && echo "::notice title=Build warning::${line}"
+          done
+          exit $status
       - name: Upload log
         if: always()
         uses: actions/upload-artifact@v4
