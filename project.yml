@@ -1,0 +1,40 @@
+# XcodeGen 用（brew install xcodegen → xcodegen generate で SoundWalk.xcodeproj を生成）
+name: SoundWalk
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "17.0"
+
+packages:
+  SoundWalkCore:
+    path: Packages/SoundWalkCore
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+
+targets:
+  SoundWalk:
+    type: application
+    platform: iOS
+    sources:
+      - SoundWalk
+    dependencies:
+      - package: SoundWalkCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.soundwalk
+        TARGETED_DEVICE_FAMILY: "1"
+    info:
+      path: SoundWalk/Info.plist
+      properties:
+        CFBundleDisplayName: SoundWalk
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSLocationWhenInUseUsageDescription: 歩いたルートと再生した曲を地図上で結びつけるために位置情報を使います。
+        NSLocationTemporaryUsageDescriptionDictionary:
+          RouteRecording: 曲ごとのルートを正確に記録するため、記録中は正確な位置情報を使います。
+        UIBackgroundModes: [location]
+
+# Spotify の Client ID はビルド設定ではなく、各ユーザーがアプリの初回設定で入力する
+# 判定ロジックのテストは Packages/SoundWalkCore で `swift test`（macOS上で実行）
