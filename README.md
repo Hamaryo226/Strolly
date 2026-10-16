@@ -68,6 +68,8 @@ cd Packages/SoundWalkCore
 swift test
 ```
 
+GitHub Actions（`.github/workflows/ci.yml`）で、push のたびに macOS 上で `swift test` と iOS シミュレータ向けのビルド（署名なし）を実行する。テスト件数やビルドの警告・エラーはジョブのアノテーションに出る。
+
 - `PlaybackTrackerTests`: `PlayerSimulator` がSpotifyのプレイヤー（キュー・自然な曲送り・一時停止・シーク・スキップ・クロスフェード・リピート）を再現し、約5秒間隔でスナップショットを取って判定を検証します。ランダムな操作200系列で「記録対象として始まった再生には終端イベントがちょうど1つ」「再生ランが曲の0秒〜最後まで途切れずつながる」ことも確認しています。
 - `RoadMatcherTests`: L字の道を±8mの揺れで歩く想定で、道の上に載ること・距離が実際の道の長さに近づくこと・時刻の単調性・立ち止まり・遠回りや別の道を採用しないことを検証します。
 - `RouteSlicerTests`: 東へ秒速1.4mで歩く想定の位置サンプルで、端点の補間・一時停止での分割・距離・曲内位置⇔座標の変換・サンプル不足時の扱いを検証します。
@@ -124,6 +126,15 @@ processed になった曲は、まずGPSのままのルートでマップに出�
   - 一時停止した地点はマップとシークバーの両方に表示
 - 左上の切替で「今回の記録 / すべての記録」
 - タップの当たり判定はズームに応じて変える（カメラ距離の4%、最低15m）
+
+## Spotifyのブランド表示
+
+[Spotify Design & Branding Guidelines](https://developer.spotify.com/documentation/design) に従い、曲情報を表示する所に提供元の表示とSpotifyへのリンクを置いている（`SpotifyAttribution.swift`）。
+
+- 曲詳細: Spotifyアイコン＋「LISTEN ON SPOTIFY」（Spotifyが入っていなければ「GET SPOTIFY FREE」）
+- 再生中バナー・再生履歴: Spotifyアイコン。履歴の各行は長押しで曲を開ける
+- ジャケットは加工せず、角丸4pt。省略した曲名は長押しで全文を表示
+- **リリース前に**、Spotifyの公式アイコン素材を `SoundWalk/Assets.xcassets` に `SpotifyIcon` という名前で追加する（未追加の間は文字で代用）
 
 ## 今後の拡張候補
 
