@@ -25,6 +25,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.soundwalk
         TARGETED_DEVICE_FAMILY: "1"
+        # アプリアイコンはまだ無い。用意したら Assets.xcassets に AppIcon を追加してこの行を消す
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
     info:
       path: SoundWalk/Info.plist
       properties:
