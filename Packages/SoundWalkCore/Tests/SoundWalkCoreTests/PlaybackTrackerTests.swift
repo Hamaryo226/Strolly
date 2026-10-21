@@ -61,6 +61,63 @@ final class PlaybackTrackerTests: XCTestCase {
         XCTAssertEqual(outcomes(events), [.completed("A"), .completed("B")])
     }
 
+    /// 電波が弱く応答が遅い（観測時刻が数秒ずれる）ときも、その不確かさの分は許してシークと見間違えない
+    func testSlowResponseIsNotMistakenForSeek() {
+        let t0 = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        let a = TrackInfo(id: "A", title: "A", artist: "x", durationMs: 100_000)
+        func run(uncertainty: TimeInterval) -> [TrackerEvent] {
+            var tracker = PlaybackTracker(recordingStartedAt: t0)
+            var events: [TrackerEvent] = []
+            events += tracker.ingest(PlaybackSnapshot(observedAt: t0 + 1, content: .track(a), progressMs: 1_000,
+                                                      isPlaying: true))
+            // 本当は13秒目の状態だが、応答に18秒かかって観測時刻が9秒早く見積もられた
+            // （小さなシークとして許す幅より大きい）
+            events += tracker.ingest(PlaybackSnapshot(observedAt: t0 + 4, content: .track(a), progressMs: 13_000,
+                                                      isPlaying: true, uncertainty: uncertainty))
+            for t in stride(from: 22.0, through: 94, by: 12) {
+                events += tracker.ingest(PlaybackSnapshot(observedAt: t0 + t, content: .track(a),
+                                                          progressMs: Int(t * 1000), isPlaying: true))
+            }
+            events += tracker.ingest(PlaybackSnapshot(observedAt: t0 + 103, content: nil))
+            return events
+        }
+        XCTAssertEqual(outcomes(run(uncertainty: 9)), [.completed("A")])
+        // 不確かさを伝えなければ、先送りのシークに見える
+        XCTAssertEqual(outcomes(run(uncertainty: 0)), [.discarded("A", .seekedForward)])
+    }
+
+    /// 1分足らずの途切れの間に一時停止をはさんでも、記録できる（途切れる前の位置で再生ランを分ける）
+    func testPauseDuringShortNetworkGapIsKept() {
+        let events = simulate(queue: [A, B], actions: [(45, .pause), (55, .resume)], until: 500,
+                              gaps: [40...85])
+        XCTAssertEqual(outcomes(events), [.completed("A"), .completed("B")])
+        assertRunsAreContiguous(events)
+    }
+
+    func testSmallForwardSeekIsKept() {
+        let events = simulate(queue: [A, B], actions: [(60, .seek(to: 63))], until: 500)
+        XCTAssertEqual(outcomes(events), [.completed("A"), .completed("B")])
+        assertRunsAreContiguous(events)
+    }
+
+    func testSmallBackwardSeekIsKept() {
+        let events = simulate(queue: [A, B], actions: [(60, .seek(to: 56))], until: 500)
+        XCTAssertEqual(outcomes(events), [.completed("A"), .completed("B")])
+        assertRunsAreContiguous(events)
+    }
+
+    func testSmallSeekWhilePausedIsKept() {
+        let events = simulate(queue: [A, B], actions: [(40, .pause), (70, .seek(to: 44)), (100, .resume)],
+                              until: 500)
+        XCTAssertEqual(outcomes(events), [.completed("A"), .completed("B")])
+        assertRunsAreContiguous(events)
+    }
+
+    func testLargerSeekStillDiscards() {
+        let events = simulate(queue: [A, B], actions: [(60, .seek(to: 72))], until: 500)
+        XCTAssertEqual(outcomes(events), [.discarded("A", .seekedForward), .completed("B")])
+    }
+
     // MARK: 破棄されるケース
 
     func testSeekForwardDiscards() {

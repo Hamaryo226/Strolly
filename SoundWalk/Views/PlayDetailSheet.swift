@@ -3,9 +3,13 @@ import SwiftUI
 
 /// 曲詳細。シークバーを動かすと、その瞬間にいた地点にマップ上のピンが移動する。
 /// マップ上で選択中のルートをタップすると、逆にシークバーがその地点の曲内位置に合う（MapScreen側で処理）。
+/// まとまりから開いたときは、下の点（1曲で1つ）でまとまりの中の曲を切り替えられる。
 struct PlayDetailSheet: View {
     let overlay: PlayOverlay
     @Binding var scrubMs: Double
+    /// まとまりから開いたときの、まとまりの曲（再生した順）。1曲だけなら点は出さない
+    var siblings: [UUID] = []
+    var onSwitch: (UUID) -> Void = { _ in }
 
     private var duration: Double { Double(max(overlay.durationMs, 1)) }
     /// 一時停止した曲内位置
@@ -13,25 +17,44 @@ struct PlayDetailSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            // 曲を切り替えたときは、ぼかしながら入れ替える
             header
-            VStack(spacing: 4) {
-                ZStack(alignment: .top) {
-                    Slider(value: $scrubMs, in: 0...duration)
-                        .tint(overlay.color)
-                    pauseTicks
-                }
-                HStack {
-                    Text(TimeText.songPosition(Int(scrubMs)))
-                    Spacer()
-                    Text(TimeText.songPosition(overlay.durationMs))
-                }
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
+                .id(overlay.id)
+                .transition(.blurReplace)
+            // その場で聴いた曲（移動がない）は、どこを動かしても同じ地点なのでシークバーを出さない
+            if overlay.hasMovement {
+                seekBar
+                    .transition(.opacity.combined(with: .move(edge: .top)))
             }
             details
+                .id(overlay.id)
+                .transition(.blurReplace)
+            if siblings.count > 1 {
+                PageDots(count: siblings.count, current: Binding(
+                    get: { siblings.firstIndex(of: overlay.id) ?? 0 },
+                    set: { onSwitch(siblings[$0]) }))
+                    .frame(maxWidth: .infinity)
+            }
         }
         .padding(.horizontal, 20)
-        .padding(.top, 20)
+        .padding(.top, 16)
+        .animation(.snappy(duration: 0.25), value: overlay.id)
+    }
+
+    private var seekBar: some View {
+        VStack(spacing: 4) {
+            // 目印は重ねるだけ（GeometryReader を並べると高さいっぱいに広がって余白ができる）
+            Slider(value: $scrubMs, in: 0...duration)
+                .tint(overlay.color)
+                .overlay(alignment: .top) { pauseTicks }
+            HStack {
+                Text(TimeText.songPosition(Int(scrubMs)))
+                Spacer()
+                Text(TimeText.songPosition(overlay.durationMs))
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+        }
     }
 
     private var header: some View {
@@ -54,7 +77,7 @@ struct PlayDetailSheet: View {
             }
             Spacer(minLength: 0)
             VStack(alignment: .trailing, spacing: 6) {
-                SpotifyTrackLink(trackID: overlay.trackID)
+                SpotifyIconLink(trackID: overlay.trackID)
                 roadMatchBadge
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -66,6 +89,16 @@ struct PlayDetailSheet: View {
     /// 道沿い補正の状態
     @ViewBuilder
     private var roadMatchBadge: some View {
+        if overlay.hasRail {
+            Label("電車・線路沿い", systemImage: "tram.fill")
+                .help("電車に乗っていた区間を線路に合わせました。線路のデータは © OpenStreetMap contributors")
+        } else {
+            roadOnlyBadge
+        }
+    }
+
+    @ViewBuilder
+    private var roadOnlyBadge: some View {
         switch overlay.roadMatch {
         case .matched?:
             Label("道沿い", systemImage: "road.lanes")
@@ -99,8 +132,20 @@ struct PlayDetailSheet: View {
         HStack(spacing: 14) {
             Label("\(TimeText.clock(overlay.startedAt))〜\(TimeText.clock(overlay.endedAt))", systemImage: "clock")
             Label(TimeText.distance(overlay.route.distanceMeters), systemImage: "figure.walk")
+            if overlay.isEstimated {
+                Label("推定", systemImage: "clock.arrow.circlepath")
+                    .help("アプリが止まっていた間の曲を、Spotifyの再生履歴から補いました。シーク・スキップは確かめていません")
+            }
+            if overlay.isRecovered {
+                Label("途切れを補完", systemImage: "antenna.radiowaves.left.and.right.slash")
+                    .help("再生の途中で通信が切れたかアプリが止まった曲を、Spotifyの再生履歴で最後まで聴いたと確かめました。途切れた間のルートは前後の位置をつないでいます")
+            }
             if !pausePositions.isEmpty {
                 Label("一時停止\(pausePositions.count)回", systemImage: "pause.circle")
+            }
+            if overlay.route.unknownStretchCount > 0 {
+                Label("一部位置不明", systemImage: "building.2")
+                    .help("建物の中や地下などで位置が届かなかった区間は、前後の地点とその間の時間から、いちばんありそうな道でつないでいます（道が見つからないときは直線）")
             }
             if overlay.route.hasApproximateEdges {
                 Image(systemName: "location.slash")

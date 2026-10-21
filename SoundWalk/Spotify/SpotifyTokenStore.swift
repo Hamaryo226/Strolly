@@ -5,6 +5,12 @@ struct SpotifyTokens: Codable, Sendable {
     var accessToken: String
     var refreshToken: String
     var expiresAt: Date
+    /// 許可されたスコープ（スペース区切り）。この項目を足す前に保存したトークンでは nil
+    var scope: String?
+
+    func grants(_ scope: String) -> Bool {
+        self.scope?.split(separator: " ").contains(Substring(scope)) ?? false
+    }
 
     func isExpiring(within margin: TimeInterval = 60) -> Bool {
         expiresAt.timeIntervalSinceNow < margin

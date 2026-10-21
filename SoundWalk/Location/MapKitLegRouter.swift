@@ -11,6 +11,15 @@ actor MapKitLegRouter: LegRouter {
     private let maxAttempts = 3
 
     func route(from start: GeoPoint, to end: GeoPoint) async throws -> [GeoPoint]? {
+        try await request(from: start, to: end, alternates: false).first
+    }
+
+    /// 別の道も含めた候補（点がまばらな区間で、時間に合う道を選ぶため）
+    func routes(from start: GeoPoint, to end: GeoPoint) async throws -> [[GeoPoint]] {
+        try await request(from: start, to: end, alternates: true)
+    }
+
+    private func request(from start: GeoPoint, to end: GeoPoint, alternates: Bool) async throws -> [[GeoPoint]] {
         for attempt in 0..<maxAttempts {
             let wait = minimumInterval - Date().timeIntervalSince(lastRequestAt)
             if wait > 0 { try await Task.sleep(for: .seconds(wait)) }
@@ -20,23 +29,26 @@ actor MapKitLegRouter: LegRouter {
             request.source = MKMapItem(placemark: MKPlacemark(coordinate: start.clCoordinate))
             request.destination = MKMapItem(placemark: MKPlacemark(coordinate: end.clCoordinate))
             request.transportType = .walking
-            request.requestsAlternateRoutes = false
+            request.requestsAlternateRoutes = alternates
 
             do {
                 let response = try await MKDirections(request: request).calculate()
-                guard let polyline = response.routes.first?.polyline, polyline.pointCount >= 2 else { return nil }
-                var coordinates = [CLLocationCoordinate2D](repeating: kCLLocationCoordinate2DInvalid,
-                                                           count: polyline.pointCount)
-                polyline.getCoordinates(&coordinates, range: NSRange(location: 0, length: polyline.pointCount))
-                return coordinates.map(GeoPoint.init)
+                return response.routes.compactMap { route in
+                    let polyline = route.polyline
+                    guard polyline.pointCount >= 2 else { return nil }
+                    var coordinates = [CLLocationCoordinate2D](repeating: kCLLocationCoordinate2DInvalid,
+                                                               count: polyline.pointCount)
+                    polyline.getCoordinates(&coordinates, range: NSRange(location: 0, length: polyline.pointCount))
+                    return coordinates.map(GeoPoint.init)
+                }
             } catch let error as MKError where error.code == .loadingThrottled {
                 // 呼びすぎ。少し待って再試行
                 try await Task.sleep(for: .seconds(Double(10 * (attempt + 1))))
             } catch let error as MKError where error.code == .directionsNotFound {
-                return nil
+                return []
             }
         }
-        return nil
+        return []
     }
 }
 

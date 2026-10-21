@@ -61,6 +61,24 @@ public struct PlayRoute: Sendable, Equatable, Codable {
 
     public var distanceMeters: Double { segments.reduce(0) { $0 + $1.distanceMeters } }
 
+    /// 曲の始点を p に合わせたもの（続けて聴いた前の曲の終点と同じ所にする）。
+    /// maxShift より離れていれば合わせない（間に記録の切れ目があった等）
+    public func withStart(at p: GeoPoint, maxShift: Double) -> PlayRoute {
+        var copy = self
+        guard let first = copy.segments.first?.points.first, first.coordinate.distance(to: p) <= maxShift else { return self }
+        copy.segments[0].points[0].coordinate = p
+        return copy
+    }
+
+    /// 曲の終点を p に合わせたもの（続けて聴いた次の曲の始点と同じ所にする）
+    public func withEnd(at p: GeoPoint, maxShift: Double) -> PlayRoute {
+        var copy = self
+        guard let s = copy.segments.indices.last, let k = copy.segments[s].points.indices.last,
+              copy.segments[s].points[k].coordinate.distance(to: p) <= maxShift else { return self }
+        copy.segments[s].points[k].coordinate = p
+        return copy
+    }
+
     /// マップに描くための全座標（セグメントごと）
     public var polylines: [[GeoPoint]] { segments.map { $0.points.map(\.coordinate) } }
 
@@ -68,6 +86,25 @@ public struct PlayRoute: Sendable, Equatable, Codable {
     public var pausePoints: [GeoPoint] { segments.dropLast().compactMap { $0.points.last?.coordinate } }
 
     public var startPoint: GeoPoint? { segments.first?.points.first?.coordinate }
+
+    /// 位置が届かなかった間（建物の中・地下など）とみなす、点と点の時間の間隔（秒）
+    public static let unknownGap: TimeInterval = 90
+    /// その間に、これより動いていたら「どこを通ったか分からない区間」（m。立ち止まっていただけなら除く）
+    static let unknownGapMinDistance: Double = 30
+
+    /// 位置が届かず、どこを通ったか分からない区間の数（前後の点を直線でつないである）
+    public var unknownStretchCount: Int {
+        segments.reduce(0) { $0 + Self.unknownStretchIndices($1.points, gap: Self.unknownGap).count }
+    }
+
+    /// 位置が届かなかった間の手前の点の添字（i と i+1 の間が分からない区間）
+    static func unknownStretchIndices(_ points: [TimedCoordinate], gap: TimeInterval) -> [Int] {
+        guard points.count >= 2 else { return [] }
+        return (0..<(points.count - 1)).filter { i in
+            points[i + 1].timestamp.timeIntervalSince(points[i].timestamp) > gap
+                && points[i].coordinate.distance(to: points[i + 1].coordinate) > unknownGapMinDistance
+        }
+    }
     public var endPoint: GeoPoint? { segments.last?.points.last?.coordinate }
 
     /// 曲内位置 → その瞬間にいた座標（シークバーのつまみ位置 → マップ上のピン）

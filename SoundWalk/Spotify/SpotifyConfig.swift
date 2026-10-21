@@ -28,12 +28,23 @@ enum SpotifyConfig {
         "user-read-currently-playing",
         "user-read-playback-state",
         "user-read-private",
+        // アプリが止まっていた間に聴いた曲を補完する（AppModel / RecentlyPlayedBackfill）
+        "user-read-recently-played",
+        // プレイヤー画面のスキップ・再生/一時停止（PlayerSheet）
+        "user-modify-playback-state",
+        // プレイヤー画面のお気に入り（「お気に入りの曲」への追加・削除）
+        "user-library-read",
+        "user-library-modify",
     ]
 
     static let authorizeURL = URL(string: "https://accounts.spotify.com/authorize")!
     static let tokenURL = URL(string: "https://accounts.spotify.com/api/token")!
     static let apiBaseURL = URL(string: "https://api.spotify.com/v1")!
 
-    /// currently-playing のポーリング間隔（秒）
-    static let pollInterval: TimeInterval = 5
+    /// currently-playing のポーリング間隔（秒）。電池のため5秒から延ばした。
+    /// 判定テスト（PlayerSimulator.pollInterval）はこの値で回している。15秒にすると、
+    /// クロスフェードで最後の曲が止まる場合に通信途絶と区別できなくなる
+    static let pollInterval: TimeInterval = 12
+    /// アプリが画面に出ている間の間隔（秒）。Spotify で曲を送ったり止めたりしたのを、すぐ反映する
+    static let foregroundPollInterval: TimeInterval = 3
 }

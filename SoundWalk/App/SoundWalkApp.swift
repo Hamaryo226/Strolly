@@ -1,8 +1,10 @@
 import SwiftData
 import SwiftUI
+import UIKit
 
 @main
 struct SoundWalkApp: App {
+    @UIApplicationDelegateAdaptor private var appDelegate: AppDelegate
     private let container: ModelContainer
     @State private var model: AppModel
 
@@ -10,7 +12,9 @@ struct SoundWalkApp: App {
         do {
             let container = try ModelContainer(for: Schema(PersistenceSchema.models))
             self.container = container
-            _model = State(initialValue: AppModel(container: container))
+            let model = AppModel(container: container)
+            _model = State(initialValue: model)
+            AppDelegate.onTerminate = { model.applicationWillTerminate() }
         } catch {
             fatalError("ModelContainer の作成に失敗: \(error)")
         }
@@ -22,5 +26,54 @@ struct SoundWalkApp: App {
                 .environment(model)
         }
         .modelContainer(container)
+    }
+}
+
+/// アプリスイッチャーで上にスワイプして終了したとき（バックグラウンドで動いている間は willTerminate が呼ばれる）に、
+/// 位置情報の取得とバックグラウンドの位置情報の表示（Dynamic Island）を止める
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    @MainActor static var onTerminate: (() -> Void)?
+
+    func applicationWillTerminate(_ application: UIApplication) {
+        MainActor.assumeIsolated { Self.onTerminate?() }
+    }
+
+    func application(_ application: UIApplication,
+                     supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        MainActor.assumeIsolated { OrientationLock.mask }
+    }
+}
+
+/// 画面ごとの向き。地図・プレイヤー・履歴は横向きにもなるが、イントロは縦の作りなので縦に固定する
+@MainActor
+enum OrientationLock {
+    private static var portraitLocks = 0
+
+    static var mask: UIInterfaceOrientationMask { portraitLocks > 0 ? .portrait : .allButUpsideDown }
+
+    /// 縦に固定する（横向きなら縦に回す）。画面が消えるときに unlock を呼ぶ
+    static func lockPortrait() {
+        portraitLocks += 1
+        apply(.portrait)
+    }
+
+    static func unlock() {
+        portraitLocks = max(0, portraitLocks - 1)
+        if portraitLocks == 0 { apply(.allButUpsideDown) }
+    }
+
+    private static func apply(_ mask: UIInterfaceOrientationMask) {
+        for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+            scene.windows.forEach { $0.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations() }
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+        }
+    }
+}
+
+extension View {
+    /// この画面を出している間は縦に固定する
+    func portraitLocked() -> some View {
+        onAppear { OrientationLock.lockPortrait() }
+            .onDisappear { OrientationLock.unlock() }
     }
 }

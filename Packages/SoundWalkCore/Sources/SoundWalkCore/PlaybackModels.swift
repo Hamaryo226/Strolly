@@ -49,12 +49,17 @@ public struct PlaybackSnapshot: Sendable, Equatable {
     public var content: PlaybackContent?
     public var progressMs: Int
     public var isPlaying: Bool
+    /// `observedAt` の不確かさ（秒）。応答に時間がかかるほど、実際に状態を取った時刻がずれている恐れが大きい
+    /// （通信の往復時間の半分）。電波が弱いときに、このずれをシークと見間違えないよう許容差に足す
+    public var uncertainty: TimeInterval
 
-    public init(observedAt: Date, content: PlaybackContent?, progressMs: Int = 0, isPlaying: Bool = false) {
+    public init(observedAt: Date, content: PlaybackContent?, progressMs: Int = 0, isPlaying: Bool = false,
+                uncertainty: TimeInterval = 0) {
         self.observedAt = observedAt
         self.content = content
         self.progressMs = progressMs
         self.isPlaying = isPlaying
+        self.uncertainty = uncertainty
     }
 
     public var track: TrackInfo? {

@@ -2,7 +2,7 @@ import Foundation
 @testable import SoundWalkCore
 
 /// テスト用の簡易Spotifyプレイヤー。キュー・自然な曲送り・一時停止・シーク・スキップ・クロスフェードを再現し、
-/// 5秒前後の間隔でスナップショットを取って PlaybackTracker に流す。
+/// ポーリング間隔前後でスナップショットを取って PlaybackTracker に流す。
 struct PlayerSimulator {
     enum Item {
         case track(TrackInfo)
@@ -102,6 +102,9 @@ struct SeededRandom: RandomNumberGenerator {
 }
 
 /// シミュレーションを回して Tracker のイベント列を返す
+/// アプリのポーリング間隔（SpotifyConfig.pollInterval）に合わせる
+let pollInterval: TimeInterval = 12
+
 func simulate(queue: [PlayerSimulator.Item],
               actions: [(TimeInterval, PlayerSimulator.Action)] = [],
               until end: TimeInterval,
@@ -109,6 +112,7 @@ func simulate(queue: [PlayerSimulator.Item],
               crossfade: TimeInterval = 0,
               repeatOne: Bool = false,
               gaps: [ClosedRange<TimeInterval>] = [],
+              interval: TimeInterval = pollInterval,
               seed: UInt64 = 1) -> [TrackerEvent] {
     let base = Date(timeIntervalSinceReferenceDate: 800_000_000)
     var rng = SeededRandom(seed: seed)
@@ -130,7 +134,7 @@ func simulate(queue: [PlayerSimulator.Item],
             let latency = Double.random(in: 0...0.4, using: &rng)
             events += tracker.ingest(player.snapshot(base: base, latency: latency))
         }
-        t += 5 + Double.random(in: -0.3...0.3, using: &rng)
+        t += interval + Double.random(in: -0.3...0.3, using: &rng)
     }
     events += tracker.finish(at: base.addingTimeInterval(t))
     return events
