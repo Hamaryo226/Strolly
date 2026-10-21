@@ -3,9 +3,11 @@ import Foundation
 import Observation
 import SoundWalkCore
 import SwiftData
+import UIKit
 
 /// 記録セッションの統括。位置情報と再生情報を受け取り、PlaybackTracker の判定結果を SwiftData に保存する。
 ///
+/// 常時記録なので、セッションは「アプリが記録を続けていた1回分」（起動・再起動ごとに1つ）。
 /// 完走が確定した再生は `pending` で保存して ProcessingQueue に渡し、
 /// 位置情報との突き合わせが終わったものから processed になる。
 @MainActor
@@ -13,16 +15,54 @@ import SwiftData
 final class RecordingCoordinator {
     private(set) var isRecording = false
     private(set) var nowPlaying: NowPlaying?
+    /// 最後に取れた再生状態（プレイヤー画面の再生位置の表示に使う）
+    private(set) var lastSnapshot: PlaybackSnapshot?
     private(set) var lastError: String?
 
+    /// 再生中で位置を連続で取っているか（何も再生していない間は止めている）
+    private(set) var isLocating = true
+    /// 今日歩いた軌跡（地図に薄く描く）。間が空いたところで分ける
+    private(set) var trail: [[CLLocationCoordinate2D]] = []
+
     private let context: ModelContext
-    private let source: any MusicSource
+    private var source: any MusicSource
     private let processingQueue: ProcessingQueue
     private let locationRecorder: LocationRecorder
     private var tracker: PlaybackTracker?
     private var session: RecordingSession?
     private var locationTask: Task<Void, Never>?
     private var playbackTask: Task<Void, Never>?
+    /// 再生状態が届かなくなっていないか見張る
+    private var watchdogTask: Task<Void, Never>?
+    /// 最後に再生状態が届いた時刻
+    private var lastSnapshotReceivedAt = Date()
+    /// これだけ再生状態が届かなければ（通信が切れた・Spotify に繋がらない）、再生しているか分からないので
+    /// 位置を取り続ける（取らずにいると、オフラインで聴いた曲のルートが残らない）
+    private let unknownPlaybackAfter: TimeInterval = 40
+    /// これより長く届かなければ（飛行機・長い圏外）、位置を取り続けるのをやめて眠る（電池のため）
+    private let giveUpUnknownAfter: TimeInterval = 30 * 60
+    private var lastSnapshotWasIdle = false
+    /// 最後に残した再生状態（残す間隔を決める）
+    private var lastStoredSnapshot: PlaybackSnapshot?
+    private var lastPlayingAt: Date?
+    private var lastSavedAt = Date.distantPast
+    /// 位置だけ届いている間（ログイン前・通信できない間）の保存間隔
+    private let locationSaveInterval: TimeInterval = 30
+
+    /// 何も再生しなくなってから位置の取得を止めるまで（一時停止をはさんでもすぐには止めない）
+    private let preciseHoldInterval: TimeInterval = 60
+    /// 軌跡を分ける間隔
+    private let trailGap: TimeInterval = 120
+    private let maxTrailPoints = 5000
+
+    /// 曲の始まりと終わりの間で位置を取り直す所（曲の長さに対する割合）。始点・終点だけだと、位置が
+    /// あまり届かなかった曲は2点を結ぶしかなく、道の補正もどの道を通ったか決めにくい。間に3点あれば、
+    /// 区切った区間ごとに道を選べる
+    private let checkpointFractions: [Double] = [0.25, 0.5, 0.75]
+    private var checkpointTask: Task<Void, Never>?
+    /// 区切りの点を取っている再生と、取り終えた区切り
+    private var checkpointPlayID: UUID?
+    private var checkpointsDone: Set<Int> = []
 
     init(context: ModelContext, source: any MusicSource, processingQueue: ProcessingQueue,
          locationRecorder: LocationRecorder) {
@@ -41,6 +81,12 @@ final class RecordingCoordinator {
         tracker = PlaybackTracker(recordingStartedAt: now, config: TrackerConfig(crossfade: crossfade))
         isRecording = true
         lastError = nil
+        lastSnapshotWasIdle = false
+        // 起動時点で再生中かもしれないので高精度から始め、何も再生していなければ落とす
+        lastPlayingAt = now
+        isLocating = true
+        locationRecorder.onWake = { [weak self] in self?.woke() }
+        loadTodayTrail()
 
         let locations = locationRecorder.start()
         locationTask = Task { [weak self] in
@@ -49,26 +95,86 @@ final class RecordingCoordinator {
             }
         }
 
+        startPlayback()
+        startWatchdog()
+        save()
+    }
+
+    /// 再生状態が届かない間は、再生しているか分からないので位置を取り続ける。
+    /// 届くようになったら、いつもどおり再生状態で切り替える（何も再生していなければ1分後に止める）
+    private func startWatchdog() {
+        watchdogTask?.cancel()
+        lastSnapshotReceivedAt = Date()
+        watchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(10))
+                // 開いたまま日付が変わったとき（位置が来なくても）前の日の足跡を消す
+                self?.refreshTrailIfNewDay()
+                guard let self, self.isRecording, self.lastError == nil else { continue }
+                let now = Date()
+                let silent = now.timeIntervalSince(self.lastSnapshotReceivedAt)
+                guard silent > self.unknownPlaybackAfter else { continue }
+                if silent > self.giveUpUnknownAfter {
+                    if self.isLocating { self.setLocating(false) }
+                    continue
+                }
+                self.lastPlayingAt = now
+                if !self.isLocating { self.setLocating(true) }
+            }
+        }
+    }
+
+    /// 再生情報の取得元を差し替える（開発用の疑似再生の切り替え）
+    func replaceSource(_ source: any MusicSource) {
+        self.source = source
+        restartPlayback()
+    }
+
+    /// 記録中に位置情報の許可が「常に」へ変わったとき
+    /// 位置情報の取り方（開発用の表示）
+    var locationDiagnostics: String { locationRecorder.diagnostics }
+
+    func locationAuthorizationChanged() {
+        guard isRecording else { return }
+        // 「常に」になったら、Dynamic Island に表示を出さない取り方へ切り替え、移動で起こしてもらう監視も始める
+        locationRecorder.authorizationChanged()
+    }
+
+    /// ログインし直したときなど、再生情報の取得だけをやり直す（位置の記録は続けたまま）
+    func restartPlayback() {
+        guard isRecording else { return }
+        lastError = nil
+        startPlayback()
+    }
+
+    private func startPlayback() {
+        playbackTask?.cancel()
         let snapshots = source.snapshots()
         playbackTask = Task { [weak self] in
             for await snapshot in snapshots {
                 self?.handle(snapshot)
             }
             // ストリームが終わった＝再ログインが必要など
-            if let self, self.isRecording {
-                self.lastError = "再生情報を取得できなくなりました。Spotifyに再ログインしてください"
+            if let self, self.isRecording, !Task.isCancelled {
+                self.lastError = MusicServiceSettings.current == .appleMusic
+                    ? "再生情報を取得できなくなりました。ミュージックへのアクセスを確かめてください"
+                    : "再生情報を取得できなくなりました。Spotifyに再ログインしてください"
             }
         }
-        save()
     }
 
     func stop() {
         guard isRecording else { return }
         playbackTask?.cancel()
         locationTask?.cancel()
+        watchdogTask?.cancel()
+        watchdogTask = nil
+        checkpointTask?.cancel()
+        checkpointTask = nil
         playbackTask = nil
         locationTask = nil
         locationRecorder.stop()
+        endWakeTask()
 
         let now = Date()
         if let events = tracker?.finish(at: now) { apply(events) }
@@ -79,8 +185,101 @@ final class RecordingCoordinator {
         tracker = nil
         session = nil
         nowPlaying = nil
+        lastSnapshot = nil
         isRecording = false
         save()
+    }
+
+    // MARK: - 精度の切り替え
+
+    private func setLocating(_ locating: Bool) {
+        isLocating = locating
+        locationRecorder.setActive(locating)
+    }
+
+    private func updatePrecision(with snapshot: PlaybackSnapshot) {
+        if snapshot.content != nil && snapshot.isPlaying {
+            lastPlayingAt = snapshot.observedAt
+            if !isLocating { setLocating(true) }
+        } else if isLocating,
+                  snapshot.observedAt.timeIntervalSince(lastPlayingAt ?? .distantPast) > preciseHoldInterval {
+            setLocating(false)
+        }
+        endWakeTask()
+    }
+
+    // MARK: - 眠っている間に起こされたとき
+
+    private var wakeTask: UIBackgroundTaskIdentifier = .invalid
+
+    /// 位置の取得を止めて眠っている間に、大きく移動してiOSに起こされた。
+    /// すぐにSpotifyを確かめ、再生中なら位置の取得を再開する（確かめ終わるまで眠らないよう時間をもらう）
+    private func woke() {
+        guard isRecording, wakeTask == .invalid else { return }
+        wakeTask = UIApplication.shared.beginBackgroundTask(withName: "CheckPlayback") { [weak self] in
+            self?.endWakeTask()
+        }
+        restartPlayback()  // 次の周期を待たずにすぐ確かめる
+    }
+
+    private func endWakeTask() {
+        guard wakeTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(wakeTask)
+        wakeTask = .invalid
+    }
+
+    // MARK: - 軌跡
+
+    /// 日付が変わっていたら、今日の軌跡を読み直す（前の日の足跡を今日の地図に残さない）。
+    /// 記録はずっと続くので、日をまたいでも記録を始め直さない。前面に戻ったときにも呼ぶ
+    func refreshTrailIfNewDay() {
+        guard let trailDay, !Calendar.current.isDateInToday(trailDay) else { return }
+        loadTodayTrail()
+    }
+
+    /// 今の軌跡がどの日のものか
+    private var trailDay: Date?
+
+    private func loadTodayTrail() {
+        let from = Calendar.current.startOfDay(for: Date())
+        trailDay = from
+        let descriptor = FetchDescriptor<LocationSample>(
+            predicate: #Predicate { $0.timestamp >= from },
+            sortBy: [SortDescriptor(\.timestamp)])
+        trail = []
+        lastTrailAt = nil
+        for sample in (try? context.fetch(descriptor)) ?? [] {
+            appendTrail(CLLocationCoordinate2D(latitude: sample.latitude, longitude: sample.longitude),
+                        at: sample.timestamp)
+        }
+    }
+
+    private var lastTrailAt: Date?
+
+    private func appendTrail(_ coordinate: CLLocationCoordinate2D, at timestamp: Date) {
+        // 記録中に日付が変わった。前の日の足跡は消して、今日の分から描き始める
+        if let trailDay, !Calendar.current.isDate(timestamp, inSameDayAs: trailDay) {
+            trail = []
+            lastTrailAt = nil
+            self.trailDay = Calendar.current.startOfDay(for: timestamp)
+        }
+        if let last = lastTrailAt, timestamp.timeIntervalSince(last) <= trailGap, !trail.isEmpty {
+            trail[trail.count - 1].append(coordinate)
+        } else {
+            trail.append([coordinate])
+        }
+        lastTrailAt = timestamp
+        // 古い方から捨てる
+        var total = trail.reduce(0) { $0 + $1.count }
+        while total > maxTrailPoints, !trail.isEmpty {
+            let overflow = total - maxTrailPoints
+            if trail[0].count <= overflow {
+                total -= trail.removeFirst().count
+            } else {
+                trail[0].removeFirst(overflow)
+                total -= overflow
+            }
+        }
     }
 
     // MARK: - 入力処理
@@ -96,20 +295,68 @@ final class RecordingCoordinator {
             speed: location.speed)
         sample.session = session
         context.insert(sample)
-        // 位置は高頻度なので保存はスナップショット側のタイミングにまとめる（未保存でもfetchには含まれる）
+        appendTrail(location.coordinate, at: location.timestamp)
+        // 位置は高頻度なので保存は基本スナップショット側のタイミングにまとめる（未保存でもfetchには含まれる）。
+        // 再生情報が届かない間も失われないよう、一定間隔で保存する
         processingQueue.locationRecorded(at: location.timestamp, sessionID: session.id)
+        if Date().timeIntervalSince(lastSavedAt) > locationSaveInterval { save() }
     }
 
     private func handle(_ snapshot: PlaybackSnapshot) {
         guard let session, tracker != nil else { return }
-        let record = PlaybackSnapshotRecord(snapshot)
-        record.session = session
-        context.insert(record)
+        lastSnapshot = snapshot
+        lastSnapshotReceivedAt = Date()
+        updatePrecision(with: snapshot)
+        // 常時記録では何も再生していない時間が長いので、「何も再生していない」は切り替わりのときだけ残す
+        let isIdle = snapshot.content == nil
+        // 画面に出ている間は3秒ごとに取るので、残すのは状態が変わったときと、裏と同じ間隔（12秒）ごとだけにする
+        let changed = snapshot.content != lastStoredSnapshot?.content || snapshot.isPlaying != lastStoredSnapshot?.isPlaying
+        let due = snapshot.observedAt.timeIntervalSince(lastStoredSnapshot?.observedAt ?? .distantPast)
+            >= SpotifyConfig.pollInterval - 0.5
+        if !(isIdle && lastSnapshotWasIdle), changed || due {
+            let record = PlaybackSnapshotRecord(snapshot)
+            record.session = session
+            context.insert(record)
+            lastStoredSnapshot = snapshot
+        }
+        lastSnapshotWasIdle = isIdle
 
         let events = tracker?.ingest(snapshot) ?? []
         apply(events)
         nowPlaying = tracker?.nowPlaying
+        scheduleCheckpoint(after: snapshot)
         save()
+    }
+
+    // MARK: - 曲の途中の区切りの点
+
+    /// 次の区切り（曲の 1/4・1/2・3/4）に来たら位置を取り直す。再生状態が届くたびに測り直す
+    /// （一時停止・シークで時間がずれても、再生位置から決め直す）
+    private func scheduleCheckpoint(after snapshot: PlaybackSnapshot) {
+        checkpointTask?.cancel()
+        checkpointTask = nil
+        guard snapshot.isPlaying, let now = nowPlaying, now.isEligible,
+              let duration = snapshot.track?.durationMs, duration > 0 else { return }
+        if now.playID != checkpointPlayID {
+            checkpointPlayID = now.playID
+            checkpointsDone = []
+        }
+        // 今の再生位置（取得してからの時間を足す）
+        let position = Double(snapshot.progressMs) / 1000 + Date().timeIntervalSince(snapshot.observedAt)
+        // とうに過ぎた区切り（通信が途切れていた等）は取り直しても意味がないので飛ばす
+        for (index, fraction) in checkpointFractions.enumerated()
+        where fraction * Double(duration) / 1000 < position - 15 {
+            checkpointsDone.insert(index)
+        }
+        guard let next = checkpointFractions.indices.first(where: { !checkpointsDone.contains($0) }) else { return }
+        let wait = checkpointFractions[next] * Double(duration) / 1000 - position
+        checkpointTask = Task { [weak self] in
+            if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+            guard !Task.isCancelled, let self, self.checkpointPlayID == now.playID else { return }
+            self.checkpointsDone.insert(next)
+            self.locationRecorder.refreshFix()
+            // 次の区切りは、次に届く再生状態で決める（区切り同士は曲の 1/4 離れている）
+        }
     }
 
     private func apply(_ events: [TrackerEvent]) {
@@ -145,6 +392,7 @@ final class RecordingCoordinator {
     }
 
     private func save() {
+        lastSavedAt = Date()
         do {
             try context.save()
         } catch {

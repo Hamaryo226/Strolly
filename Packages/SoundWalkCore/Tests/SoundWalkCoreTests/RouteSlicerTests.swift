@@ -95,6 +95,19 @@ final class RouteSlicerTests: XCTestCase {
         assertClose(route.endPoint, Walk.position(at: 60))
     }
 
+    func testStandingStillLongBeforePlaybackHoldsLastPosition() throws {
+        // 0〜60秒に歩いたあと、ずっと立ち止まったまま1000秒後から1曲聴いた（更新は来ない）
+        let run = Walk.run(song: 0...180_000, wall: 1000...1180)
+        XCTAssertThrowsError(try slicer.slice(runs: [run], locations: Walk.samples(to: 60)))
+
+        let route = try slicer.slice(runs: [run], locations: Walk.samples(to: 60), holdsPosition: true)
+        XCTAssertFalse(route.hasApproximateEdges)
+        assertClose(route.startPoint, Walk.position(at: 60))
+        assertClose(route.endPoint, Walk.position(at: 60))
+        XCTAssertEqual(route.distanceMeters, 0, accuracy: 0.01)
+        assertClose(route.coordinate(atSongMs: 90_000), Walk.position(at: 60))
+    }
+
     func testFailsWhenNoSamplesNearPlayback() {
         XCTAssertThrowsError(try slicer.slice(runs: [Walk.run(song: 0...60_000, wall: 10...70)],
                                               locations: Walk.samples(from: 500, to: 600))) {

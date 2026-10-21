@@ -63,6 +63,48 @@ private struct FakeRouter: LegRouter {
     }
 }
 
+/// 決まった候補を返す経路検索の代役
+private struct AlternatesRouter: LegRouter {
+    let candidates: [[GeoPoint]]
+    func route(from start: GeoPoint, to end: GeoPoint) async throws -> [GeoPoint]? { candidates.first }
+    func routes(from start: GeoPoint, to end: GeoPoint) async throws -> [[GeoPoint]] { candidates }
+}
+
+/// どの2点の間にも、まっすぐな道と、北へ200m回り込む道の2つを返す経路検索の代役
+private struct DetourRouter: LegRouter {
+    func route(from start: GeoPoint, to end: GeoPoint) async throws -> [GeoPoint]? { [start, end] }
+    func routes(from start: GeoPoint, to end: GeoPoint) async throws -> [[GeoPoint]] {
+        let north = 200 / Street.metersPerDegreeLat
+        return [[start, end],
+                [start, GeoPoint(latitude: start.latitude + north, longitude: start.longitude),
+                 GeoPoint(latitude: end.latitude + north, longitude: end.longitude), end]]
+    }
+}
+
+/// 東西に通り抜けられる道（y=0、x=-300〜300）と、その真ん中から北へ40m延びる行き止まりの脇道がある所の経路検索の代役。
+/// MapKit と同じく、始点・終点をいちばん近い道に寄せてからつなぐ（脇道の近くの点は脇道の奥に寄る）
+private struct DeadEndRouter: LegRouter {
+    static func point(_ x: Double, _ y: Double) -> GeoPoint { Street.point(east: x, north: y) }
+
+    private func snap(_ p: GeoPoint) -> (onSpur: Bool, s: Double) {
+        let origin = Street.origin
+        let x = (p.longitude - origin.longitude) * Street.metersPerDegreeLon
+        let y = (p.latitude - origin.latitude) * Street.metersPerDegreeLat
+        let toRoad = abs(y), toSpur = hypot(x, max(0, y - 40))
+        return toSpur < toRoad && y > 0 ? (true, min(y, 40)) : (false, min(max(x, -300), 300))
+    }
+
+    func route(from start: GeoPoint, to end: GeoPoint) async throws -> [GeoPoint]? {
+        let a = snap(start), b = snap(end)
+        switch (a.onSpur, b.onSpur) {
+        case (false, false): return [Self.point(a.s, 0), Self.point(b.s, 0)]
+        case (true, false): return [Self.point(0, a.s), Self.point(0, 0), Self.point(b.s, 0)]
+        case (false, true): return [Self.point(a.s, 0), Self.point(0, 0), Self.point(0, b.s)]
+        case (true, true): return [Self.point(0, a.s), Self.point(0, b.s)]
+        }
+    }
+}
+
 final class RoadMatcherTests: XCTestCase {
     private let matcher = RoadMatcher()
 
@@ -73,6 +115,207 @@ final class RoadMatcherTests: XCTestCase {
 
     private func position(_ points: [TimedCoordinate], at t: Date) -> GeoPoint {
         PlayRoute.interpolate(points, at: t)!
+    }
+
+    /// 建物の中・地下を歩いて位置が届かなかった間は、両端とその間の時間から道を選んでつなぐ（直線のままにしない）
+    func testUnknownIndoorGapFollowsTheRoad() async {
+        let (gps, _) = Street.walk(noise: 3)
+        // 道の途中（100m〜400m の辺り）で3分間、位置が届かなかった
+        let before = gps.filter { Geo.project($0.coordinate, onto: Street.road).along < 100 }
+        let after = gps.filter { Geo.project($0.coordinate, onto: Street.road).along > 400 }
+            .map { TimedCoordinate(timestamp: $0.timestamp.addingTimeInterval(180), coordinate: $0.coordinate) }
+        let input = route(before + after)
+        XCTAssertEqual(input.unknownStretchCount, 1)
+
+        let result = await matcher.match(input, using: FakeRouter())
+        let out = result.route.segments[0].points
+        // 届かなかった間も、道の角を通る
+        XCTAssertLessThan(out.map { $0.coordinate.distance(to: Street.road[1]) }.min()!, 1)
+        XCTAssertTrue(zip(out, out.dropFirst()).allSatisfy { $0.timestamp <= $1.timestamp })
+    }
+
+    /// 始点と終点しかない区間（そのままだと直線になる）も、道を選んでつなぐ
+    func testTwoPointLegIsRoutedAlongTheRoad() async {
+        let a = TimedCoordinate(timestamp: Street.base, coordinate: Street.road[0])
+        let b = TimedCoordinate(timestamp: Street.base + 400, coordinate: Street.road[2])
+        let result = await matcher.match(route([a, b]), using: FakeRouter())
+        let out = result.route.segments[0].points
+        XCTAssertEqual(result.matchedLegs, 1)
+        XCTAssertLessThan(out.map { $0.coordinate.distance(to: Street.road[1]) }.min()!, 1)
+        XCTAssertEqual(result.route.distanceMeters, Street.length, accuracy: 1)
+    }
+
+    /// 道の候補が複数あるときは、かかった時間にいちばん合う道のりの道を選ぶ
+    func testPicksTheRouteThatFitsTheElapsedTime() async {
+        let start = Street.road[0], end = Street.point(east: 400, north: 0)
+        let short = [start, end]  // 400m
+        let long = [start, Street.point(east: 0, north: 200), Street.point(east: 400, north: 200), end]  // 800m
+        let router = AlternatesRouter(candidates: [short, long])
+        func pick(seconds: TimeInterval) async -> Double {
+            let a = TimedCoordinate(timestamp: Street.base, coordinate: start)
+            let b = TimedCoordinate(timestamp: Street.base + seconds, coordinate: end)
+            return await matcher.match(route([a, b]), using: router).route.distanceMeters
+        }
+        // 5分（1.3m/sで390m）なら近道、10分（780m）なら遠回りの道
+        let fast = await pick(seconds: 300), slow = await pick(seconds: 600)
+        XCTAssertEqual(fast, 400, accuracy: 1)
+        XCTAssertEqual(slow, 800, accuracy: 1)
+        // 歩いては間に合わない速さ（乗り物）なら道を選ばない（直線のまま）
+        let vehicle = await pick(seconds: 60)
+        XCTAssertEqual(vehicle, 400, accuracy: 1)
+    }
+
+    /// 曲の途中で取り直した点があれば、その点を通るように区切って道を選ぶ。
+    /// 始点と終点だけなら、ゆっくり歩いた時間に合う回り道を選んでしまうが、途中の点がまっすぐな道の上にあれば
+    /// まっすぐな道をゆっくり歩いたと分かる
+    func testSparseLegIsRoutedThroughMidSongPoints() async {
+        let start = Street.road[0], end = Street.point(east: 400, north: 0)
+        let a = TimedCoordinate(timestamp: Street.base, coordinate: start)
+        let b = TimedCoordinate(timestamp: Street.base + 600, coordinate: end)
+        // 始点と終点だけ: 10分で400m（1.3m/sなら780m）なので、800mの回り道を選ぶ
+        let endpointsOnly = await matcher.match(route([a, b]), using: DetourRouter()).route
+        XCTAssertEqual(endpointsOnly.distanceMeters, 800, accuracy: 1)
+
+        // 1/4・1/2・3/4 の点が、まっすぐな道の上（GPSの揺れで少しずれる）にある
+        let mids = [(0.25, 4.0), (0.5, -6.0), (0.75, 5.0)].map { fraction, offset in
+            TimedCoordinate(timestamp: Street.base + 600 * fraction,
+                            coordinate: Street.point(east: 400 * fraction, north: offset))
+        }
+        let result = await matcher.match(route([a] + mids + [b]), using: DetourRouter())
+        let out = result.route.segments[0].points
+        XCTAssertEqual(result.route.distanceMeters, 400, accuracy: 30)
+        XCTAssertLessThan(out.map { Geo.project($0.coordinate, onto: [start, end]).distance }.max()!, 10)
+        // 途中の点の時刻はそのまま通る。始まりと終わりの時刻も変えない
+        for mid in mids {
+            XCTAssertLessThan(position(out, at: mid.timestamp).distance(to: mid.coordinate), 1)
+        }
+        XCTAssertEqual(out.first?.timestamp, a.timestamp)
+        XCTAssertEqual(out.last?.timestamp, b.timestamp)
+        XCTAssertTrue(zip(out, out.dropFirst()).allSatisfy { $0.timestamp <= $1.timestamp })
+    }
+
+    // MARK: - 続けて聴いた曲の切れ目
+
+    /// 通り抜けの道を歩きながら曲が切り替わった。切り替わった時の点が GPS の揺れで脇道の方へずれていても、
+    /// 前の曲の終点・次の曲の始点のどちらも行き止まりの脇道に入らず、通った道の上の同じ所になる
+    func testSongBoundaryStaysOnTheRoadWalked() async {
+        for drift in [18.0, 26.0] {
+            var rng = SeededRandom(seed: 4)
+            func walk(from x0: Double, to x1: Double, start: Date) -> [TimedCoordinate] {
+                stride(from: x0, through: x1, by: 5.6).enumerated().map { k, x in
+                    TimedCoordinate(timestamp: start + Double(k) * 4,
+                                    coordinate: DeadEndRouter.point(x, Double.random(in: -3...3, using: &rng)))
+                }
+            }
+            let first = walk(from: -300, to: -5.6, start: Street.base)
+            let switchAt = first.last!.timestamp + 4
+            // 曲が切り替わった時の点（脇道の入り口のそばで、北へずれた）
+            let boundary = TimedCoordinate(timestamp: switchAt, coordinate: DeadEndRouter.point(3, drift))
+            let second = walk(from: 5.6, to: 300, start: switchAt + 4)
+            let songA = first + [boundary], songB = [boundary] + second
+
+            // 前後の曲の位置を使わないと、切れ目が脇道の奥に寄る（直す前の動き）
+            let alone = await matcher.match(route(songA), using: DeadEndRouter())
+            let aloneEnd = alone.route.segments[0].points.last!.coordinate
+            XCTAssertGreaterThan(Geo.project(aloneEnd, onto: [DeadEndRouter.point(-300, 0), DeadEndRouter.point(300, 0)]).distance, 10)
+
+            let a = await matcher.match(route(songA), using: DeadEndRouter(), context: second)
+            let b = await matcher.match(route(songB), using: DeadEndRouter(), context: first)
+            let aPoints = a.route.segments[0].points, bPoints = b.route.segments[0].points
+            let road = [DeadEndRouter.point(-300, 0), DeadEndRouter.point(300, 0)]
+            // どちらも脇道に入らない（通り抜けの道の上）
+            for p in aPoints + bPoints {
+                XCTAssertLessThan(Geo.project(p.coordinate, onto: road).distance, 3, "drift \(drift)")
+            }
+            // 前の曲の終点と次の曲の始点が同じ所。曲の始まり・終わりの時刻はそのまま
+            XCTAssertLessThan(aPoints.last!.coordinate.distance(to: bPoints.first!.coordinate), 3, "drift \(drift)")
+            XCTAssertEqual(aPoints.last?.timestamp, switchAt)
+            XCTAssertEqual(bPoints.first?.timestamp, switchAt)
+            XCTAssertEqual(aPoints.first?.timestamp, songA.first?.timestamp)
+            XCTAssertEqual(bPoints.last?.timestamp, songB.last?.timestamp)
+        }
+    }
+
+    /// 端を隣の曲の端に合わせる。離れすぎていれば合わせない
+    func testJoiningRouteEnds() {
+        let r = route([TimedCoordinate(timestamp: Street.base, coordinate: Street.road[0]),
+                       TimedCoordinate(timestamp: Street.base + 100, coordinate: Street.road[1])])
+        let near = Street.point(east: 300, north: 10), far = Street.point(east: 300, north: 150)
+        XCTAssertEqual(r.withEnd(at: near, maxShift: 80).segments[0].points.last?.coordinate, near)
+        XCTAssertEqual(r.withEnd(at: far, maxShift: 80), r)
+        XCTAssertEqual(r.withStart(at: Street.point(east: 0, north: 5), maxShift: 80).segments[0].points.first?.coordinate,
+                       Street.point(east: 0, north: 5))
+    }
+
+    // MARK: - 歩数・動きの種類
+
+    /// 歩数計の距離があれば、ふつうの速さの見積もりではなく実際に歩いた距離で道を選ぶ
+    func testPedometerDistancePicksTheRoute() async {
+        let start = Street.road[0], end = Street.point(east: 400, north: 0)
+        let a = TimedCoordinate(timestamp: Street.base, coordinate: start)
+        let b = TimedCoordinate(timestamp: Street.base + 600, coordinate: end)
+        // 10分かかったが、途中で長く立ち止まっていて、歩いたのは410m（毎秒約1歩）
+        let paused = MotionTimeline.steady(from: Street.base, seconds: 600, stepsPerSecond: 410.0 / 0.7 / 600,
+                                           activity: .walking)
+        let short = await RoadMatcher(motion: paused).match(route([a, b]), using: DetourRouter()).route
+        XCTAssertEqual(short.distanceMeters, 400, accuracy: 1)
+        // 歩数計でも790m歩いていたなら回り道
+        let long = MotionTimeline.steady(from: Street.base, seconds: 600, stepsPerSecond: 790.0 / 0.7 / 600,
+                                         activity: .walking)
+        let detour = await RoadMatcher(motion: long).match(route([a, b]), using: DetourRouter()).route
+        XCTAssertEqual(detour.distanceMeters, 800, accuracy: 1)
+    }
+
+    /// 乗り物に乗っていた区間は、歩く道に合わせない（直線のまま）
+    func testRidingIsNotMatchedToWalkingRoads() async {
+        let a = TimedCoordinate(timestamp: Street.base, coordinate: Street.road[0])
+        let b = TimedCoordinate(timestamp: Street.base + 400, coordinate: Street.road[2])
+        let car = MotionTimeline.steady(from: Street.base, seconds: 400, stepsPerSecond: 0, activity: .automotive)
+        let result = await RoadMatcher(motion: car).match(route([a, b]), using: FakeRouter())
+        XCTAssertEqual(result.matchedLegs, 0)
+        XCTAssertEqual(result.route.distanceMeters, Street.road[0].distance(to: Street.road[2]), accuracy: 1)
+    }
+
+    /// 自転車なら、歩いては間に合わない速さでも道に合わせる
+    func testCyclingAllowsFasterLegs() async {
+        let start = Street.road[0], end = Street.point(east: 2000, north: 0)
+        let a = TimedCoordinate(timestamp: Street.base, coordinate: start)
+        let b = TimedCoordinate(timestamp: Street.base + 400, coordinate: end)  // 5m/s
+        let walking = await matcher.match(route([a, b]), using: DetourRouter())
+        XCTAssertEqual(walking.matchedLegs, 0)
+        let bike = MotionTimeline.steady(from: Street.base, seconds: 400, stepsPerSecond: 0, activity: .cycling)
+        let cycling = await RoadMatcher(motion: bike).match(route([a, b]), using: DetourRouter())
+        XCTAssertEqual(cycling.matchedLegs, 1)
+        XCTAssertEqual(cycling.route.distanceMeters, 2000, accuracy: 1)
+    }
+
+    /// 歩数がなかった間は、GPS が揺れていてもその場に留める。歩いていたなら動かさない
+    func testHoldsStillWhileNoStepsWereTaken() async {
+        var rng = SeededRandom(seed: 11)
+        let spot = Street.point(east: 100, north: 0)
+        let jittery = (0...30).map { k in
+            TimedCoordinate(timestamp: Street.base + Double(k) * 4,
+                            coordinate: GeoPoint(latitude: spot.latitude + Double.random(in: -12...12, using: &rng) / Street.metersPerDegreeLat,
+                                                 longitude: spot.longitude + Double.random(in: -12...12, using: &rng) / Street.metersPerDegreeLon))
+        }
+        let still = MotionTimeline.steady(from: Street.base, seconds: 120, stepsPerSecond: 0, activity: .stationary)
+        let held = RoadMatcher(motion: still).holdingStill(jittery)
+        XCTAssertEqual(Set(held.map { "\($0.coordinate.latitude),\($0.coordinate.longitude)" }).count, 1)
+        XCTAssertLessThan(held[0].coordinate.distance(to: spot), 6)
+        XCTAssertEqual(held.map(\.timestamp), jittery.map(\.timestamp))
+        let result = await RoadMatcher(motion: still).match(route(jittery), using: FakeRouter())
+        XCTAssertLessThan(result.route.distanceMeters, 1)
+
+        let walking = MotionTimeline.steady(from: Street.base, seconds: 120, stepsPerSecond: 1.8, activity: .walking)
+        XCTAssertEqual(RoadMatcher(motion: walking).holdingStill(jittery), jittery)
+    }
+
+    /// 立ち止まっていて位置が届かなかっただけなら、分からない区間とはみなさない
+    func testStandingStillIsNotAnUnknownStretch() {
+        let p = Street.road[0], t = Street.base
+        let points = [TimedCoordinate(timestamp: t, coordinate: p),
+                      TimedCoordinate(timestamp: t + 300, coordinate: p)]
+        XCTAssertEqual(route(points).unknownStretchCount, 0)
     }
 
     func testSnapsNoisyWalkOntoTheRoad() async {
@@ -124,7 +367,8 @@ final class RoadMatcherTests: XCTestCase {
         })
         let result = await matcher.match(route(gps), using: detour)
         XCTAssertEqual(result.matchedLegs, 0)
-        XCTAssertEqual(result.route.segments[0].points, gps)
+        // 道に合わせられなければ GPS のまま（止まっていた間の揺れだけは抑える）
+        XCTAssertEqual(result.route.segments[0].points, StillnessFilter().apply(gps))
     }
 
     func testRejectsParallelStreet() async {
@@ -140,7 +384,8 @@ final class RoadMatcherTests: XCTestCase {
         let (gps, _) = Street.walk()
         let result = await matcher.match(route(gps), using: FakeRouter(fails: true))
         XCTAssertEqual(result.matchedLegs, 0)
-        XCTAssertEqual(result.route.segments[0].points, gps)
+        // 道に合わせられなければ GPS のまま（止まっていた間の揺れだけは抑える）
+        XCTAssertEqual(result.route.segments[0].points, StillnessFilter().apply(gps))
     }
 
     func testInvariantsAcrossNoiseAndSampling() async {

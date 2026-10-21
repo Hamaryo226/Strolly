@@ -1,6 +1,7 @@
 import Foundation
 
-/// 判定の許容差。ポーリング間隔5秒・通信の揺らぎを前提にした初期値。
+/// 判定の許容差。ポーリング間隔12秒・通信の揺らぎを前提にした初期値。
+/// 観測の途切れ（電波が切れた・取得の失敗が続いた）は60秒まで許す（裏の12秒間隔で4回続けて失敗しても判定できる）
 public struct TrackerConfig: Sendable, Equatable {
     /// 通信遅延などによる再生位置のズレの許容幅（秒）
     public var jitterTolerance: TimeInterval
@@ -8,20 +9,26 @@ public struct TrackerConfig: Sendable, Equatable {
     public var crossfade: TimeInterval
     /// これより長く観測が途切れ、その間に一時停止があった疑いがある場合は検証不能として破棄する（秒）
     public var maxUnverifiedGap: TimeInterval
+    /// これ以内の小さなシーク（前へも後ろへも、秒）は記録から外さない。
+    /// 聴き逃した・聴き直した数秒は、その前後の再生ランをつないで扱う
+    public var smallSeekTolerance: TimeInterval
 
     public init(jitterTolerance: TimeInterval = 2.0,
                 crossfade: TimeInterval = 0,
-                maxUnverifiedGap: TimeInterval = 30) {
+                maxUnverifiedGap: TimeInterval = 60,
+                smallSeekTolerance: TimeInterval = 5) {
         self.jitterTolerance = jitterTolerance
         self.crossfade = crossfade
         self.maxUnverifiedGap = maxUnverifiedGap
+        self.smallSeekTolerance = smallSeekTolerance
     }
 }
 
 /// 再生スナップショット列から「0秒から最後までシーク・スキップなしで聴き切った再生」を検出する状態機械。
 ///
 /// - 一時停止はOK（一時停止ごとに再生ランが分かれる）
-/// - シーク・スキップ・頭出しは破棄
+/// - 数秒（`smallSeekTolerance`）以内の小さなシークはOK（そこで再生ランを分ける）
+/// - それより大きなシーク・スキップ・頭出しは破棄
 /// - 1曲リピートは完走ごとに別の再生として記録
 /// - クロスフェードで早めに次の曲に移っても、次の曲が0秒付近から連続して始まっていれば完走
 ///
@@ -104,10 +111,10 @@ public struct PlaybackTracker {
         let phase: Phase
         if s.isPlaying {
             // 0秒目の実時刻が、直前の観測（＝その時点ではこの曲は始まっていなかった）より後か
-            eligible = s.songZero >= lastObservedAt.addingTimeInterval(-config.jitterTolerance)
+            eligible = s.songZero >= lastObservedAt.addingTimeInterval(-config.jitterTolerance - s.uncertainty)
             phase = .playing(OpenRun(songStartMs: 0, songZero: s.songZero))
         } else {
-            eligible = s.progressMs <= toleranceMs
+            eligible = s.progressMs <= tolerance(s)
             phase = .paused(atMs: 0)
         }
         let play = ActivePlay(id: makeID(), track: track, isEligible: eligible, phase: phase, last: s)
@@ -119,7 +126,8 @@ public struct PlaybackTracker {
         guard var play = active else { return }
         let prev = play.last
         let dt = s.observedAt.timeIntervalSince(prev.observedAt)
-        let tol = toleranceMs
+        // 応答が遅かった観測は時刻がずれている恐れがあるので、その分だけ許容差を広げる
+        let tol = tolerance(s, prev)
         let duration = play.track.durationMs
 
         // 0秒付近に戻った＝リピートで2周目に入った or 頭出し。前の再生を閉じて新しい再生を始める
@@ -134,10 +142,22 @@ public struct PlaybackTracker {
             switch play.phase {
             case .playing(var run):
                 let expected = Int((s.observedAt.timeIntervalSince(run.songZero) * 1000).rounded())
+                // 観測の合間にシークした位置で区切る（直前に観測した位置）
+                let split = min(max(prev.progressMs, run.songStartMs), duration)
                 if s.progressMs > expected + tol {
-                    discard(&play, .seekedForward, at: s.observedAt, events: &events)
+                    if s.progressMs <= expected + tol + smallSeekMs {
+                        // 数秒先へ飛ばしただけ。区切ってそのまま続ける
+                        play.splitRun(run, atSongMs: split, resumingWith: s)
+                    } else {
+                        discard(&play, .seekedForward, at: s.observedAt, events: &events)
+                    }
                 } else if s.progressMs + tol < prev.progressMs {
-                    discard(&play, .seekedBackward, at: s.observedAt, events: &events)
+                    if prev.progressMs - s.progressMs <= tol + smallSeekMs {
+                        // 数秒戻して聴き直しただけ
+                        play.splitRun(run, atSongMs: split, resumingWith: s)
+                    } else {
+                        discard(&play, .seekedBackward, at: s.observedAt, events: &events)
+                    }
                 } else if s.isPlaying {
                     let lag = expected - s.progressMs
                     if lag > tol {
@@ -164,17 +184,19 @@ public struct PlaybackTracker {
                 }
 
             case .paused(let pausedMs):
+                // 一時停止中の数秒のシークは許す（再開したところから、止めた位置の続きとして扱う）
+                let resume = OpenRun(songStartMs: pausedMs, songZero: s.songZero, notBefore: play.runs.last?.wallEnd)
                 if !s.isPlaying {
-                    if abs(s.progressMs - pausedMs) > tol {
+                    if abs(s.progressMs - pausedMs) > tol + smallSeekMs {
                         discard(&play, s.progressMs > pausedMs ? .seekedForward : .seekedBackward,
                                 at: s.observedAt, events: &events)
                     }
-                } else if s.progressMs + tol < pausedMs {
+                } else if s.progressMs + tol + smallSeekMs < pausedMs {
                     discard(&play, .seekedBackward, at: s.observedAt, events: &events)
-                } else if s.progressMs > pausedMs + Int(dt * 1000) + tol {
+                } else if s.progressMs > pausedMs + Int(dt * 1000) + tol + smallSeekMs {
                     discard(&play, .seekedForward, at: s.observedAt, events: &events)
                 } else {
-                    play.phase = .playing(OpenRun(songStartMs: pausedMs, songZero: s.songZero))
+                    play.phase = .playing(resume)
                 }
             }
         }
@@ -211,7 +233,7 @@ public struct PlaybackTracker {
         let skipReason: DiscardReason = sameTrack ? .restarted : .skipped
         let duration = play.track.durationMs
         let dt = s.observedAt.timeIntervalSince(play.last.observedAt)
-        let jitter = config.jitterTolerance
+        let jitter = config.jitterTolerance + max(s.uncertainty, play.last.uncertainty)
 
         switch play.phase {
         case .playing(let run):
@@ -236,7 +258,7 @@ public struct PlaybackTracker {
                 }
             }
         case .paused(let pausedMs):
-            if pausedMs >= duration - crossfadeMs - toleranceMs {
+            if pausedMs >= duration - crossfadeMs - tolerance(s, play.last) {
                 complete(&play, events: &events)
             } else {
                 discard(&play, skipReason, at: s.observedAt, events: &events)
@@ -246,9 +268,9 @@ public struct PlaybackTracker {
 
     private func isFreshStart(_ s: PlaybackSnapshot, after date: Date) -> Bool {
         if s.isPlaying {
-            return s.songZero >= date.addingTimeInterval(-config.jitterTolerance)
+            return s.songZero >= date.addingTimeInterval(-config.jitterTolerance - s.uncertainty)
         }
-        return s.progressMs <= toleranceMs
+        return s.progressMs <= tolerance(s)
     }
 
     private func complete(_ play: inout ActivePlay, events: inout [TrackerEvent]) {
@@ -287,7 +309,13 @@ public struct PlaybackTracker {
     // MARK: - helpers
 
     private var toleranceMs: Int { Int((config.jitterTolerance * 1000).rounded()) }
+    /// 観測の時刻の不確かさを足した許容差（ミリ秒）
+    private func tolerance(_ snapshots: PlaybackSnapshot...) -> Int {
+        let extra = snapshots.map(\.uncertainty).max() ?? 0
+        return toleranceMs + Int((extra * 1000).rounded())
+    }
     private var crossfadeMs: Int { Int((config.crossfade * 1000).rounded()) }
+    private var smallSeekMs: Int { Int((config.smallSeekTolerance * 1000).rounded()) }
     private func seconds(_ ms: Int) -> TimeInterval { Double(ms) / 1000 }
 }
 
@@ -316,6 +344,17 @@ private struct ActivePlay {
     mutating func append(_ run: PlayRun) {
         if run.songEndMs > run.songStartMs { runs.append(run) }
     }
+
+    /// 小さなシークのところで再生ランを区切り、シーク後の位置から続ける。
+    /// 曲内の位置は区切った所からつなぎ（聴き逃した・聴き直した数秒は前後のランに含める）、
+    /// 実時刻は前のランの終わりより前に戻らないようにする
+    mutating func splitRun(_ run: OpenRun, atSongMs split: Int, resumingWith s: PlaybackSnapshot) {
+        let closed = run.closed(atSongMs: split)
+        append(closed)
+        // シークしてすぐ一時停止したなら、区切った所で止まっているものとして続ける
+        phase = s.isPlaying ? .playing(OpenRun(songStartMs: split, songZero: s.songZero, notBefore: closed.wallEnd))
+                            : .paused(atMs: split)
+    }
 }
 
 private enum Phase {
@@ -329,10 +368,14 @@ private struct OpenRun {
     private var zeroSum: TimeInterval
     private var sampleCount: Int
 
-    init(songStartMs: Int, songZero: Date) {
+    /// このランが始まった実時刻の下限（小さなシークで前へ飛ばしたとき、前のランと実時刻が重ならないように）
+    private let notBefore: Date?
+
+    init(songStartMs: Int, songZero: Date, notBefore: Date? = nil) {
         self.songStartMs = songStartMs
         self.zeroSum = songZero.timeIntervalSinceReferenceDate
         self.sampleCount = 1
+        self.notBefore = notBefore
     }
 
     /// 複数回の観測の平均で0秒目の実時刻を推定（通信遅延のばらつきを均す）
@@ -344,8 +387,10 @@ private struct OpenRun {
     }
 
     func closed(atSongMs end: Int) -> PlayRun {
-        PlayRun(songStartMs: songStartMs, songEndMs: end,
-                wallStart: songZero.addingTimeInterval(Double(songStartMs) / 1000),
-                wallEnd: songZero.addingTimeInterval(Double(end) / 1000))
+        let start = songZero.addingTimeInterval(Double(songStartMs) / 1000)
+        let wallStart = notBefore.map { max(start, $0) } ?? start
+        return PlayRun(songStartMs: songStartMs, songEndMs: end,
+                       wallStart: wallStart,
+                       wallEnd: max(wallStart, songZero.addingTimeInterval(Double(end) / 1000)))
     }
 }

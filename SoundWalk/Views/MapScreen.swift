@@ -5,136 +5,814 @@ import SwiftUI
 
 /// メイン画面。処理が終わった曲から順にルートが地図に現れる（半リアルタイム）。
 /// 再生中の曲はルートを描かず、上部のバナーに「再生中」とだけ表示する。
+/// 常時記録なので記録ボタンはない。記録を始められないときと、許可の案内があるときだけ下部にカードを出す。
+/// 曲ごとのジャケットの吹き出しは、画面上で重なったら1つにまとめて曲数を出す。
 struct MapScreen: View {
     @Environment(AppModel.self) private var model
-    @AppStorage("crossfadeSeconds") private var crossfade: Double = 0
+    /// 横向き（高さが詰まっている）。シートの代わりに左に浮かべるパネルで曲を出し、再生中のバーも左に寄せる
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @Query(filter: #Predicate<TrackPlayRecord> { $0.statusRaw == "processed" },
            sort: \TrackPlayRecord.observedAt)
     private var processedPlays: [TrackPlayRecord]
 
-    @Query(sort: \RecordingSession.startedAt, order: .reverse)
-    private var sessions: [RecordingSession]
-
     @State private var position: MapCameraPosition = .userLocation(fallback: .automatic)
     @State private var overlays: [PlayOverlay] = []
     @State private var selectedID: UUID?
     @State private var scrubMs: Double = 0
-    @State private var cameraDistance: Double = 1000
-    @State private var showAllSessions = false
-    @State private var startBlocker: AppModel.StartBlocker?
-    @State private var isStarting = false
+    /// 今のカメラの高さ（タップの当たり判定の幅に使う）。地図を動かすたびに変わるが、画面の描き直しは要らないので
+    /// 見張られない入れ物に入れる（@State にすると、動かしている間ずっと画面全体を描き直して重くなる）
+    @State private var camera = CameraBox()
+    /// デコードしたルートの置き場（曲の番号ごと。道沿い補正でルートが変わったものだけデコードし直す）
+    @State private var routeCache = RouteCache()
+    /// 地図の中身の作り直しの予約
+    @State private var overlayRebuildTask: Task<Void, Never>?
+    @State private var showAllDays = false
+    /// 記録閲覧モード（日付と時間帯を選んで、その間の記録だけを見る）
+    @State private var isBrowsing = false
+    /// 記録閲覧モードで見る日と時間帯
+    @State private var browseDay = Calendar.current.startOfDay(for: Date())
+    @State private var halfDay: HalfDay = .allDay
+    /// 記録閲覧モードを始める前の地図の見え方（終えたら戻す）
+    @State private var cameraBeforeBrowsing: MapCamera?
+    /// 見えている曲に地図を合わせる予約（続けて変えたときは最後の1回だけ動かす）
+    @State private var fitTask: Task<Void, Never>?
+    /// 上の帯を出し入れした時刻（出し入れの途中で地図を合わせないように待つ）
+    @State private var browseBarChangedAt = Date.distantPast
+    /// 記録閲覧モードの帯を小さくまとめているか（地図を指で動かすとまとめ、タップで元に戻す）
+    @State private var isBrowseBarMinimized = false
+    /// 記録閲覧モードの帯の高さと、地図の見えている高さ（帯で隠れる分を空けて、曲のルートを地図に合わせる）
+    @State private var browseBarHeight: CGFloat = 0
+    @State private var mapVisibleHeight: CGFloat = 0
+    @State private var showsHistory = false
+    /// プレイヤーから移った、アルバム・アーティストのページ
+    @State private var musicRoute: MusicRoute?
+    /// 再生中のバーをタップしたときのプレイヤー
+    @State private var showsPlayer = false
+    /// ミュージックのタブ（Apple Music のホーム）を出しているか
+    @State private var showsMusicHome = false
+    /// プレイヤーを開いている（開こうとしている）間。プレイヤーは縦に固定するので、横向きで曲を選んだまま開くと
+    /// 地図も縦に回る。その間に縦向きのシートが出てプレイヤーとぶつからないよう、シートを出さない
+    @State private var isPlayerUp = false
+    /// プレイヤーが実際に画面に出ている間（出す・閉じる途中で止まったままになっていないかを確かめる）
+    @State private var isPlayerOnScreen = false
+    /// 向きを変えている最中。回り終わってから縦向きのシートを出す（回っている途中で出すと、位置と高さがずれる）
+    @State private var isRotating = false
+    /// 詳細シートを閉じ終わったらプレイヤーを開く（シートは同時に2つ出せないため）
+    @State private var opensPlayerAfterDismiss = false
+    /// 最後にピンチ・ドラッグした時刻。指を離したときに届くタップを無視するのに使う
+    /// （カメラの変化は現在地の追従でも起きるので使えない）
+    @State private var gesturedAt = Date.distantPast
+    /// 最後にピンチした時刻（指を離したときに届くタップを無視する）
+    @State private var pinchedAt = Date.distantPast
+    /// 画面上の位置でまとめた吹き出し。カメラが動くたびに作り直す
+    @State private var clusters: [BalloonCluster] = []
+    /// 開始地点の点も、画面上で重なったら1つにまとめる（縮小してルートが見えなくなったとき）
+    @State private var dotClusters: [DotCluster] = []
+    /// まとまりをタップしたときに、下のシートで一覧にする曲
+    @State private var clusterIDs: [UUID]?
+    /// シートの中身の高さ（余白が出ないよう中身に合わせる）。出す前に見えないところで測っておく
+    @State private var sheetHeight: CGFloat = 200
+    /// 実際に出たシートの中身の幅。測る幅をこれにそろえる（iOS のバージョンでシートの左右の余白が違う）
+    @State private var sheetActualWidth: CGFloat?
+    /// 向きの切り替えの回数。続けて回したとき、古い切り替えの待ちを捨てる
+    @State private var rotationCount = 0
+    /// シートに出している中身。閉じるアニメーションの間も中身が消えないよう、閉じ終わるまで残す
+    @State private var shownSelectedID: UUID?
+    @State private var shownClusterIDs: [UUID]?
+    /// シートを出しているか。中身の高さを測ってから出すため、選択とは別に持つ
+    @State private var isSheetShown = false
+    /// 下に浮かべている再生中のバー・案内カードの高さ。地図の安全領域をその分空け、Mapsの表記をその上に出す
+    @State private var bottomBarHeight: CGFloat = 0
+    /// 地図を指で動かしたので、地図が止まったらシートを引っ込める。
+    /// 動かし始めた瞬間に引っ込めると、シートの閉じるアニメーションの間 iOS が触れた操作を止めるので、
+    /// 動かしている途中の地図が止まり（ガクッとなり）、地図の下の余白も途中で変わって中心がずれていた
+    @State private var closesSheetWhenMapStops = false
+    /// シートの上端と画面の下端（画面全体の座標）。シートを指で引き下げたときに、Mapsの表記と縮んだバーを追従させる
+    /// シートの上端（出入り・引き下げの間は毎フレーム変わる）。地図の画面全体を毎フレーム描き直すと重いので、
+    /// 画面の状態には持たず、下のバーだけが読む（`SheetFollowingBar`）
+    @State private var sheetTracker = SheetTracker()
+    @State private var screenBottom: CGFloat = 0
+    @State private var bottomSafeArea: CGFloat = 0
 
     private var coordinator: RecordingCoordinator { model.coordinator }
     private var selected: PlayOverlay? { overlays.first { $0.id == selectedID } }
 
     var body: some View {
         MapReader { proxy in
-            Map(position: $position, selection: $selectedID) {
+            ZStack {
+            Map(position: $position) {
                 UserAnnotation()
+                trailContent
                 routeContent
                 selectionContent
             }
+            // iOS 27 の MapKit が上端に付ける帯を消す（代わりに TopEdgeBlur のなめらかなぼかしを出す）
+            .background(MapEdgeEffectRemover().frame(width: 0, height: 0))
             .mapControls {
                 MapUserLocationButton()
                 MapCompass()
                 MapScaleView()
             }
-            .onMapCameraChange { context in
-                cameraDistance = context.camera.distance
-            }
-            .onTapGesture { point in
-                if let coordinate = proxy.convert(point, from: .local) {
-                    handleTap(at: GeoPoint(coordinate))
+            // 動かしている間のまとめ直しは1秒に30回まで（曲が多いと重い）。止まったときに必ずもう一度まとめる
+            .onMapCameraChange(frequency: .continuous) { context in
+                camera.distance = context.camera.distance
+                camera.mapCamera = context.camera
+                let now = CACurrentMediaTime()
+                // 記録閲覧モードで地図を指で動かしたら、上の帯を小さくまとめて地図を広く見せる
+                if isBrowsing, !isBrowseBarMinimized, now >= camera.programmaticMoveUntil,
+                   Date().timeIntervalSince(browseBarChangedAt) > 0.8 {
+                    withAnimation(.snappy(duration: 0.35)) { isBrowseBarMinimized = true }
                 }
+                // アプリが動かしている間（曲を選んだ・記録閲覧モードの出入りなど）はまとめ直さない。終わったときにまとめる
+                guard now >= camera.programmaticMoveUntil, now - camera.lastReclusterAt >= 1.0 / 30 else { return }
+                camera.lastReclusterAt = now
+                recluster(proxy: proxy)
             }
+            .onMapCameraChange(frequency: .onEnd) { context in
+                recluster(proxy: proxy)
+                closeSheetAfterMapStopped(proxy: proxy, camera: context.camera)
+            }
+            .onChange(of: overlays, initial: true) { recluster(proxy: proxy) }
+            .onChange(of: selectedID) { recluster(proxy: proxy) }
+            // 下のバーやシートの分だけ地図の安全領域を空け、Mapsの表記と選んだルートが隠れないようにする。
+            // シートが出入りする・引っ張られる間も、その上端に合わせて動く（アニメーションは付けない＝ずれない）
+            .safeAreaPadding(.bottom, isLandscape ? 0 : mapBottomInset)
+            // 横向きは、左の列（パネルと再生中のバー）の分だけ空け、選んだルートと Maps の表記がその右に出るようにする
+            .safeAreaPadding(.leading, isLandscape && hasLeftColumn ? Self.landscapeColumnWidth + 16 : 0)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height - $0.safeAreaInsets.top - $0.safeAreaInsets.bottom } action: {
+                mapVisibleHeight = $0
+            }
+            // 横向きでは、地図は左の列の分だけ安全領域を空けているので、SwiftUI はその分（画面の左側）を地図の外とみなし、
+            // そこでのスワイプ・ピンチが地図に届かない（地図の UIKit の部品自体は画面いっぱいにある）。
+            // 画面いっぱいの透明な層を重ね、触れた所をそのまま地図の部品に渡す
+            if isLandscape && hasLeftColumn {
+                MapTouchForwarder()
+                    .ignoresSafeArea()
+            }
+            }
+            // タップ・ピンチ・ドラッグは、地図を包む画面いっぱいの枠で受ける。地図は安全領域を空けた分だけ枠が内側に寄るので、
+            // 地図に付けると、横向きで左の列の分（画面の左側）のタップが届かない
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            // 地図を動かしたらシートを引っ込める
+            .simultaneousGesture(MagnifyGesture()
+                .onChanged { _ in mapGestured(); pinchedAt = Date() }
+                .onEnded { _ in gesturedAt = Date(); pinchedAt = Date() })
+            .simultaneousGesture(DragGesture(minimumDistance: 8)
+                .onChanged { _ in mapGestured() }
+                .onEnded { _ in gesturedAt = Date() })
+            // タップは地図の UIKit の部品で直接受ける（MapTapCatcher）。SwiftUI のタップは、地図が慣性で動いている間の
+            // 1回目のタップを地図が「止める」ために使ってしまい届かない（2回目でやっと反応していた）。
+            // 位置は画面全体の座標で、吹き出しの位置とそろえる
+            .background(MapTapCatcher { point in handleTap(at: point, proxy: proxy) }
+                .frame(width: 0, height: 0))
         }
-        .safeAreaInset(edge: .top) { nowPlayingBanner }
-        .safeAreaInset(edge: .bottom) {
-            if selectedID == nil { recordButton }
+        .navigationDestination(isPresented: $showsHistory) { HistoryView() }
+        .navigationDestination(isPresented: $showsMusicHome) { MusicHomeView(onOpenPlayer: openPlayer) }
+        // プレイヤーの曲名・アーティスト名から移る、アルバム・アーティストのページ（下に再生中のバー。タップするとプレイヤーを開く）。
+        // そのページの中からさらに移るとき（アーティストのページから作品へ、など）も同じページを使う
+        .navigationDestination(item: $musicRoute) { musicPage($0) }
+        // 詳細シートとは別の画面に付ける（同じ画面に2つ付けると片方しか出ない）
+        .background {
+            Color.clear
+                // 画面の上端まで使う。下に引いて閉じる動きはプレイヤー側で付ける
+                .onChange(of: showsPlayer) { _, shown in if !shown { isPlayerUp = false } }
+                .fullScreenCover(isPresented: $showsPlayer, onDismiss: {
+                    isPlayerUp = false
+                }) {
+                    PlayerSheet(onClose: { showsPlayer = false }, onShow: showMusic)
+                        .presentationBackground(.clear)
+                        // 実際に画面に出ているか。閉じた知らせ（onDismiss）が届かなくても、消えたらフラグを戻す
+                        .onAppear { isPlayerOnScreen = true }
+                        .onDisappear {
+                            isPlayerOnScreen = false
+                            showsPlayer = false
+                            isPlayerUp = false
+                        }
+                }
         }
+        // 地図の上端はマップアプリと同じく、下に向かって薄れていくぼかしにする（帯のようなバーの背景は出さない）
+        .hiddenNavigationBarBackground()
+        .mapsLikeTopEdge()
+        // 別の画面へ移るときはシートを閉じる
+        .onDisappear { closeSheet() }
+        // 地図の安全領域には入れず、上に重ねる（安全領域に入れると、帯の出し入れや大きさが変わるたびに地図全体がずれる）。
+        // 地図を合わせるときは、帯で隠れる分を上に空ける（`fitVisibleRoutes`）
+        .overlay(alignment: .top) {
+            VStack(spacing: 8) {
+                if isBrowsing {
+                    browseBar
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { browseBarHeight = $0 }
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+                errorBanner
+            }
+            .animation(.snappy(duration: 0.3), value: coordinator.lastError)
+        }
+        // 記録閲覧モードで日付・時間帯を変えたら、見えている曲が収まるように地図を動かす
+        .onChange(of: halfDay) { if isBrowsing { fitVisibleRoutes() } }
+        .onChange(of: browseDay) { if isBrowsing { fitVisibleRoutes() } }
+        // 日付・時間帯を変えたときに軽く手応えを返す
+        .sensoryFeedback(.selection, trigger: browseDay)
+        .sensoryFeedback(.selection, trigger: halfDay)
+        // 地図の安全領域とは別に重ねる（バーの変形のアニメーションで地図やMapsの表記が動かないように）
+        // 向きの切り替えは iOS の回転に任せる（別にアニメーションを付けると、バーが回転と別に飛んで見える）
+        .overlay(alignment: isLandscape ? .bottomLeading : .bottom) {
+            if isLandscape { landscapeColumn } else { bottomBar }
+        }
+        .onChange(of: isLandscape) { rotated() }
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY + $0.safeAreaInsets.bottom } action: {
+            screenBottom = $0
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { bottomSafeArea = $0 }
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                Picker("表示", selection: $showAllSessions) {
-                    Text("今回").tag(false)
-                    Text("すべて").tag(true)
+            // 切り替え自体がガラスなので、ツールバーの共通のガラスは重ねない（二重に見える）
+            // 記録閲覧モードの間も出したままにする（「すべて」の中のモードなので「すべて」を選んだまま。
+            // 「今日」を選ぶとモードを終えて今日に戻る）
+            if #available(iOS 26.0, *) {
+                ToolbarItem(placement: .topBarLeading) { dayPicker }
+                    .sharedBackgroundVisibility(.hidden)
+            } else {
+                ToolbarItem(placement: .topBarLeading) { dayPicker }
+            }
+            // 記録閲覧モード: 日付と時間帯を選んで、その間に聴いた曲と歩いた道を見る。
+            // 「すべて」を選んだときだけ出す（今日だけを見ているときは要らない）
+            if showAllDays || isBrowsing {
+                ToolbarItem(placement: .topBarTrailing) {
+                    // 入っている間は色を付けて、もう一度押すと終える（切り替えのボタン）
+                    Button {
+                        isBrowsing ? endBrowsing() : startBrowsing()
+                    } label: {
+                        Image(systemName: "calendar")
+                            .symbolVariant(isBrowsing ? .fill : .none)
+                            .foregroundStyle(isBrowsing ? Color.accentColor : Color.primary)
+                            .contentTransition(.symbolEffect(.replace))
+                    }
+                    .accessibilityLabel(isBrowsing ? "記録閲覧モードを終える" : "記録閲覧モード")
+                    .accessibilityAddTraits(isBrowsing ? .isSelected : [])
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 140)
+            }
+            // ミュージックのタブ（Apple Music のホーム・検索・プレイリスト）。Apple Music を使うときだけ
+            if model.service == .appleMusic {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        closeSheet()
+                        showsMusicHome = true
+                    } label: {
+                        Image(systemName: "music.note.house")
+                    }
+                    .accessibilityLabel("ミュージック")
+                }
             }
             ToolbarItem(placement: .topBarTrailing) {
-                NavigationLink { HistoryView() } label: { Image(systemName: "list.bullet") }
+                // シートを閉じてから移る（シートは地図の画面の上に出ているので、そのままだと履歴の上に残る）
+                Button {
+                    closeSheet()
+                    showsHistory = true
+                } label: {
+                    Image(systemName: "gearshape")
+                }
+                .accessibilityLabel("設定と再生履歴")
             }
         }
-        .sheet(isPresented: Binding(get: { selected != nil }, set: { if !$0 { selectedID = nil } })) {
-            if let selected {
-                PlayDetailSheet(overlay: selected, scrubMs: $scrubMs)
-                    .presentationDetents([.height(230)])
-                    .presentationBackgroundInteraction(.enabled(upThrough: .height(230)))
-                    .presentationDragIndicator(.visible)
+        // 出す前に中身の高さを測る（出してから高さが変わると、シートが2段階で動いてもたつく）
+        .background(alignment: .top) {
+            sheetContent
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(width: sheetActualWidth ?? sheetContentWidth)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                    if height > 0 { sheetHeight = max(height, Self.minimumSheetHeight) }
+                }
+                .hidden()
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        // 横向きではシートを出さない（左のパネルで出す）。向きを変えたときは、選んだ曲のままシートとパネルを入れ替える
+        .sheet(isPresented: Binding(get: { isSheetShown && !isLandscape && !isRotating && !isPlayerUp },
+                                    set: { if !$0 && !isLandscape && !isRotating && !isPlayerUp { closeSheet() } }),
+               onDismiss: {
+                   sheetTracker.top = nil
+                   if !isSheetPresented {
+                       shownSelectedID = nil
+                       shownClusterIDs = nil
+                   }
+                   if opensPlayerAfterDismiss {
+                       opensPlayerAfterDismiss = false
+                       presentPlayer()
+                   }
+               }) {
+            sheetContent
+                .fixedSize(horizontal: false, vertical: true)
+                // 下限の高さより低い中身は上に寄せる
+                .frame(maxHeight: .infinity, alignment: .top)
+                // 指で引き下げている間も上端を追う（Mapsの表記と縮んだバーを一緒に動かす）
+                .background(SheetTopReader { [sheetTracker] in sheetTracker.top = $0 })
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                    // 縦向きで出ているときの幅だけ覚える（回っている途中の幅は使わない）
+                    if width > 0, !isRotating, !isLandscape { sheetActualWidth = width }
+                }
+                // 高さが変わったら、今の高さを選んだ状態にそろえる（選んでいる高さが外れると、低いまま残ることがある）
+                .presentationDetents([.height(sheetHeight)],
+                                     selection: Binding(get: { .height(sheetHeight) }, set: { _ in }))
+                .presentationBackgroundInteraction(.enabled(upThrough: .height(sheetHeight)))
+                .presentationDragIndicator(.visible)
+        }
+        .onChange(of: isSheetPresented) { _, presented in
+            if presented {
+                syncShownContent()
+                // 中身を差し替えて高さを測り終えてから出す
+                DispatchQueue.main.async { isSheetShown = true }
+            } else {
+                isSheetShown = false
             }
         }
-        .onChange(of: overlayKey, initial: true) { rebuildOverlays() }
+        .onChange(of: selectedID) { if isSheetPresented { syncShownContent() } }
+        .onChange(of: clusterIDs) { if isSheetPresented { syncShownContent() } }
+        // 切り替えた瞬間（「今日」「すべて」のつまみが動き出す前）に地図の中身を作り直すと一瞬止まるので、
+        // 1コマ待ってから作り直す。続けて変わったときは最後の1回だけ
+        .onChange(of: overlayKey, initial: true) { _, _ in
+            overlayRebuildTask?.cancel()
+            overlayRebuildTask = Task { @MainActor in
+                await Task.yield()
+                try? await Task.sleep(for: .milliseconds(16))
+                guard !Task.isCancelled else { return }
+                rebuildOverlays()
+            }
+        }
+        // 全部の曲のルートを前もって作っておく（「すべて」に切り替えたときに、その場でデコードしない）
+        .task(id: processedPlays.count) { await routeCache.warm(processedPlays) }
         .onChange(of: selectedID) { _, newValue in
             scrubMs = 0
             guard let overlay = overlays.first(where: { $0.id == newValue }),
-                  let camera = overlay.route.cameraPosition() else { return }
-            withAnimation(.easeInOut) { position = camera }
+                  let camera = overlay.route.detailCameraPosition else { return }
+            // シートが上がるのと同じ速さ・同じ動き方で、ルートをシートの上の空いた所へ映す
+            // （地図の下の余白は、シートの高さを測り終えた次の描画で決まるので、その後に動かす）
+            moveCamera(to: camera, duration: Self.sheetMotionDuration)
         }
-        .alert(blockerTitle, isPresented: Binding(get: { startBlocker != nil }, set: { if !$0 { startBlocker = nil } })) {
-            if startBlocker != .permissionPending && startBlocker != .locationRestricted {
-                Button("設定を開く") { model.locationPermission.openSettings() }
+    }
+
+    private var isSheetPresented: Bool { selected != nil || clusterIDs != nil }
+
+    private var isLandscape: Bool { verticalSizeClass == .compact }
+
+    /// シートの高さの下限。iOS 27 は低いシートを細い丸いカプセルの形に縮めて出し、中身が切れる
+    /// （その場で聴いた曲はシークバーがないので低くなる）。中身が低くても、この高さで出して上に寄せる
+    static let minimumSheetHeight: CGFloat = 130
+
+    /// 横向きの左の列の幅（パネルと再生中のバー）
+    private static let landscapeColumnWidth: CGFloat = 360
+
+    /// 横向きで左の列に何か出ているか
+    private var hasLeftColumn: Bool {
+        isSheetPresented || coordinator.isRecording || model.recordingBlocker != nil
+    }
+
+    /// 横向きの左の列。上に曲のパネル（選んだときだけ）、下に案内カードと再生中のバー（マップアプリの横向きと同じ）
+    private var landscapeColumn: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if isSheetPresented {
+                landscapePanel
+                    .transition(.move(edge: .leading).combined(with: .opacity))
             }
-            Button("閉じる", role: .cancel) {}
-        } message: {
-            Text(blockerMessage)
+            Spacer(minLength: 0)
+            if !isSheetPresented {
+                recordingNotice
+                    .transition(.opacity)
+            }
+            if coordinator.isRecording {
+                // 歌詞はバーのすぐ上・右寄せ（パネルを出している間は、上がパネルなので出さない）
+                if !isSheetPresented {
+                    MapLyricsPill(maxWidth: Self.landscapeColumnWidth, onTap: openPlayer)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .transition(.opacity)
+                }
+                NowPlayingBar(nowPlaying: coordinator.nowPlaying, compactness: 0, onTap: openPlayer)
+            }
         }
+        .frame(width: Self.landscapeColumnWidth)
+        .padding(.leading, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
+        .animation(.snappy(duration: 0.3), value: isSheetPresented)
+        .animation(.snappy(duration: 0.3), value: model.recordingBlocker)
+    }
+
+    /// 横向きの曲のパネル。中身はシートと同じ。高さが足りなければ中で送る
+    private var landscapePanel: some View {
+        ViewThatFits(in: .vertical) {
+            panelContent
+            ScrollView { panelContent }
+                .scrollIndicators(.hidden)
+        }
+        // 閉じるのは地図をタップ・動かしたとき（縦向きのシートと同じ。右上は曲詳細の Spotify のアイコンが使う）
+        .glassCard(cornerRadius: 26)
+    }
+
+    private var panelContent: some View {
+        sheetContent
+            .padding(.bottom, 16)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// シートの中身。一覧と詳細の切り替えはぼかしながら入れ替える
+    @ViewBuilder
+    private var sheetContent: some View {
+        let shownSelected = overlays.first { $0.id == shownSelectedID }
+        let members = members(of: shownClusterIDs)
+        ZStack(alignment: .top) {
+            if let shownSelected {
+                PlayDetailSheet(overlay: shownSelected, scrubMs: $scrubMs,
+                                siblings: members.map(\.id), onSwitch: { selectedID = $0 })
+                    .transition(.blurReplace)
+            } else if shownClusterIDs != nil {
+                ClusterPickerSheet(overlays: members, onSelect: { selectedID = $0 })
+                    .transition(.blurReplace)
+            }
+        }
+        .animation(.snappy(duration: 0.25), value: shownSelectedID == nil)
+    }
+
+    /// シートの中身の幅（iOS 26 以降のシートは画面の端から少し離れて浮かぶ）
+    private var sheetContentWidth: CGFloat {
+        // シートは縦向きでしか出さないので、横向きの間も縦向きの幅で測っておく（縦に戻したときすぐ正しい高さで出せる）
+        let bounds = UIScreen.main.bounds
+        let screen = min(bounds.width, bounds.height)
+        if #available(iOS 26.0, *) { return screen - 18 }
+        return screen
+    }
+
+    private func syncShownContent() {
+        shownSelectedID = selectedID
+        shownClusterIDs = clusterIDs
+    }
+
+    /// まとまりの曲（再生した順）
+    private func members(of ids: [UUID]?) -> [PlayOverlay] {
+        guard let ids else { return [] }
+        return overlays.filter { ids.contains($0.id) }
+            .sorted { ($0.startedAt ?? .distantPast) < ($1.startedAt ?? .distantPast) }
+    }
+
+
+    private var dayPicker: some View {
+        Picker("表示", selection: Binding(
+            get: { showAllDays },
+            set: { all in
+                // 記録閲覧モードの間に「今日」を選んだら、モードを終えて今日の記録に合わせる
+                let leavesBrowsing = isBrowsing && !all
+                if leavesBrowsing { endBrowsing(restoresCamera: false) }
+                withAnimation(.snappy(duration: 0.3)) { showAllDays = all }
+                if leavesBrowsing { fitVisibleRoutes() }
+            })) {
+            Text("今日").tag(false)
+            Text("すべて").tag(true)
+        }
+        .pickerStyle(.segmented)
+        .frame(width: 140)
+    }
+
+    // MARK: - 記録閲覧モード
+
+    /// 記録閲覧モードの上の帯。日付を前後に送る・選ぶ、時間帯（終日・午前・午後）を切り替える、閉じる。
+    /// 地図を指で動かすと、日付・時間帯・曲数だけの小さな丸い帯にまとめる（タップで元に戻す）。
+    /// 同じガラスの形を変えて、大きい帯と小さい帯の間をつなぐ
+    private var browseBar: some View {
+        let minimized = isBrowseBarMinimized
+        return ZStack {
+            if minimized {
+                minimizedBrowseBar
+                    .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .top)))
+            } else {
+                fullBrowseBar
+                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+            }
+        }
+        .frame(maxWidth: minimized ? nil : .infinity)
+        .glassCard(cornerRadius: minimized ? 22 : 24)
+        .contentShape(RoundedRectangle(cornerRadius: minimized ? 22 : 24, style: .continuous))
+        // 帯を左右になぞっても日を送れる（左へなぞると次の日、右へなぞると前の日。写真アプリと同じ向き）。
+        // 帯の余白でも受けられるよう全体を当たりにし、ボタンや切り替えの操作とも両立させる
+        .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { value in
+            let dx = value.translation.width
+            guard !isBrowseBarMinimized, abs(dx) > 50, abs(dx) > abs(value.translation.height) * 1.5 else { return }
+            stepBrowseDay(dx < 0 ? 1 : -1)
+        })
+        .padding(.horizontal, 16)
+        .animation(.snappy(duration: 0.35), value: minimized)
+        .animation(.snappy(duration: 0.3), value: browseDay)
+        .animation(.snappy(duration: 0.3), value: halfDay)
+    }
+
+    /// 小さくまとめた帯。タップで元の大きさに戻す
+    private var minimizedBrowseBar: some View {
+        Button {
+            browseBarChangedAt = Date()
+            withAnimation(.snappy(duration: 0.35)) { isBrowseBarMinimized = false }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "calendar")
+                Text("\(Self.dayLabel(browseDay))・\(halfDay.label)")
+                    .contentTransition(.numericText())
+                Text(browseSummary)
+                    .foregroundStyle(.secondary)
+                    .contentTransition(.numericText())
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("記録閲覧の絞り込み: \(Self.dayLabel(browseDay))、\(halfDay.label)、\(browseSummary)")
+        .accessibilityHint("開く")
+    }
+
+    private var fullBrowseBar: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 4) {
+                Button { stepBrowseDay(-1) } label: {
+                    Image(systemName: "chevron.left").frame(width: 36, height: 36)
+                }
+                .disabled(olderDay == nil)
+                .accessibilityLabel("前の日")
+                Menu {
+                    // 日ごとの曲数も出す（どの日にどれだけ聴いたかが選ぶ前に分かる）
+                    Picker("日付", selection: $browseDay) {
+                        ForEach(recordedDayCounts, id: \.day) { entry in
+                            Text("\(Self.dayLabel(entry.day))　\(entry.count)曲").tag(entry.day)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(Self.dayLabel(browseDay)).contentTransition(.numericText())
+                        Image(systemName: "chevron.down").font(.caption2.weight(.bold))
+                    }
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity, minHeight: 36)
+                }
+                .menuOrder(.fixed)
+                Button { stepBrowseDay(1) } label: {
+                    Image(systemName: "chevron.right").frame(width: 36, height: 36)
+                }
+                .disabled(newerDay == nil)
+                .accessibilityLabel("次の日")
+            }
+            .font(.body.weight(.semibold))
+            Picker("時間帯", selection: $halfDay) {
+                ForEach(HalfDay.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            Text(browseSummary)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .contentTransition(.numericText())
+        }
+        .padding(12)
+    }
+
+    /// 見えている曲数と歩いた距離
+    private var browseSummary: String {
+        let plays = visiblePlays
+        guard !plays.isEmpty else { return "この時間帯の記録はありません" }
+        let meters = plays.compactMap(\.distanceMeters).reduce(0, +)
+        return "\(plays.count)曲・\(TimeText.distance(meters))"
+    }
+
+    private var olderDay: Date? { recordedDays.first { $0 < browseDay } }
+    private var newerDay: Date? { recordedDays.last { $0 > browseDay } }
+
+    private func stepBrowseDay(_ direction: Int) {
+        guard let day = direction < 0 ? olderDay : newerDay else { return }
+        browseDay = day
+    }
+
+    /// 記録閲覧モードを始める。いちばん新しい記録の日の終日から見る。
+    /// 始める前の見え方を覚えておき、終えたら戻す
+    private func startBrowsing() {
+        guard !isBrowsing else { return }
+        closeSheet()
+        cameraBeforeBrowsing = camera.mapCamera
+        browseDay = recordedDays.first ?? Calendar.current.startOfDay(for: Date())
+        halfDay = .allDay
+        browseBarChangedAt = Date()
+        isBrowseBarMinimized = false
+        withAnimation(.snappy(duration: 0.35)) { isBrowsing = true }
+        fitVisibleRoutes()
+    }
+
+    /// 記録閲覧モードを終える。始める前の見え方に戻す（「今日」に移るときは今日の記録に合わせる）
+    private func endBrowsing(restoresCamera: Bool = true) {
+        guard isBrowsing else { return }
+        closeSheet()
+        fitTask?.cancel()
+        browseBarChangedAt = Date()
+        withAnimation(.snappy(duration: 0.35)) { isBrowsing = false }
+        if restoresCamera, let saved = cameraBeforeBrowsing {
+            camera.programmaticMoveUntil = CACurrentMediaTime() + 0.6
+            withAnimation(.snappy(duration: 0.5)) { position = .camera(saved) }
+        } else if restoresCamera {
+            fitVisibleRoutes()
+        }
+        cameraBeforeBrowsing = nil
+    }
+
+    private func openPlayer() {
+        // 出しているかは showsPlayer で決める（isPlayerUp は onDismiss で戻すが、「…」のメニューを開いたまま
+        // 閉じると onDismiss が呼ばれず、true のまま残ってバーを押しても開かなくなっていた）
+        guard !(showsPlayer && isPlayerOnScreen) else { return }
+        // 出すことにはなっているのに画面に出ていない（メニューを閉じている最中などで出し損ねた）ときは、出し直す
+        if showsPlayer {
+            showsPlayer = false
+            Task { @MainActor in presentPlayer() }
+            return
+        }
+        // 横向きはシートを出していない（左のパネル）ので、閉じ終わりを待たずに開く（待つと開かない）。
+        // 横向きのパネルは開いたまま残す（プレイヤーを閉じて横向きに戻ったら、続きを見られる）
+        if isSheetShown && !isLandscape {
+            opensPlayerAfterDismiss = true
+            closeSheet()
+            // シートを閉じ終わった知らせが届かないこともある。少し待っても開いていなければ、そのまま開く
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(0.8))
+                if opensPlayerAfterDismiss {
+                    opensPlayerAfterDismiss = false
+                    presentPlayer()
+                }
+            }
+        } else {
+            presentPlayer()
+        }
+    }
+
+    /// プレイヤーを閉じて、アルバム・アーティストのページへ移る（閉じ終わってから移る。閉じる途中で移ると、
+    /// プレイヤーが閉じきらないうちに画面が切り替わって見える）。ページから開いたプレイヤーなら、そのページを置き換える
+    private func showMusic(_ route: MusicRoute) {
+        showsPlayer = false
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(0.45))
+            closeSheet()
+            musicRoute = route
+        }
+    }
+
+    private func musicPage(_ route: MusicRoute) -> some View {
+        MusicPage(route: route, onOpenPlayer: openPlayer)
+    }
+
+    /// プレイヤーを出す（横向きにも対応しているので、向きはそのまま）
+    private func presentPlayer() {
+        isPlayerUp = true
+        showsPlayer = true
+        // 別の画面を閉じている最中などで出し損ねたら、もう一度だけ出し直す
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1))
+            guard showsPlayer, !isPlayerOnScreen else { return }
+            showsPlayer = false
+            try? await Task.sleep(for: .seconds(0.1))
+            isPlayerUp = true
+            showsPlayer = true
+        }
+    }
+
+    /// 向きが変わったとき。回り終わるまで縦向きのシートを待たせ、選んでいるルートを新しい画面の形に合わせて映し直す
+    private func rotated() {
+        isRotating = true
+        rotationCount += 1
+        let count = rotationCount
+        Task { @MainActor in
+            // 画面の大きさが変わり終わるまで待つ（端末によって回転にかかる時間が違う。
+            // 途中で縦向きのシートを出すと、横向きの細いシートの形のまま残る）
+            try? await Task.sleep(for: .milliseconds(350))
+            var last = Self.windowSize()
+            for _ in 0..<20 {
+                try? await Task.sleep(for: .milliseconds(80))
+                let size = Self.windowSize()
+                if size == last { break }
+                last = size
+            }
+            try? await Task.sleep(for: .milliseconds(120))
+            guard count == rotationCount else { return }
+            isRotating = false
+            guard !isPlayerUp, let overlay = selected, let camera = overlay.route.detailCameraPosition else { return }
+            withAnimation(.snappy(duration: 0.4)) { position = camera }
+        }
+    }
+
+    /// 今の画面（ウィンドウ）の大きさ
+    private static func windowSize() -> CGSize {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        return scene?.windows.first { $0.isKeyWindow }?.bounds.size ?? scene?.windows.first?.bounds.size ?? .zero
+    }
+
+    private func mapGestured() {
+        gesturedAt = Date()
+        // シートは地図が止まってから引っ込める（指を離して慣性で動き終わったとき）
+        if isSheetPresented { closesSheetWhenMapStops = true }
+    }
+
+    /// 地図の下に空ける余白（再生中のバー・シートの分）
+    private var mapBottomInset: CGFloat {
+        max(bottomBarHeight, mapSheetInset)
+    }
+
+    /// 地図を指で動かし終わったら、シートを引っ込める。地図の下の余白が減ると地図の中心が下へずれるので、
+    /// その分だけカメラを動かして、見えている地図をその場に留める（余白とカメラを同時に変えるので、見た目は動かない）
+    private func closeSheetAfterMapStopped(proxy: MapProxy, camera current: MapCamera) {
+        guard closesSheetWhenMapStops else { return }
+        closesSheetWhenMapStops = false
+        guard isSheetPresented else { return }
+        let before = mapBottomInset
+        closeSheet()
+        guard !isLandscape else { return }
+        let delta = before - mapBottomInset
+        guard delta > 0.5, let center = proxy.convert(current.centerCoordinate, to: .local),
+              let target = proxy.convert(CGPoint(x: center.x, y: center.y + delta / 2), from: .local) else { return }
+        camera.programmaticMoveUntil = CACurrentMediaTime() + 0.2
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            position = .camera(MapCamera(centerCoordinate: target, distance: current.distance,
+                                         heading: current.heading, pitch: current.pitch))
+        }
+    }
+
+
+    private func closeSheet() {
+        closesSheetWhenMapStops = false
+        selectedID = nil
+        clusterIDs = nil
     }
 
     // MARK: - 記録を始められないとき
 
-    private var blockerTitle: String {
-        switch startBlocker {
-        case .reducedAccuracy?: return "正確な位置情報が必要です"
-        case .permissionPending?: return "位置情報の確認に答えてください"
-        default: return "位置情報が使えません"
-        }
-    }
-
-    private var blockerMessage: String {
-        switch startBlocker {
-        case .locationDenied?:
-            return "設定 > SoundWalk > 位置情報 で「このAppの使用中」を選んでください。"
-        case .locationRestricted?:
+    private func blockerMessage(_ blocker: AppModel.StartBlocker) -> String {
+        switch blocker {
+        case .locationDenied:
+            return "位置情報が許可されていません。設定 > SoundWalk > 位置情報 で「常に」を選んでください。"
+        case .locationRestricted:
             return "スクリーンタイムなどの制限で、このiPhoneでは位置情報を使えません。"
-        case .reducedAccuracy?:
-            return "曲ごとのルートを記録するには、正確な位置情報が必要です。設定 > SoundWalk > 位置情報 で「正確な位置情報」をオンにしてください。"
-        case .permissionPending?:
-            return "確認に答えてから、もう一度「記録を開始」を押してください。"
-        case nil:
-            return ""
+        case .reducedAccuracy:
+            return "「正確な位置情報」がオフです。設定 > SoundWalk > 位置情報 でオンにしてください。"
+        case .permissionPending:
+            return "位置情報の利用を許可すると、記録が始まります。"
         }
     }
 
     // MARK: - マップの中身
+
+    /// 今日歩いた軌跡。曲のルートの下に薄く描く（記録できているかが一目で分かる）
+    @MapContentBuilder
+    private var trailContent: some MapContent {
+        if !showAllDays && !isBrowsing {
+            ForEach(Array(coordinator.trail.enumerated()), id: \.offset) { _, line in
+                if line.count >= 2 {
+                    MapPolyline(coordinates: line)
+                        .stroke(.gray.opacity(0.55),
+                                style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round, dash: [2, 5]))
+                }
+            }
+        }
+    }
 
     @MapContentBuilder
     private var routeContent: some MapContent {
         ForEach(overlays) { overlay in
             let isSelected = overlay.id == selectedID
             let isDimmed = selectedID != nil && !isSelected
-            ForEach(Array(overlay.route.polylines.enumerated()), id: \.offset) { _, line in
-                MapPolyline(coordinates: line.map(\.clCoordinate))
+            ForEach(Array(overlay.lines.enumerated()), id: \.offset) { _, line in
+                MapPolyline(coordinates: line)
                     .stroke(overlay.color.opacity(isDimmed ? 0.3 : 1),
                             style: StrokeStyle(lineWidth: isSelected ? 7 : 4, lineCap: .round, lineJoin: .round))
             }
-            if let start = overlay.route.startPoint {
-                Annotation(overlay.title, coordinate: start.clCoordinate, anchor: .center) {
-                    StartBadge(color: overlay.color, isSelected: isSelected)
-                        .opacity(isDimmed ? 0.4 : 1)
+        }
+        ForEach(dotClusters) { dot in
+            let isSelected = dot.id == selectedID
+            Annotation("", coordinate: dot.coordinate.clCoordinate, anchor: .center) {
+                StartDot(color: dot.color, isSelected: isSelected)
+                    .opacity(selectedID != nil && !isSelected ? 0.4 : 1)
+                    .allowsHitTesting(false)
+            }
+            .annotationTitles(.hidden)
+        }
+        // 曲の真ん中あたりの地点にジャケットの吹き出し。曲を開くのはここをタップしたときだけ
+        ForEach(clusters) { cluster in
+            if let overlay = overlays.first(where: { $0.id == cluster.id }) {
+                let isSelected = overlay.id == selectedID
+                Annotation(overlay.title, coordinate: cluster.coordinate.clCoordinate, anchor: .bottom) {
+                    // タップは handleTap で画面座標から判定する（Mapの選択に任せると、選択が外れてしまう）
+                    ArtworkBalloon(url: overlay.artworkURL, color: overlay.color, isSelected: isSelected,
+                                   count: cluster.memberIDs.count)
+                        .opacity(selectedID != nil && !isSelected ? 0.4 : 1)
+                        .allowsHitTesting(false)
+                        .accessibilityLabel(cluster.memberIDs.count > 1
+                                            ? "\(overlay.title) ほか\(cluster.memberIDs.count - 1)曲"
+                                            : "\(overlay.title) — \(overlay.artist)")
                 }
-                .annotationTitles(isSelected ? .visible : .hidden)
-                .tag(overlay.id)
+                .annotationTitles(.hidden)
             }
         }
     }
@@ -150,7 +828,7 @@ struct MapScreen: View {
                 }
                 .annotationTitles(.hidden)
             }
-            if let pin = selected.route.coordinate(atSongMs: Int(scrubMs)) {
+            if selected.hasMovement, let pin = selected.route.coordinate(atSongMs: Int(scrubMs)) {
                 Annotation(TimeText.songPosition(Int(scrubMs)), coordinate: pin.clCoordinate, anchor: .bottom) {
                     ScrubPin(color: selected.color)
                 }
@@ -167,21 +845,84 @@ struct MapScreen: View {
         var showAll: Bool
     }
 
-    private var latestSessionID: UUID? { sessions.first?.id }
-
     private var visiblePlays: [TrackPlayRecord] {
-        showAllSessions ? processedPlays : processedPlays.filter { $0.session?.id == latestSessionID }
+        let calendar = Calendar.current
+        func start(_ play: TrackPlayRecord) -> Date { play.startedAt ?? play.observedAt }
+        guard isBrowsing else {
+            guard !showAllDays else { return processedPlays }
+            let today = calendar.startOfDay(for: Date())
+            return processedPlays.filter { start($0) >= today }
+        }
+        return processedPlays.filter { play in
+            let date = start(play)
+            guard calendar.isDate(date, inSameDayAs: browseDay) else { return false }
+            let hour = calendar.component(.hour, from: date)
+            switch halfDay {
+            case .allDay: return true
+            case .morning: return hour < 12
+            case .afternoon: return hour >= 12
+            }
+        }
     }
 
     private var overlayKey: OverlayKey {
         OverlayKey(ids: visiblePlays.map(\.playID), versions: visiblePlays.map(\.roadMatchedAt),
-                   showAll: showAllSessions)
+                   showAll: showAllDays || isBrowsing)
+    }
+
+    /// 記録がある日（新しい順）
+    private var recordedDays: [Date] { recordedDayCounts.map(\.day) }
+
+    /// 記録がある日と、その日の曲数（新しい順）
+    private var recordedDayCounts: [(day: Date, count: Int)] {
+        let calendar = Calendar.current
+        var counts: [Date: Int] = [:]
+        for play in processedPlays {
+            counts[calendar.startOfDay(for: play.startedAt ?? play.observedAt), default: 0] += 1
+        }
+        return counts.sorted { $0.key > $1.key }.map { (day: $0.key, count: $0.value) }
+    }
+
+    private static func dayLabel(_ day: Date) -> String {
+        let calendar = Calendar.current
+        if calendar.isDateInToday(day) { return "今日" }
+        if calendar.isDateInYesterday(day) { return "昨日" }
+        let sameYear = calendar.component(.year, from: day) == calendar.component(.year, from: Date())
+        let style = Date.FormatStyle(locale: Locale(identifier: "ja_JP")).month(.defaultDigits).day().weekday(.short)
+        return day.formatted(sameYear ? style : style.year(.defaultDigits))
+    }
+
+    /// 見えている曲のルートがすべて収まるように地図を動かす。
+    /// 地図の上の吹き出し（overlays）は少しあとで作り直されるので、それを待たずに、これから見える曲から決める。
+    /// 続けて呼ばれたとき（日付を送り続けた等）は、最後の1回だけ動かす
+    private func fitVisibleRoutes() {
+        closeSheet()
+        fitTask?.cancel()
+        // 上の帯が出きって（引っ込みきって）から合わせる。途中だと、帯の下に隠れる所まで含めて合わせてしまう
+        let settle = 0.35 - Date().timeIntervalSince(browseBarChangedAt)
+        fitTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(max(settle, 0.05)))
+            guard !Task.isCancelled else { return }
+            let routes = visiblePlays.compactMap { routeCache.route(for: $0) }
+            // 記録がない時間帯は動かさない（何もない所へ飛ばない）
+            // 上に重ねた帯で隠れる分を空けて合わせる（帯は地図の安全領域に入れていない）
+            let covered = isBrowsing && mapVisibleHeight > 0 ? min(0.5, (browseBarHeight + 8) / mapVisibleHeight) : 0
+            guard let camera = PlayRoute.cameraPosition(for: routes, padding: 0.15, topCoveredFraction: covered) else { return }
+            self.camera.programmaticMoveUntil = CACurrentMediaTime() + 0.6
+            withAnimation(.snappy(duration: 0.5)) { position = camera }
+        }
     }
 
     private func rebuildOverlays() {
-        overlays = visiblePlays.enumerated().compactMap { index, record in
-            PlayOverlay(record: record, color: RoutePalette.color(at: index))
+        let built = visiblePlays.enumerated().compactMap { index, record -> PlayOverlay? in
+            let entry = routeCache.entry(for: record)
+            return PlayOverlay(record: record, color: RoutePalette.color(at: index), route: entry.route,
+                               lines: entry.lines, hasMovement: entry.hasMovement)
         }
+        // 地図の中身の入れ替えはアニメーションさせない（曲の線と吹き出しが多いと、入れ替えのアニメーションが重い）
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { overlays = built }
         if let selectedID, !overlays.contains(where: { $0.id == selectedID }) {
             self.selectedID = nil
         }
@@ -189,105 +930,323 @@ struct MapScreen: View {
 
     // MARK: - タップ
 
-    /// ルートの近くをタップしたらその曲を選択。選択中の曲のルートならシークバーをその地点に合わせる
-    private func handleTap(at coordinate: GeoPoint) {
-        // 画面上でおよそ指1本分（ズームに応じて変える）
-        let threshold = max(15, cameraDistance * 0.04)
-
-        if let selected, let hit = selected.route.nearest(to: coordinate), hit.distanceMeters <= threshold {
-            withAnimation(.snappy) { scrubMs = Double(hit.songMs) }
+    /// 選択中の曲のルートをタップしたらシークバーをその地点に合わせる。それ以外の所なら選択を外す。
+    /// 曲を選ぶのはジャケットの吹き出しだけ（ルートの近くでピンチしたときに勝手に開かないように）
+    private func handleTap(at point: CGPoint, proxy: MapProxy) {
+        // ピンチの指を離した直後に届くタップだけ無視する（1本指で動かしたあとのタップは、すぐでも受ける）
+        guard Date().timeIntervalSince(pinchedAt) > 0.25 else { return }
+        if let hit = balloonHit(at: point, proxy: proxy) {
+            open(hit)
             return
         }
-        let hits = overlays.compactMap { overlay -> (UUID, Int, Double)? in
-            guard let hit = overlay.route.nearest(to: coordinate), hit.distanceMeters <= threshold else { return nil }
-            return (overlay.id, hit.songMs, hit.distanceMeters)
+        guard let selected, let coordinate = proxy.convert(point, from: .global).map(GeoPoint.init) else {
+            clusterIDs = nil
+            return
         }
-        if let best = hits.min(by: { $0.2 < $1.2 }) {
-            selectedID = best.0
-            // onChange(selectedID) で 0 に戻るので次のフレームで合わせる
-            DispatchQueue.main.async { scrubMs = Double(best.1) }
+        // 画面上でおよそ指1本分（ズームに応じて変える）
+        let threshold = max(15, camera.distance * 0.04)
+        if let hit = selected.route.nearest(to: coordinate), hit.distanceMeters <= threshold {
+            withAnimation(.snappy) { scrubMs = Double(hit.songMs) }
         } else {
-            selectedID = nil
+            closeSheet()
         }
+    }
+
+    /// 吹き出し（下の尖りが曲の真ん中の地点）に当たったか。重なっていれば手前（後に描いた方）を選ぶ
+    private func balloonHit(at point: CGPoint, proxy: MapProxy) -> BalloonCluster? {
+        for cluster in clusters.reversed() {
+            guard let anchor = proxy.convert(cluster.coordinate.clCoordinate, to: .global) else { continue }
+            let size = ArtworkBalloon.height(isSelected: cluster.id == selectedID)
+            let rect = CGRect(x: anchor.x - size / 2, y: anchor.y - size, width: size, height: size).insetBy(dx: -6, dy: -6)
+            if rect.contains(point) { return cluster }
+        }
+        return nil
+    }
+
+    /// 1曲ならその曲を開く。まとまりなら、下のシートにジャケットを再生した順に並べて選んでもらう
+    private func open(_ cluster: BalloonCluster) {
+        if cluster.memberIDs.count > 1 {
+            selectedID = nil
+            clusterIDs = cluster.memberIDs
+        } else {
+            clusterIDs = nil
+            selectedID = cluster.id
+        }
+    }
+
+    // MARK: - 吹き出しのまとめ
+
+    /// 画面上で重なる吹き出しを1つにまとめる。代表は新しい曲（後に描く＝手前）。
+    /// 選択中の曲は常に単独で出し、それに重なる吹き出しは出さない（Mapの注釈は重なり順を指定できないため）
+    private func recluster(proxy: MapProxy) {
+        let side = ArtworkBalloon.height(isSelected: false)
+        let selectedAnchor = selected?.middle.flatMap { proxy.convert($0.clCoordinate, to: .local) }
+        let selectedSide = ArtworkBalloon.height(isSelected: true)
+        var result: [BalloonCluster] = []
+        var anchors: [CGPoint?] = []
+        for overlay in overlays.reversed() {
+            guard let middle = overlay.middle else { continue }
+            let anchor = proxy.convert(middle.clCoordinate, to: .local)
+            if overlay.id != selectedID, let anchor, let selectedAnchor,
+               abs(selectedAnchor.x - anchor.x) < (side + selectedSide) / 2,
+               anchor.y - selectedAnchor.y < selectedSide, selectedAnchor.y - anchor.y < side {
+                continue
+            }
+            if overlay.id != selectedID, let anchor,
+               let index = anchors.indices.first(where: { i in
+                   guard result[i].id != selectedID, let other = anchors[i] else { return false }
+                   return abs(other.x - anchor.x) < side && abs(other.y - anchor.y) < side
+               }) {
+                result[index].memberIDs.append(overlay.id)
+            } else {
+                result.append(BalloonCluster(id: overlay.id, coordinate: middle, memberIDs: [overlay.id]))
+                anchors.append(anchor)
+            }
+        }
+        // 古い順に描いて、新しい曲を手前にする
+        let newValue = Array(result.reversed())
+        if newValue != clusters { clusters = newValue }
+        reclusterDots(proxy: proxy)
+    }
+
+    /// 開始地点の点を、画面上で重なるものどうし1つにまとめる。選択中の曲の点は常に単独で出す
+    private func reclusterDots(proxy: MapProxy) {
+        let side: CGFloat = 12
+        var result: [DotCluster] = []
+        var anchors: [CGPoint?] = []
+        for overlay in overlays.reversed() {
+            guard let start = overlay.route.startPoint else { continue }
+            let anchor = proxy.convert(start.clCoordinate, to: .local)
+            let isMerged = overlay.id != selectedID && anchor.map { anchor in
+                anchors.indices.contains { i in
+                    guard result[i].id != selectedID, let other = anchors[i] else { return false }
+                    return abs(other.x - anchor.x) < side && abs(other.y - anchor.y) < side
+                }
+            } == true
+            if !isMerged {
+                result.append(DotCluster(id: overlay.id, coordinate: start, color: overlay.color))
+                anchors.append(anchor)
+            }
+        }
+        let newValue = Array(result.reversed())
+        if newValue != dotClusters { dotClusters = newValue }
     }
 
     // MARK: - オーバーレイUI
 
     @ViewBuilder
-    private var nowPlayingBanner: some View {
-        if coordinator.isRecording {
-            HStack(spacing: 10) {
-                if let now = coordinator.nowPlaying {
-                    Image(systemName: now.isPlaying ? "waveform" : "pause.fill")
-                        .symbolEffect(.variableColor.iterative, isActive: now.isPlaying)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(now.isPlaying ? "再生中" : "一時停止中")
-                            .font(.caption2).foregroundStyle(.secondary)
-                        Text("\(now.track.title) — \(now.track.artist)")
-                            .font(.subheadline.weight(.medium))
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 8)
-                    SpotifyMark(size: 21)
-                } else {
-                    Image(systemName: "music.note")
-                    Text("再生を待っています…").font(.subheadline)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
-            .padding(.horizontal, 16)
-        }
+    private var errorBanner: some View {
         if let error = coordinator.lastError {
             Text(error)
                 .font(.footnote)
                 .padding(10)
-                .background(.red.opacity(0.15), in: RoundedRectangle(cornerRadius: 10))
+                .glassCard(cornerRadius: 14, tint: .red)
                 .padding(.horizontal, 16)
+                .transition(.move(edge: .top).combined(with: .opacity))
         }
     }
 
-    private var recordButton: some View {
-        Button {
-            if coordinator.isRecording {
-                coordinator.stop()
-            } else {
-                isStarting = true
-                Task {
-                    startBlocker = await model.startRecording(crossfade: crossfade)
-                    if startBlocker == nil { showAllSessions = false }
-                    isStarting = false
+    /// 下に浮かべる案内カードと再生中のバー。シートが出ている間、バーはジャケットだけの丸に縮んでシートの上に乗る。
+    /// 縦の位置と縮み具合はシートの上端に毎フレーム合わせる（アニメーションを重ねると、はねたりガクンとずれたりする）。
+    /// 毎フレーム変わるのはこのバーだけで、地図の画面は描き直さない（`SheetFollowingBar`）
+    private var bottomBar: some View {
+        SheetFollowingBar(tracker: sheetTracker, screenBottom: screenBottom, bottomSafeArea: bottomSafeArea,
+                          sheetHeight: sheetHeight, gap: Self.compactBarGap) { compactness in
+            VStack(spacing: 8) {
+                if !isSheetPresented {
+                    recordingNotice
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                if coordinator.isRecording {
+                    NowPlayingBar(nowPlaying: coordinator.nowPlaying, compactness: compactness,
+                                  onTap: openPlayer)
+                        // 今の1行の歌詞を、バーの右上に小さく浮かべる。高さは測らない（出入りや折り返しで地図と Maps の表記を動かさない）。
+                        // 左下の Maps の表記と重ならないよう右に寄せ、シートが出るとすぐ消す
+                        .overlay(alignment: .topTrailing) {
+                            MapLyricsPill(onTap: openPlayer)
+                                .alignmentGuide(.top) { $0[.bottom] + 8 }
+                                .opacity(max(0, 1 - compactness * 3))
+                                .allowsHitTesting(compactness == 0)
+                        }
+                        .padding(.horizontal, 16)
                 }
             }
-        } label: {
-            Label(coordinator.isRecording ? "記録を終了" : "記録を開始",
-                  systemImage: coordinator.isRecording ? "stop.fill" : "record.circle")
-                .font(.headline)
-                .padding(.horizontal, 24)
-                .padding(.vertical, 14)
+            .animation(.snappy(duration: 0.3), value: isSheetPresented)
+            .animation(.snappy(duration: 0.3), value: model.recordingBlocker)
+        } onBarHeight: { height in
+            if !isSheetPresented && sheetTracker.top == nil { bottomBarHeight = height }
         }
-        .buttonStyle(.borderedProminent)
-        .tint(coordinator.isRecording ? Color.red : Color.accentColor)
-        .disabled(isStarting)
-        .clipShape(Capsule())
-        .padding(.bottom, 8)
+    }
+
+    /// シートの上端と縮んだバーの間（シートは指定の高さより少し上まで来るので、その分も含む）
+    private static let compactBarGap: CGFloat = 12
+
+    /// 地図の下に空ける、シートの分の余白。シートの出入りの間も毎フレーム変えず、出し始めに出しきったときの高さにする
+    /// （毎フレーム変えると地図が毎フレーム並べ直されてカクつく。出しきったときの高さなら、選んだルートはすぐシートの上に映る）
+    private var mapSheetInset: CGFloat {
+        guard isSheetPresented, !isLandscape, sheetHeight > 0 else { return 0 }
+        return max(0, sheetHeight - bottomSafeArea)
+    }
+
+    /// シートが上がる速さ。地図のカメラもこれに合わせて動かす
+    private static let sheetMotionDuration: TimeInterval = 0.45
+
+    /// 地図のカメラを動かす。動かしている間は吹き出しのまとめ直しを毎フレームしない（終わったときに1回まとめる）
+    private func moveCamera(to target: MapCameraPosition, duration: TimeInterval) {
+        camera.programmaticMoveUntil = CACurrentMediaTime() + duration + 0.1
+        DispatchQueue.main.async {
+            withAnimation(.smooth(duration: duration)) { position = target }
+        }
+    }
+
+    /// 記録を始められないときと、許可の案内があるときだけ出す
+    @ViewBuilder
+    private var recordingNotice: some View {
+        if let blocker = model.recordingBlocker {
+            VStack(spacing: 8) {
+                Text(blockerMessage(blocker))
+                    .font(.footnote)
+                    .multilineTextAlignment(.center)
+                if blocker == .permissionPending {
+                    Button("位置情報の利用を許可") { model.locationPermission.request() }
+                        .glassProminentButton()
+                } else if blocker != .locationRestricted {
+                    Button("設定を開く") { model.locationPermission.openSettings() }
+                        .glassProminentButton()
+                }
+            }
+            .statusCard()
+        } else if coordinator.isRecording && !model.locationPermission.isAlways {
+            Button {
+                model.locationPermission.requestAlways()
+            } label: {
+                Text("アプリを閉じても記録を続け、Dynamic Island の位置情報の表示を出さないようにするには、位置情報を「常に」にしてください")
+                    .font(.caption)
+            }
+            .statusCard()
+        } else if coordinator.isRecording && model.needsReloginForBackfill {
+            Button {
+                Task { await model.login() }
+            } label: {
+                Text("アプリが止まっていた間の曲を補うには、Spotifyにログインし直してください")
+                    .font(.caption)
+            }
+            .statusCard()
+        } else if !coordinator.isRecording && !model.isAutoRecordingEnabled {
+            Text("常時記録はオフです（右上の一覧 > 設定 でオンにできます）")
+                .font(.footnote)
+                .statusCard()
+        }
     }
 }
 
-private struct StartBadge: View {
+/// 開始地点の点のまとまり。`id` は代表の曲
+private struct DotCluster: Identifiable, Equatable {
+    let id: UUID
+    let coordinate: GeoPoint
+    let color: Color
+}
+
+/// 画面上で重なった吹き出しのまとまり。`id` は代表（手前に出す）の曲
+private struct BalloonCluster: Identifiable, Equatable {
+    let id: UUID
+    let coordinate: GeoPoint
+    var memberIDs: [UUID]
+}
+
+private extension PlayOverlay {
+    /// 吹き出しを出す地点（曲の真ん中で鳴っていた所）
+    var middle: GeoPoint? { route.coordinate(atSongMs: durationMs / 2) }
+}
+
+private extension View {
+    func statusCard() -> some View {
+        padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity)
+            .glassCard(cornerRadius: 18)
+            .padding(.horizontal, 16)
+    }
+}
+
+/// ルートの開始地点の小さな丸
+private struct StartDot: View {
     let color: Color
     let isSelected: Bool
 
     var body: some View {
-        Image(systemName: "music.note")
-            .font(.system(size: isSelected ? 14 : 10, weight: .bold))
-            .foregroundStyle(.white)
-            .frame(width: isSelected ? 28 : 20, height: isSelected ? 28 : 20)
-            .background(color, in: Circle())
+        Circle()
+            .fill(color)
+            .frame(width: isSelected ? 12 : 9, height: isSelected ? 12 : 9)
             .overlay(Circle().stroke(.white, lineWidth: 2))
-            .shadow(radius: 2)
+            .shadow(radius: 1)
+    }
+}
+
+/// ジャケット画像だけの吹き出し。下の尖りがルート上の曲の真ん中の地点を指す
+private struct ArtworkBalloon: View {
+    let url: URL?
+    let color: Color
+    let isSelected: Bool
+    /// まとめた曲数。2以上なら右上にバッジを出す
+    var count = 1
+    @State private var appeared = false
+
+    private var size: CGFloat { isSelected ? 52 : 40 }
+
+    /// 尖りの先から上端までの高さ（=幅）。タップ判定に使う
+    static func height(isSelected: Bool) -> CGFloat { (isSelected ? 52 : 40) + 6 + 7 }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Artwork(url: url, size: size, placeholderTint: color)
+                .padding(3)
+                .background(.white, in: RoundedRectangle(cornerRadius: SpotifyBrand.artworkCornerRadius + 3))
+            Triangle()
+                .fill(.white)
+                .frame(width: 12, height: 7)
+        }
+        .overlay(alignment: .topTrailing) {
+            if count > 1 {
+                Text("\(count)")
+                    .contentTransition(.numericText(value: Double(count)))
+                    .font(.caption2.weight(.bold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 5)
+                    .frame(minWidth: 20, minHeight: 20)
+                    .background(color, in: Capsule())
+                    .overlay(Capsule().stroke(.white, lineWidth: 1.5))
+                    .offset(x: 8, y: -8)
+            }
+        }
+        .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
+        // 出てくるときは小さい所からふわっと（まとめ直しで入れ替わるときもカクッとしない）
+        .scaleEffect(appeared ? 1 : 0.4, anchor: .bottom)
+        .opacity(appeared ? 1 : 0)
+        .onAppear { withAnimation(.snappy(duration: 0.3)) { appeared = true } }
+        .animation(.snappy(duration: 0.3), value: isSelected)
+        .animation(.snappy(duration: 0.3), value: count)
+        .animation(.snappy(duration: 0.3), value: url)
+    }
+}
+
+/// ジャケット画像（加工せず角丸だけ付ける。ガイドライン）
+struct Artwork: View {
+    let url: URL?
+    var size: CGFloat
+    var placeholderTint: Color = .secondary
+    /// Spotify のガイドラインでは小さい表示は4pt、大きい表示は8pt
+    var cornerRadius: CGFloat = SpotifyBrand.artworkCornerRadius
+
+    var body: some View {
+        AsyncImage(url: url) { image in
+            image.resizable().scaledToFill()
+        } placeholder: {
+            placeholderTint.opacity(0.25)
+                .overlay(Image(systemName: "music.note").foregroundStyle(placeholderTint))
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
     }
 }
 
@@ -317,6 +1276,125 @@ private struct Triangle: Shape {
             p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
             p.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
             p.closeSubpath()
+        }
+    }
+}
+
+private extension View {
+    /// 上端のぼかしをマップアプリと同じ、下に向かってなめらかに消えるぼかしにする
+    func mapsLikeTopEdge() -> some View {
+        // 横向きでは左右に Dynamic Island の分の安全領域があるので、画面の端までぼかす
+        overlay(alignment: .top) { TopEdgeBlur().ignoresSafeArea(edges: .horizontal) }
+    }
+
+    /// ツールバーの背景を出さない。iOS 27 では古い指定（toolbarBackground）が効かず、不透明な帯が出る
+    @ViewBuilder
+    func hiddenNavigationBarBackground() -> some View {
+        if #available(iOS 18.0, *) {
+            toolbarBackgroundVisibility(.hidden, for: .navigationBar)
+        } else {
+            toolbarBackground(.hidden, for: .navigationBar)
+        }
+    }
+}
+
+/// 地図のカメラの高さの入れ物（見張られないので、変えても画面を描き直さない）
+/// 詳細シートの上端（画面全体の座標）。シートの出入り・引き下げの間は毎フレーム変わる
+@MainActor
+@Observable
+final class SheetTracker {
+    var top: CGFloat?
+}
+
+/// シートの上端を毎フレーム追いかける下のバー。毎フレーム描き直すのはこの中だけ
+private struct SheetFollowingBar<Content: View>: View {
+    let tracker: SheetTracker
+    let screenBottom: CGFloat
+    let bottomSafeArea: CGFloat
+    let sheetHeight: CGFloat
+    let gap: CGFloat
+    /// 縮み具合（0=バー、1=丸）から中身を作る
+    @ViewBuilder let content: (CGFloat) -> Content
+    let onBarHeight: (CGFloat) -> Void
+
+    var body: some View {
+        // シートが画面の下を覆っている高さ。シートがなければ0
+        let coverage = tracker.top.map { max(0, screenBottom - $0) } ?? 0
+        // シートが上がりきるまでの割合で縮め、引き下げにもついていく
+        let compactness = sheetHeight > 0 ? min(1, max(0, (coverage - bottomSafeArea) / sheetHeight)) : 0
+        content(compactness)
+            .padding(.bottom, max(8, coverage - bottomSafeArea + gap))
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }, action: onBarHeight)
+    }
+}
+
+private final class CameraBox {
+    var distance: Double = 1000
+    /// 今の地図のカメラ（記録閲覧モードを終えたときに、始める前の見え方に戻すのに使う）
+    var mapCamera: MapCamera?
+    /// アプリがカメラを動かしている間の終わりの時刻（その間は吹き出しのまとめ直しを毎フレームしない）
+    var programmaticMoveUntil: CFTimeInterval = 0
+    /// 最後に吹き出しをまとめ直した時刻
+    var lastReclusterAt: CFTimeInterval = 0
+}
+
+/// デコードしたルートと、地図に描く線の置き場。同じ曲で道沿い補正の時刻が変わっていなければ、前に作ったものを使う。
+/// 「今日」と「すべて」の切り替えで、全部の曲のルートをその場でデコード・変換すると、切り替えた瞬間に重くなるので、
+/// 地図を開いたとき・記録が増えたときに、まだのものを画面の動きと別の所でまとめて作っておく（`warm`）
+@MainActor
+private final class RouteCache {
+    struct Entry {
+        let version: Date?
+        let route: PlayRoute?
+        /// 地図に描く線（座標の変換済み）
+        let lines: [[CLLocationCoordinate2D]]
+        let hasMovement: Bool
+
+        init(version: Date?, route: PlayRoute?) {
+            self.version = version
+            self.route = route
+            lines = route?.polylines.map { $0.map(\.clCoordinate) } ?? []
+            hasMovement = (route?.distanceMeters ?? 0) >= 1
+        }
+    }
+
+    private var entries: [UUID: Entry] = [:]
+
+    func entry(for record: TrackPlayRecord) -> Entry {
+        if let entry = entries[record.playID], entry.version == record.roadMatchedAt { return entry }
+        let entry = Entry(version: record.roadMatchedAt, route: record.route)
+        entries[record.playID] = entry
+        return entry
+    }
+
+    func route(for record: TrackPlayRecord) -> PlayRoute? { entry(for: record).route }
+
+    /// まだ作っていない（道沿い補正で変わった）曲のルートを、まとめて画面の動きと別の所で作っておく
+    func warm(_ records: [TrackPlayRecord]) async {
+        let missing = records.filter { entries[$0.playID]?.version != $0.roadMatchedAt || entries[$0.playID] == nil }
+            .map { (id: $0.playID, version: $0.roadMatchedAt, data: $0.routeData) }
+        guard !missing.isEmpty else { return }
+        let built = await Task.detached(priority: .utility) {
+            missing.map { item in
+                let route = item.data.flatMap { try? JSONDecoder().decode(PlayRoute.self, from: $0) }
+                return (item.id, Entry(version: item.version, route: route))
+            }
+        }.value
+        for (id, entry) in built where entries[id]?.version != entry.version || entries[id] == nil {
+            entries[id] = entry
+        }
+    }
+}
+
+/// 「今日」で見る時間帯
+private enum HalfDay: CaseIterable {
+    case allDay, morning, afternoon
+
+    var label: String {
+        switch self {
+        case .allDay: return "終日"
+        case .morning: return "午前"
+        case .afternoon: return "午後"
         }
     }
 }

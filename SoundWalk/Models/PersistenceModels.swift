@@ -2,7 +2,7 @@ import Foundation
 import SwiftData
 import SoundWalkCore
 
-/// 記録1回分（「記録開始」〜「記録終了」）
+/// 記録1回分。常時記録では、アプリが記録を続けていた1回分（起動・再起動ごとに1つ）
 @Model
 final class RecordingSession {
     @Attribute(.unique) var id: UUID
@@ -122,6 +122,17 @@ final class TrackPlayRecord {
     var endedAt: Date?
     /// [PlayRun] をJSONで保持（SwiftDataの複合型より移行が楽なため）
     var runsData: Data?
+    /// アプリが止まっていた間の曲を、Spotifyの「最近再生した曲」から補った再生。
+    /// シーク・スキップの有無は確かめられず、0秒から最後まで続けて鳴ったものとして扱う
+    var isEstimated: Bool = false
+    /// 判定の途中で通信が切れた・アプリが止まったため確かめきれなかった再生を、あとから
+    /// 「最近再生した曲」の再生し終えた時刻で、0秒から止まらず最後まで聴いたと確かめられたもの。
+    /// 途中の位置は、止まっていた前後の記録（どの記録の回のものでも）からつなぐ
+    var isRecovered: Bool = false
+    /// 電車に乗っていた区間を線路に合わせた数（0なら電車の区間なし）
+    var railStretchCount: Int = 0
+    /// 電車の区間を見分けたか（この機能より前に補正したルートを見分け直すため）
+    var railChecked: Bool = false
 
     // ステップ4: 位置情報との突き合わせ結果
     /// 表示に使う PlayRoute をJSONで保持（道沿い補正後。補正前はGPSのまま）
@@ -135,6 +146,8 @@ final class TrackPlayRecord {
     var rawRouteData: Data?
     var roadMatchRaw: String?
     var roadMatchedAt: Date?
+    /// 再生した時間帯の歩数と動きの種類（iPhone の記録は7日で消えるので、処理したときに写しておく）
+    var motionData: Data?
 
     var session: RecordingSession?
 
@@ -172,6 +185,11 @@ final class TrackPlayRecord {
             routeData = newValue.flatMap { try? JSONEncoder().encode($0) }
             distanceMeters = newValue?.distanceMeters
         }
+    }
+
+    var motion: MotionTimeline? {
+        get { motionData.flatMap { try? JSONDecoder().decode(MotionTimeline.self, from: $0) } }
+        set { motionData = newValue.flatMap { try? JSONEncoder().encode($0) } }
     }
 
     var rawRoute: PlayRoute? {

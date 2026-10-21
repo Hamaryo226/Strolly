@@ -15,10 +15,34 @@ struct PlayOverlay: Identifiable, Equatable {
     let endedAt: Date?
     let route: PlayRoute
     let roadMatch: RoadMatchStatus?
+    /// Spotifyの「最近再生した曲」から補った再生（シーク・スキップは未確認）
+    let isEstimated: Bool
+    /// 途中で通信が切れた・アプリが止まった曲を、あとから最後まで聴いたと確かめたもの（途切れた間のルートはつないだもの）
+    let isRecovered: Bool
+    /// 電車に乗っていた区間を線路に合わせた
+    let hasRail: Bool
     let color: Color
+    /// 地図に描く線（毎回の描き直しで座標を変換し直さないよう、先に作っておく）
+    let lines: [[CLLocationCoordinate2D]]
+    /// ルートが変わった時刻（道沿い補正）。同じかどうかの比べ合いは、これと番号・色だけで行う
+    /// （ルートの点を全部比べると、地図を描き直すたびに重い）
+    let version: Date?
+    /// 移動があったか（その場で止まって聴いた曲は false）
+    let hasMovement: Bool
 
-    init?(record: TrackPlayRecord, color: Color) {
-        guard let route = record.route, !route.segments.isEmpty else { return nil }
+    static func == (a: PlayOverlay, b: PlayOverlay) -> Bool {
+        a.id == b.id && a.version == b.version && a.color == b.color
+    }
+
+    /// - Parameter route: デコード済みのルート（なければ記録からデコードする）
+    /// - Parameters:
+    ///   - lines: 変換済みの地図に描く線（あれば使う。なければルートから作る）
+    init?(record: TrackPlayRecord, color: Color, route decoded: PlayRoute? = nil,
+          lines precomputed: [[CLLocationCoordinate2D]]? = nil, hasMovement moved: Bool? = nil) {
+        guard let route = decoded ?? record.route, !route.segments.isEmpty else { return nil }
+        version = record.roadMatchedAt
+        lines = precomputed ?? route.polylines.map { $0.map(\.clCoordinate) }
+        hasMovement = moved ?? (route.distanceMeters >= 1)
         id = record.playID
         trackID = record.trackID
         title = record.title
@@ -29,6 +53,9 @@ struct PlayOverlay: Identifiable, Equatable {
         endedAt = record.endedAt
         self.route = route
         roadMatch = record.roadMatch
+        isEstimated = record.isEstimated
+        isRecovered = record.isRecovered
+        hasRail = record.railStretchCount > 0
         self.color = color
     }
 }
@@ -62,16 +89,46 @@ extension GeoPoint {
 extension PlayRoute {
     /// ルート全体が収まるカメラ位置（周囲に余白を取る）
     func cameraPosition(padding: Double = 0.35) -> MapCameraPosition? {
+        Self.cameraPosition(for: [self], padding: padding)
+    }
+
+    /// 曲を選んで詳細を見るときのカメラ位置。シークバーを動かしたときのピンの動きが見やすいよう、
+    /// 移動の範囲が小さいほど寄る（その場で聴いた曲は通り1本ほどが見える高さ）
+    var detailCameraPosition: MapCameraPosition? {
         guard let bounds else { return nil }
-        let sw = MKMapPoint(bounds.southWest.clCoordinate)
-        let ne = MKMapPoint(bounds.northEast.clCoordinate)
-        var rect = MKMapRect(x: min(sw.x, ne.x), y: min(sw.y, ne.y),
-                             width: abs(ne.x - sw.x), height: abs(ne.y - sw.y))
-        // 短いルートでも寄りすぎないよう最低150m四方を確保
-        let minimumSide = 150 * MKMapPointsPerMeterAtLatitude(bounds.southWest.latitude)
+        let span = bounds.southWest.distance(to: bounds.northEast)
+        // 範囲が小さいほど余白も詰める（大きい範囲は周りの道も見えるように少し余白を取る）
+        let padding = span < 300 ? 0.12 : span < 1000 ? 0.2 : 0.3
+        return Self.cameraPosition(for: [self], padding: padding, minimumMeters: 60)
+    }
+
+    /// 複数のルートがまとめて収まるカメラ位置
+    /// - Parameter minimumMeters: 寄りすぎないよう確保する最小の範囲（m四方）
+    /// - Parameter topCoveredFraction: 地図の上に重ねた部品で隠れる、見えている高さの割合。その分だけ上に空ける
+    static func cameraPosition(for routes: [PlayRoute], padding: Double = 0.35,
+                               minimumMeters: Double = 150, topCoveredFraction: Double = 0) -> MapCameraPosition? {
+        let corners = routes.compactMap(\.bounds).flatMap { [MKMapPoint($0.southWest.clCoordinate),
+                                                              MKMapPoint($0.northEast.clCoordinate)] }
+        guard let first = corners.first, let latitude = routes.compactMap(\.bounds).first?.southWest.latitude else {
+            return nil
+        }
+        var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+        for p in corners {
+            minX = min(minX, p.x); maxX = max(maxX, p.x)
+            minY = min(minY, p.y); maxY = max(maxY, p.y)
+        }
+        var rect = MKMapRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+        // 短いルート（その場で聴いた曲など）でも寄りすぎないよう最低の範囲を確保
+        let minimumSide = minimumMeters * MKMapPointsPerMeterAtLatitude(latitude)
         let side = max(rect.width, rect.height, minimumSide)
         rect = rect.insetBy(dx: -(side - rect.width) / 2 - side * padding,
                             dy: -(side - rect.height) / 2 - side * padding)
+        // 上の隠れる分だけ、範囲を上（地図の座標では y の小さい方）へ広げる
+        let covered = min(max(topCoveredFraction, 0), 0.6)
+        if covered > 0 {
+            let extra = rect.height * covered / (1 - covered)
+            rect = MKMapRect(x: rect.minX, y: rect.minY - extra, width: rect.width, height: rect.height + extra)
+        }
         return .rect(rect)
     }
 }

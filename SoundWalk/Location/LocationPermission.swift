@@ -43,9 +43,29 @@ final class LocationPermission: NSObject {
         }
     }
 
+    /// 「常に許可」か。常時記録で、アプリが終了したあと位置の変化で再起動されるのに必要
+    var isAlways: Bool { authorization == .authorizedAlways }
+
+    /// 「使用中のみ」から「常に」へ変える確認を出したか。iOSはこの確認を1回しか出さないので、
+    /// 出したあとも「使用中のみ」なら設定アプリへ案内する
+    private(set) var didAskAlways = UserDefaults.standard.bool(forKey: LocationPermission.didAskAlwaysKey)
+    private static let didAskAlwaysKey = "locationDidAskAlways"
+
     func request() {
         guard authorization == .notDetermined else { return }
         manager.requestWhenInUseAuthorization()
+    }
+
+    /// 「使用中のみ」のときに「常に許可」へ変える確認を出す。もう出したあとなら設定アプリを開く
+    func requestAlways() {
+        guard authorization == .authorizedWhenInUse else { return }
+        guard !didAskAlways else {
+            openSettings()
+            return
+        }
+        didAskAlways = true
+        UserDefaults.standard.set(true, forKey: Self.didAskAlwaysKey)
+        manager.requestAlwaysAuthorization()
     }
 
     /// 「正確な位置情報」がオフのとき、このアプリの使用中だけ正確な位置情報を使う確認を出す
