@@ -4,7 +4,7 @@ import Foundation
 /// 位置情報の取得（常時記録）。曲を再生している間だけ連続で取り、何も再生していない間は止める。
 ///
 /// - 再生中（active）: CLLocationManager の連続更新（高精度・5m間隔）。静止中も更新を止めずに
-///   アプリをバックグラウンドで生かし続け、その間にSpotifyのポーリングを回す。
+///   アプリをバックグラウンドで生かし続け、その間に再生状態を読む。
 ///   「常に許可」のときは、Dynamic Island（状態バー）に位置情報を使っている表示を出さずに裏で取り続ける
 ///   （`showsBackgroundLocationIndicator = false`。`CLBackgroundActivitySession` は表示を出すので使わない）。
 ///   「使用中のみ許可」のときは `CLBackgroundActivitySession` で裏でも続ける（iOS 17+）。この場合の表示は
@@ -104,6 +104,15 @@ final class LocationRecorder: NSObject {
             manager.desiredAccuracy = kCLLocationAccuracyKilometer
             manager.distanceFilter = 500
         }
+    }
+
+    /// 前面に出たときに、連続の取得をかけ直す。iOS に起こされて裏で始めた取得は、そのまま裏に戻ると
+    /// 眠らされることがある（電車で曲を聴いていても数分おきにしか位置が取れない）。前面で始め直しておく
+    func restartInForeground() {
+        guard isRecording, isActive else { return }
+        applyBackgroundMode()
+        manager.stopUpdatingLocation()
+        manager.startUpdatingLocation()
     }
 
     /// 記録中に許可が変わったとき（「常に」になったら、表示を出さない取り方へ切り替える）

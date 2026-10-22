@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - 再生ソースから流れてくる共通形式
 
-/// 楽曲のメタデータ。Spotify / Apple Music どちらでもこの形に変換する。
+/// 楽曲のメタデータ。Apple Music の曲をこの形に変換する。
 public struct TrackInfo: Sendable, Hashable, Codable {
     public var id: String
     public var title: String
@@ -13,7 +13,7 @@ public struct TrackInfo: Sendable, Hashable, Codable {
     public var source: MusicSourceKind
 
     public init(id: String, title: String, artist: String, album: String? = nil,
-                durationMs: Int, artworkURL: URL? = nil, source: MusicSourceKind = .spotify) {
+                durationMs: Int, artworkURL: URL? = nil, source: MusicSourceKind = .appleMusic) {
         self.id = id
         self.title = title
         self.artist = artist
@@ -25,7 +25,6 @@ public struct TrackInfo: Sendable, Hashable, Codable {
 }
 
 public enum MusicSourceKind: String, Sendable, Codable {
-    case spotify
     case appleMusic
 }
 
@@ -42,7 +41,7 @@ public enum PlaybackContent: Sendable, Equatable {
     }
 }
 
-/// ある時点の再生状態。`content == nil` は何も再生されていない（Spotifyの204）状態。
+/// ある時点の再生状態。`content == nil` は何も再生されていない状態。
 public struct PlaybackSnapshot: Sendable, Equatable {
     /// 端末側で状態を取得した時刻（リクエスト送信と受信の中間を推奨）
     public var observedAt: Date
@@ -73,7 +72,7 @@ public struct PlaybackSnapshot: Sendable, Equatable {
     }
 }
 
-/// 再生情報の供給元。Spotifyはポーリング、Apple Musicは通知でこのストリームに流す。
+/// 再生情報の供給元。Apple Music の再生状態を一定間隔で読んで、このストリームに流す。
 public protocol MusicSource: Sendable {
     func snapshots() -> AsyncStream<PlaybackSnapshot>
 }

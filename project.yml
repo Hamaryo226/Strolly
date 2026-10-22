@@ -30,12 +30,20 @@ targets:
         DEVELOPMENT_TEAM: A9K5YN93F2
         CODE_SIGN_STYLE: Automatic
         TARGETED_DEVICE_FAMILY: "1"
-        # アプリアイコンはまだ無い。用意したら Assets.xcassets に AppIcon を追加してこの行を消す
-        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+        # バージョン（App Store・TestFlight に出る）とビルド番号。TestFlight に上げるたびにビルド番号を増やす
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        # アプリアイコン（仮。足跡の形の音符）。1024px の1枚から各サイズを作る
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     info:
       path: SoundWalk/Info.plist
       properties:
-        CFBundleDisplayName: SoundWalk
+        # 画面に出るアプリの名前（ターゲット・バンドル ID は SoundWalk のまま）
+        CFBundleDisplayName: Footnote
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # 暗号は HTTPS だけ（輸出規制の対象外）。TestFlight に上げるたびに聞かれないようにする
+        ITSAppUsesNonExemptEncryption: false
         CFBundleDevelopmentRegion: ja
         CFBundleLocalizations: [ja]
         UILaunchScreen: {}
@@ -50,7 +58,9 @@ targets:
         NSAppleMusicUsageDescription: 「ミュージック」アプリで聴いている曲と再生位置を読み、歩いたルートと結びつけるために使います。曲の操作やアルバム・アーティストのページにも使います。
         NSMotionUsageDescription: 歩いた距離や、止まっていた・乗り物に乗っていた時間を見て、曲ごとのルートをより正確に補正するために使います。データはこのiPhoneの中だけで使います。
         UIBackgroundModes: [location, audio]
+        # 開発用に書き出した移動ログ（書類の MovementLogs）を、ファイルアプリや Mac の Finder から取り出せるようにする
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
     scheme: {}
 
-# Spotify の Client ID はビルド設定ではなく、各ユーザーがアプリの初回設定で入力する
 # 判定ロジックのテストは Packages/SoundWalkCore で `swift test`（macOS上で実行）

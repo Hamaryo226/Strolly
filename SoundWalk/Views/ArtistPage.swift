@@ -8,7 +8,7 @@ enum MusicRoute: Hashable {
     case albumOfTrack(String)
     /// アルバム（アルバムの ID）
     case album(String)
-    case artist(SpotifyArtistRef)
+    case artist(ArtistRef)
     /// Apple Music のプレイリスト（ミュージックのタブから）
     case playlist(String)
 }
@@ -30,19 +30,19 @@ struct MusicPage: View {
 
 /// アーティストのページ。プレイヤー・アルバムのページでアーティスト名から移る。
 /// 見た目はミュージックアプリのアーティストの画面に合わせる:
-/// - 上は画面の幅いっぱいの大きな写真。ゆっくり寄ったり動いたりさせ（ミュージックアプリでは短い映像が流れる所。
-///   Spotify からは映像を読めないので写真を動かす）、下は背景の色へ溶かす。その上に、真ん中に大きな名前と、
-///   シャッフル・大きな白い再生・Spotify の丸いボタン
+/// - 上は画面の幅いっぱいの大きな写真（短い映像があれば流す。なければ写真をゆっくり寄ったり動いたりさせる）、
+///   下は背景の色へ溶かす。その上に、真ん中に大きな名前と、シャッフル・大きな白い再生・ミュージックで開く丸いボタン
 /// - 最新の作品のカード（ジャケット・発売日・名前・曲数）
 /// - 「トップソング」（ジャケット・曲名・作品と年・「…」）、アルバム・シングルとEP・コンピレーションの横に送れる並び
-/// 背景は写真の色を暗くしたもので、文字は白。人気の曲・作品は、Spotify から読めたものだけ出す。画面の下には再生中のバー
+/// 背景は写真の色を暗くしたもので、文字は白。人気の曲・作品は、読めたものだけ出す。画面の下には再生中のバー
 struct ArtistPage: View {
-    let artist: SpotifyArtistRef
+    let artist: ArtistRef
     var onOpenPlayer: () -> Void = {}
 
     @Environment(AppModel.self) private var model
+    @Environment(\.showsNowPlayingBar) private var showsNowPlayingBar
     @Environment(\.openURL) private var openURL
-    @State private var page: SpotifyArtistPage?
+    @State private var page: ArtistPageContent?
     /// 写真の代わりに流す短い映像（Apple Music のアーティストで、映像があるときだけ）
     @State private var motionVideo: URL?
     @State private var loadError: String?
@@ -64,8 +64,8 @@ struct ArtistPage: View {
 
     private var nowPlaying: NowPlaying? { model.coordinator.nowPlaying }
     private var background: Color { tint ?? Color(white: 0.12) }
-    /// そのサービス（Spotify・ミュージック）でアーティストを開くリンク
-    private var spotifyURL: URL? { MusicLinks.artistURL(artist.id) }
+    /// ミュージックでアーティストを開くリンク
+    private var musicURL: URL? { MusicLinks.artistURL(artist.id) }
 
     var body: some View {
         Group {
@@ -92,7 +92,7 @@ struct ArtistPage: View {
         .navigationTitle(showsTitle ? artist.name : "")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if let url = spotifyURL {
+            if let url = musicURL {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
                         .accessibilityLabel("共有")
@@ -106,7 +106,7 @@ struct ArtistPage: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            if model.coordinator.isRecording {
+            if model.coordinator.isRecording && showsNowPlayingBar {
                 NowPlayingBar(nowPlaying: nowPlaying, compactness: 0, onTap: onOpenPlayer)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 8)
@@ -133,7 +133,7 @@ struct ArtistPage: View {
 
     /// 写真は中身と一緒に流さず、後ろに止めておく（ミュージックアプリと同じ）。中身を上へ送ると、写真の上を
     /// 名前・ボタン・一覧が流れていき、写真はだんだんぼけて暗くなる。いちばん上からさらに下へ引くと、写真が上から伸びる
-    private func content(_ page: SpotifyArtistPage) -> some View {
+    private func content(_ page: ArtistPageContent) -> some View {
         GeometryReader { geo in
             let width = geo.size.width
             let heroHeight = width * Self.heroAspect
@@ -178,7 +178,7 @@ struct ArtistPage: View {
     private static let scrollSpace = "artistScroll"
 
     /// 写真の上に重ねる、名前とボタン（写真の下の方の真ん中）。中身と一緒に流れる
-    private func heroOverlay(_ page: SpotifyArtistPage, height: CGFloat) -> some View {
+    private func heroOverlay(_ page: ArtistPageContent, height: CGFloat) -> some View {
         VStack(spacing: 18) {
             Spacer(minLength: 0)
             Text(page.name)
@@ -202,8 +202,8 @@ struct ArtistPage: View {
     /// 写真の縦横の比（縦長。ミュージックアプリと同じく画面の半分ほどの高さ）
     private static let heroAspect: CGFloat = 1.22
 
-    /// シャッフル・再生・Spotify の丸いボタン（真ん中の再生は大きな白い丸）
-    private func heroButtons(_ page: SpotifyArtistPage) -> some View {
+    /// シャッフル・再生・ミュージックで開く丸いボタン（真ん中の再生は大きな白い丸）
+    private func heroButtons(_ page: ArtistPageContent) -> some View {
         let tracks = (page.topTracks ?? []).map(\.track)
         return HStack(spacing: 30) {
             circleButton(systemImage: "shuffle", label: "シャッフル再生") {
@@ -224,7 +224,7 @@ struct ArtistPage: View {
             .opacity(tracks.isEmpty || !canControl ? 0.5 : 1)
             .accessibilityLabel("トップソングを再生")
             Button {
-                if let spotifyURL { openURL(spotifyURL) }
+                if let musicURL { openURL(musicURL) }
             } label: {
                 Image(uiImage: MusicLinks.menuIcon(artist.id))
                     .renderingMode(.template)
@@ -254,7 +254,7 @@ struct ArtistPage: View {
     }
 
     /// 最新の作品のカード（ミュージックアプリの「最新リリース」）
-    private func latestRelease(_ album: SpotifyAlbumSummary) -> some View {
+    private func latestRelease(_ album: AlbumSummary) -> some View {
         Button { open(.album(album.id), zoomingFrom: "latest-\(album.id)") } label: {
             HStack(spacing: 16) {
                 Artwork(url: album.artworkURL, size: 112, cornerRadius: 8)
@@ -285,7 +285,7 @@ struct ArtistPage: View {
     }
 
     /// トップソング（5曲。見出しの「›」で10曲まで）
-    private func topSongs(_ songs: [SpotifyTopTrack]) -> some View {
+    private func topSongs(_ songs: [TopTrack]) -> some View {
         let shown = showsAllTopTracks ? songs : Array(songs.prefix(5))
         let tracks = songs.map(\.track)
         return VStack(alignment: .leading, spacing: 4) {
@@ -314,7 +314,7 @@ struct ArtistPage: View {
         .padding(.horizontal, 20)
     }
 
-    private func topSongRow(_ song: SpotifyTopTrack, index: Int, tracks: [TrackInfo], isLast: Bool) -> some View {
+    private func topSongRow(_ song: TopTrack, index: Int, tracks: [TrackInfo], isLast: Bool) -> some View {
         let track = song.track
         let isCurrent = nowPlaying?.track.id == track.id
         let subtitle = [track.album, song.year.map { "\($0)年" }].compactMap { $0 }.joined(separator: "・")
@@ -367,7 +367,7 @@ struct ArtistPage: View {
 
     /// 作品の横に送れる並び
     @ViewBuilder
-    private func shelf(_ title: String, _ albums: [SpotifyAlbumSummary]) -> some View {
+    private func shelf(_ title: String, _ albums: [AlbumSummary]) -> some View {
         if !albums.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 Text(title).font(.title3.bold()).padding(.horizontal, 20)
@@ -399,10 +399,10 @@ struct ArtistPage: View {
 
     private var footer: some View {
         Button {
-            if let spotifyURL { openURL(spotifyURL) }
+            if let musicURL { openURL(musicURL) }
         } label: {
             HStack(spacing: 6) {
-                SpotifyMark(size: 21, service: MusicService.of(trackID: artist.id))
+                AppleMusicMark(size: 21)
                 Text(MusicLinks.openLabel(artist.id))
             }
         }
@@ -492,8 +492,7 @@ private struct HeroBackdrop: View {
 }
 
 /// 上の大きな写真。Apple Music のアーティストで短い映像があれば、写真の上に重ねて繰り返し流す
-/// （ミュージックアプリと同じ。音は出さない。視差効果を減らす設定・低電力モードのときは写真のまま）。
-/// Spotify からは映像を読めないので、止まった写真
+/// （ミュージックアプリと同じ。音は出さない。視差効果を減らす設定・低電力モードのときは写真のまま）
 private struct HeroPhoto: View {
     let url: URL?
     var video: URL?
@@ -554,7 +553,7 @@ private struct LoopingVideo: UIViewRepresentable {
             guard url != current else { return }
             stop()
             current = url
-            // このアプリは音を出さない。ほかのアプリ（Spotify・ミュージック）の再生を止めないよう、一緒に鳴らす設定にしておく
+            // このアプリは音を出さない。ほかのアプリ（ミュージックなど）の再生を止めないよう、一緒に鳴らす設定にしておく
             // （アプリの中の Apple Music のプレイヤーも、この設定なら止まらない）
             try? AVAudioSession.sharedInstance().setCategory(.ambient, mode: .default, options: [.mixWithOthers])
             let player = AVQueuePlayer()

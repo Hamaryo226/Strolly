@@ -1,7 +1,7 @@
 import Foundation
 @testable import SoundWalkCore
 
-/// テスト用の簡易Spotifyプレイヤー。キュー・自然な曲送り・一時停止・シーク・スキップ・クロスフェードを再現し、
+/// テスト用の簡易プレイヤー。キュー・自然な曲送り・一時停止・シーク・スキップ・クロスフェードを再現し、
 /// ポーリング間隔前後でスナップショットを取って PlaybackTracker に流す。
 struct PlayerSimulator {
     enum Item {
@@ -102,7 +102,7 @@ struct SeededRandom: RandomNumberGenerator {
 }
 
 /// シミュレーションを回して Tracker のイベント列を返す
-/// アプリのポーリング間隔（SpotifyConfig.pollInterval）に合わせる
+/// アプリが再生状態を残す間隔（RecordingCoordinator.snapshotStoreInterval）に合わせる
 let pollInterval: TimeInterval = 12
 
 func simulate(queue: [PlayerSimulator.Item],

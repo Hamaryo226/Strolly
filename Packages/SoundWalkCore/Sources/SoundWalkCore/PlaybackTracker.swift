@@ -5,7 +5,7 @@ import Foundation
 public struct TrackerConfig: Sendable, Equatable {
     /// 通信遅延などによる再生位置のズレの許容幅（秒）
     public var jitterTolerance: TimeInterval
-    /// Spotify側のクロスフェード設定（秒）。この分だけ早く次の曲に移っても完走扱いにする
+    /// 音楽アプリのクロスフェード設定（秒）。この分だけ早く次の曲に移っても完走扱いにする
     public var crossfade: TimeInterval
     /// これより長く観測が途切れ、その間に一時停止があった疑いがある場合は検証不能として破棄する（秒）
     public var maxUnverifiedGap: TimeInterval

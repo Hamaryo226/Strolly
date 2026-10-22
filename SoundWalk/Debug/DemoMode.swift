@@ -4,9 +4,9 @@ import Foundation
 import SoundWalkCore
 import SwiftData
 
-/// 開発用のデモモード（デバッグビルドだけ）。実際に使ったときの見た目を、Spotify なしで確かめる。
+/// 開発用のデモモード（デバッグビルドだけ）。実際に使ったときの見た目を、曲を鳴らさずに確かめる。
 ///
-/// - 疑似再生: `DemoPlayer` が曲を順に「再生」し、Spotify の代わりに再生状態を流す。
+/// - 疑似再生: `DemoPlayer` が曲を順に「再生」し、ミュージックの代わりに再生状態を流す。
 ///   再生中のバー・プレイヤー（スキップ・お気に入り・次に再生）・完走の判定と記録がそのまま動く。
 ///   曲は30秒に縮めてあるので、シミュレータで歩く位置を流せば（README）すぐ地図にルートが出る
 /// - デモの記録: 今いるあたりに、歩きながら聴いた曲・一時停止をはさんだ曲・立ち止まって聴いた曲を作る。
@@ -53,7 +53,7 @@ final class DemoPlayer {
             .prefix(20)
             .map { record in
                 TrackInfo(id: record.trackID, title: record.title, artist: record.artist, album: record.album,
-                          durationMs: Int(Self.songLength * 1000), artworkURL: record.artworkURL, source: .spotify)
+                          durationMs: Int(Self.songLength * 1000), artworkURL: record.artworkURL, source: .appleMusic)
             }
         if fromHistory.count >= 3 { tracks = Array(fromHistory) }
         index = 0
@@ -77,7 +77,7 @@ final class DemoPlayer {
         }
     }
 
-    func handle(_ command: SpotifyAPIClient.PlayerCommand) {
+    func handle(_ command: PlayerCommand) {
         let now = Date()
         advanceIfNeeded(at: now)
         switch command {
@@ -116,7 +116,7 @@ final class DemoPlayer {
     }
 }
 
-/// `DemoPlayer` の再生状態を Spotify と同じように流す（取得の間隔は短め）
+/// `DemoPlayer` の再生状態を流す
 struct DemoMusicSource: MusicSource {
     var interval: TimeInterval = 3
 
@@ -142,7 +142,7 @@ enum DemoTracks {
         ("坂道と風", "サンプル楽団"), ("Night Avenue", "Sample Band"),
     ].enumerated().map { i, item in
         TrackInfo(id: "demo-\(i)", title: item.0, artist: item.1,
-                  durationMs: Int(DemoPlayer.songLength * 1000), artworkURL: nil, source: .spotify)
+                  durationMs: Int(DemoPlayer.songLength * 1000), artworkURL: nil, source: .appleMusic)
     }
 }
 

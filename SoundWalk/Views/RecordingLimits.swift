@@ -14,15 +14,15 @@ enum RecordingLimits {
         Item(symbol: "tram.fill", title: "電車・地下鉄",
              detail: "線路に沿うように補正します。GPSが届かない地下鉄の区間も、線路でつなぎます。"),
         Item(symbol: "antenna.radiowaves.left.and.right.slash", title: "通信が切れたとき",
-             detail: "あとでSpotifyの再生履歴を見て、最後まで聴いた曲を確かめます。"),
-        Item(symbol: "xmark.app", title: "アプリが終了していたとき",
-             detail: "再生履歴から補い、「推定」と表示します。シーク・スキップは確かめられません。"),
+             detail: "再生の様子はiPhoneの中で読むので、圏外でも記録します。ルートの補正は、つながってから行います。"),
     ]
 
     /// 記録できない場面
     static let unsupported: [Item] = [
         Item(symbol: "building.2", title: "建物の中・地下街",
              detail: "位置が届かないので、どこを通ったかは分かりません。前後の地点とかかった時間から、いちばんありそうな道でつなぎ「一部位置不明」と表示します。"),
+        Item(symbol: "xmark.app", title: "アプリが終了していたとき",
+             detail: "止まっていた間に聴いた曲は記録できません。位置情報を「常に」にしておくと、移動したときにiOSがアプリを起こして記録を再開します。"),
         Item(symbol: "airplane", title: "飛行機",
              detail: "機内の移動は記録しません。機内で聴いた曲のルートは残りません。"),
         Item(symbol: "forward.end", title: "スキップ・大きなシーク",
@@ -91,8 +91,8 @@ struct ExternalServicesView: View {
     private static let petitLyricsName = "プチリリ（非公式）"
 
     private static let allServices = [
-        Service(name: "Spotify", sends: "ログイン情報（あなたの開発者アプリ経由）",
-                purpose: "再生中の曲・再生位置・最近再生した曲を読む。操作・お気に入り"),
+        Service(name: "Apple Music", sends: "曲・アルバム・アーティストの ID、検索の言葉",
+                purpose: "曲の情報・ジャケット・歌詞を読む。アプリの中で曲を再生する"),
         Service(name: "Appleの地図サービス", sends: "ルートの区切りの地点の座標",
                 purpose: "ルートを道に沿うように補正する"),
         Service(name: "OpenStreetMap（Overpass API）", sends: "電車らしい区間を囲む範囲の座標",

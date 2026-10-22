@@ -7,7 +7,7 @@ import UIKit
 /// MusicSource のストリームとして流す（どちらを読むかは `AppleMusicCatalog.snapshot`）。
 ///
 /// 再生状態は iPhone の中で読める（`ApplicationMusicPlayer`・`MPMusicPlayerController.systemMusicPlayer`）ので、通信は要らず、
-/// 再生位置もずれない（不確かさ0）。Spotify と同じく、記録は位置情報で動き続けているあいだに読む。
+/// 再生位置もずれない（不確かさ0）。記録は位置情報で動き続けているあいだに読む。
 /// ジャケットは Apple Music のカタログ（MusicKit）から画像の URL を読む。読めない（MusicKit を使えない・
 /// ライブラリだけの曲）ときは、ミュージックアプリが持っている画像を書き出して、その場所を使う
 struct AppleMusicSource: MusicSource {

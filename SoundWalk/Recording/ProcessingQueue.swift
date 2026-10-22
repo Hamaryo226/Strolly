@@ -37,7 +37,7 @@ final class ProcessingQueue {
 
     init(context: ModelContext, slicer: RouteSlicer = RouteSlicer(),
          roadMatcher: RoadMatcher = RoadMatcher(), legRouter: any LegRouter = MapKitLegRouter(),
-         railProvider: any RailNetworkProvider = OverpassRailProvider(),
+         railProvider: any RailNetworkProvider = OverpassRailProvider.shared,
          motionHistory: MotionHistory = MotionHistory()) {
         self.context = context
         self.motionHistory = motionHistory
@@ -112,6 +112,7 @@ final class ProcessingQueue {
         rematchBoundariesOnce()
         rematchStillnessOnce()
         recheckStationRidesOnce()
+        recheckRailGapsOnce()
         enqueueUnmatchedRoutes()
     }
 
@@ -349,6 +350,7 @@ final class ProcessingQueue {
     }
 
     private func drainRoadQueue() async {
+        var railsUnavailable: [UUID] = []
         while !roadQueue.isEmpty {
             let playID = roadQueue.removeFirst()
             guard RoadMatchingSettings.isEnabled,
@@ -409,12 +411,32 @@ final class ProcessingQueue {
                 : result.matchedLegs == result.totalLegs ? .matched
                 : result.matchedLegs > 0 ? .partial : .unmatched
             play.railStretchCount = result.matchedLegs > 0 ? result.railStretches : 0
-            // 線路を読めなかったときは、次に起動したときに見分け直す
+            // 線路を読めなかったときは、少し待って見分け直す（次に起動したときにも）
             play.railChecked = !result.railsUnavailable
+            if result.railsUnavailable { railsUnavailable.append(playID) }
             play.roadMatchedAt = Date()
             save()
         }
         roadWorker = nil
+        if !railsUnavailable.isEmpty { retryRails(railsUnavailable) }
+    }
+
+    private var railRetryTask: Task<Void, Never>?
+    /// 線路を読めなかった曲を見分け直すまでの間（公開のサーバーが混んでいた。続けて断られると、もっと待つ）
+    private static let railRetryDelay: Duration = .seconds(5 * 60)
+
+    /// 線路を読めなかった曲を、しばらく待ってから見分け直す（電車に乗っている間に混んでいても、その日のうちに直す）
+    private func retryRails(_ playIDs: [UUID]) {
+        guard railRetryTask == nil else { return }
+        railRetryTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.railRetryDelay)
+            guard let self else { return }
+            self.railRetryTask = nil
+            let processed = TrackPlayStatus.processed.rawValue
+            let waiting = (try? self.context.fetch(FetchDescriptor<TrackPlayRecord>(
+                predicate: #Predicate { $0.statusRaw == processed && !$0.railChecked && $0.roadMatchRaw != nil }))) ?? []
+            waiting.forEach { self.enqueueRoadMatch($0.playID) }
+        }
     }
 
     /// 続けて聴いたとみなす、前の曲の終わりと次の曲の始まりの間（秒）
@@ -495,6 +517,19 @@ final class ProcessingQueue {
         let plays = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
             predicate: #Predicate { $0.statusRaw == processed && $0.roadMatchRaw != nil && $0.observedAt >= since }))) ?? []
         for play in plays { play.roadMatch = nil }
+        save()
+        UserDefaults.standard.set(true, forKey: key)
+    }
+
+    /// 乗っている途中の駅での長い停車・徐行・GPS の乱れで、間だけが道沿いになっていたのを直した
+    /// （`TransitMatcher.bridge` など）ので、一度だけ見分け直す
+    private func recheckRailGapsOnce() {
+        let key = "railRecheckGapsDone"
+        guard RailMatchingSettings.isEnabled, !UserDefaults.standard.bool(forKey: key) else { return }
+        let processed = TrackPlayStatus.processed.rawValue
+        let plays = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
+            predicate: #Predicate { $0.statusRaw == processed && $0.railChecked }))) ?? []
+        for play in plays { play.railChecked = false }
         save()
         UserDefaults.standard.set(true, forKey: key)
     }

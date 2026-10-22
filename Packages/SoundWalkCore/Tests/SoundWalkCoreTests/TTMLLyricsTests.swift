@@ -34,5 +34,18 @@ final class TTMLLyricsTests: XCTestCase {
         XCTAssertEqual(line.words.map(\.text), ["Hel", "lo ", "world"])
         XCTAssertEqual(line.words.map(\.startMs), [60000, 60400, 61000])
         XCTAssertEqual(line.words.last?.endMs, 62000)
+        XCTAssertEqual(line.background, "yeah")
+        XCTAssertEqual(line.backgroundWords.map(\.text), ["yeah"])
+        XCTAssertEqual(line.backgroundWords.first?.startMs, 62000)
+    }
+
+    func testDuetAgent() throws {
+        let ttml = """
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><body><div>\
+        <p begin="1.0" end="2.0" ttm:agent="v1">One</p><p begin="2.0" end="3.0" ttm:agent="v2">Two</p></div></body></tt>
+        """
+        let lines = try XCTUnwrap(TTMLLyrics.parse(ttml))
+        XCTAssertEqual(lines.map(\.agent), ["v1", "v2"])
+        XCTAssertEqual(lines.map(\.background), ["", ""])
     }
 }

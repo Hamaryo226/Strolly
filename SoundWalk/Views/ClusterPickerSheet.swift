@@ -42,7 +42,7 @@ struct ClusterPickerSheet: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 4) {
                 Text("\(overlays.count)曲")
-                SpotifyMark(style: .inline)
+                AppleMusicMark(style: .inline)
             }
             .font(.caption.weight(.semibold))
             .foregroundStyle(.secondary)
