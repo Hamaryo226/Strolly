@@ -27,6 +27,8 @@ public struct RailNetwork: Sendable {
     let edges: [Edge]
     /// 駅（OpenStreetMap の railway=station / halt）。駅から駅への移動を電車の候補にするのに使う
     public let stations: [GeoPoint]
+    /// 駅の名前（`stations` と同じ並び。分からなければ nil）。開発用のログに場所を書くのに使う
+    public let stationNames: [String?]
     /// 節点ごとの、つながっている辺の番号
     let adjacency: [[Int]]
 
@@ -35,7 +37,8 @@ public struct RailNetwork: Sendable {
     /// - Parameter transferRadius: これ以内に近づいた別の線路どうしを乗り移れるようにつなぐ（m）。
     ///   OpenStreetMap では並んだ線路（上り・下り、並行する路線）が別々に描かれ、分岐器でしかつながっていないことが多い。
     ///   GPS の点を最寄りの線路に合わせると隣の線路に乗ることがあるので、近い線路どうしはつないでおく
-    public init(lines: [RailLine], stations: [GeoPoint] = [], transferRadius: Double = 25) {
+    public init(lines: [RailLine], stations: [GeoPoint] = [], stationNames: [String?] = [],
+                transferRadius: Double = 25) {
         var index: [Int64: Int] = [:]
         var nodes: [GeoPoint] = []
         var edges: [Edge] = []
@@ -93,6 +96,18 @@ public struct RailNetwork: Sendable {
         self.edges = edges
         self.adjacency = adjacency
         self.stations = stations
+        self.stationNames = stationNames.count == stations.count ? stationNames : Array(repeating: nil, count: stations.count)
+    }
+
+    /// p から radius 以内でいちばん近い、名前の分かる駅の名前と距離
+    public func stationName(near p: GeoPoint, within radius: Double) -> (name: String, distance: Double)? {
+        var best: (name: String, distance: Double)?
+        for (k, station) in stations.enumerated() {
+            guard let name = stationNames[k] else { continue }
+            let d = station.distance(to: p)
+            if d <= radius, best.map({ d < $0.distance }) ?? true { best = (name, d) }
+        }
+        return best
     }
 
     /// p から radius 以内でいちばん近い駅の番号
@@ -287,6 +302,16 @@ public struct TransitMatchConfig: Sendable, Equatable {
     /// 駅から駅への候補を大まかに探すときの、平均の速さの下限（m/s）。駅まで歩いた所・駅で待った所も含むので、
     /// 電車とみなす速さより低くしておき、駅で区切ってから `minRideSpeed` で確かめる
     public var coarseRideSpeed: Double = 2.5
+    /// 速い所の間が、電車の速さ（`minSpeed`）より遅くても歩くより速く（`minRideSpeed` 以上で）進んでいれば、
+    /// この長さ（秒）までは同じ乗車とみなす（駅の手前・分岐・カーブで徐行した所）
+    public var maxSlowRunDuration: TimeInterval = 300
+    /// 電車の区間どうしの間（駅で長く止まった・徐行した・GPS が乱れた所）を、線路の上でつなぐ条件。
+    /// 駅に止まっている間（`maxStopDrift` 以内に留まる）ならこの長さ（秒）まで。待避で数分止まることがある
+    public var maxBridgeStop: TimeInterval = 600
+    /// つなぐ所の点の、線路からの離れ方の上限（中央値・8割）。乗っている途中で GPS が乱れた所も含めるので、
+    /// 電車とみなす条件より緩い。並行して離れていく道路（バス・車）は外れる
+    public var bridgeMedianOffset: Double = 150
+    public var bridgeP80Offset: Double = 250
 
     public init() {}
 }
@@ -364,7 +389,11 @@ public struct TransitMatcher: Sendable {
             if let last = merged.last {
                 let stop = points[run.lowerBound].timestamp.timeIntervalSince(points[last.upperBound].timestamp)
                 let drift = points[last.upperBound].coordinate.distance(to: points[run.lowerBound].coordinate)
-                if stop <= config.maxStopDuration && drift <= config.maxStopDrift {
+                // 駅に止まった・徐行した（歩くより速く進み続けた）所をはさんでいる
+                let stopped = stop <= config.maxStopDuration && drift <= config.maxStopDrift
+                let crawled = stop > 0 && stop <= config.maxSlowRunDuration && drift / stop >= config.minRideSpeed
+                    && !isWalking(from: points[last.upperBound].timestamp, to: points[run.lowerBound].timestamp)
+                if stopped || crawled {
                     merged[merged.count - 1] = last.lowerBound...run.upperBound
                     continue
                 }
@@ -597,9 +626,66 @@ public struct TransitMatcher: Sendable {
         var result: [RailStretch] = []
         for stretch in found.sorted(by: { $0.range.lowerBound < $1.range.lowerBound })
         where result.last.map({ $0.range.upperBound <= stretch.range.lowerBound }) ?? true {
-            result.append(stretch)
+            // 前の電車の区間との間（駅で長く止まった・徐行した・GPS が乱れた所）も線路の上なら、ひと続きにする。
+            // つながないと、間だけが道沿いに補正され、線路を走っていたのに道を通ったように見える
+            if let last = result.last, let joined = bridge(last, stretch, in: points, network: network) {
+                result[result.count - 1] = joined
+            } else {
+                result.append(stretch)
+            }
         }
         return result
+    }
+
+    /// 2つの電車の区間の間を線路の上でつないだ、ひと続きの区間。つながない（間に降りて歩いた・道路を走った）なら nil。
+    /// - 間に歩いていなかった（動きの記録）
+    /// - 間は駅に止まっていた（`maxBridgeStop` 秒まで、`maxStopDrift` 以内に留まった）か、
+    ///   歩くより速く進み続けた（`maxSlowRunDuration` 秒まで）
+    /// - 間の点が、つなぐ線路沿いの道のりの近くにある（`bridgeMedianOffset`・`bridgeP80Offset`）
+    func bridge(_ first: RailStretch, _ second: RailStretch, in points: [TimedCoordinate],
+                network: RailNetwork) -> RailStretch? {
+        guard let end = first.points.last, let start = second.points.first,
+              first.range.upperBound <= second.range.lowerBound else { return nil }
+        let gap = Array(points[first.range.upperBound...second.range.lowerBound])
+        let duration = start.timestamp.timeIntervalSince(end.timestamp)
+        guard duration >= 0, !isWalking(from: end.timestamp, to: start.timestamp) else { return nil }
+        let origin = gap.first?.coordinate ?? end.coordinate
+        let stayed = gap.allSatisfy { $0.coordinate.distance(to: origin) <= config.maxStopDrift }
+        let net = end.coordinate.distance(to: start.coordinate)
+        let stopped = duration <= config.maxBridgeStop && stayed
+        let crawled = duration <= config.maxSlowRunDuration && net / max(duration, 1) >= config.minRideSpeed
+        guard stopped || crawled || duration < 1,
+              let from = network.nearest(to: end.coordinate), let to = network.nearest(to: start.coordinate),
+              let path = network.path(from: from, to: to) else { return nil }
+        let straight = end.coordinate.distance(to: start.coordinate)
+        guard Geo.length(path) <= max(straight * config.maxDetourRatio, straight + config.maxDetourExtra) else { return nil }
+        // 間の点が線路沿いの道のりの近くにある（駅に止まっていた点は駅の線路の近く）
+        let inner = gap.dropFirst().dropLast()
+        if !inner.isEmpty, path.count >= 2 {
+            guard followsRails(Array(inner), along: path,
+                               limits: (config.bridgeMedianOffset, config.bridgeP80Offset)) else { return nil }
+        }
+        // 線路沿いの道のりに、間の点の時刻を付ける（両端は前後の区間の端と同じ時刻・位置）
+        var middle: [TimedCoordinate] = []
+        if path.count >= 2, Geo.length(path) > 1 {
+            let leg = [end] + inner + [start]
+            middle = roadMatcher.retime(Array(leg), along: path)
+        }
+        var joined = first.points
+        for p in middle + second.points {
+            if let last = joined.last, p.timestamp <= last.timestamp, p.coordinate.distance(to: last.coordinate) < 1 { continue }
+            joined.append(p)
+        }
+        for i in 1..<joined.count where joined[i].timestamp < joined[i - 1].timestamp {
+            joined[i].timestamp = joined[i - 1].timestamp
+        }
+        return RailStretch(range: first.range.lowerBound...second.range.upperBound, points: joined)
+    }
+
+    /// その間ずっと歩いていた（動きの記録で、乗り物ではなく歩数が多い）
+    private func isWalking(from a: Date, to b: Date) -> Bool {
+        guard let motion, b > a else { return false }
+        return !motion.isRiding(from: a, to: b) && motion.isWalking(from: a, to: b)
     }
 
     /// 駅から駅への候補のうち、駅を出てから次の駅に着くまでが歩くより速く、線路に沿っているもの
@@ -647,7 +733,15 @@ public struct TransitMatcher: Sendable {
             }
             cuts.append(leg.count - 1)
         }
-        let good = zip(cuts, cuts.dropFirst()).map { a, b in followsRails(Array(leg[a...b]), along: path) }
+        var good = zip(cuts, cuts.dropFirst()).map { a, b in followsRails(Array(leg[a...b]), along: path) }
+        // 前後とも線路に沿っている所にはさまれた外れた所は、乗っている途中で GPS が乱れただけ（速く動き続けていて、
+        // 途中で降りられない）。線路から大きく離れていなければ（並行して離れていく道路でなければ）電車の区間に入れる
+        if let firstGood = good.firstIndex(of: true), let lastGood = good.lastIndex(of: true), firstGood < lastGood {
+            for k in firstGood...lastGood where !good[k] {
+                good[k] = followsRails(Array(leg[cuts[k]...cuts[k + 1]]), along: path,
+                                       limits: (config.bridgeMedianOffset, config.bridgeP80Offset))
+            }
+        }
         // 続けて沿っている所をまとめる
         var stretches: [RailStretch] = []
         var k = 0
@@ -681,7 +775,9 @@ public struct TransitMatcher: Sendable {
 
     /// 点が線路沿いの道のりに沿っているか（電車か、並行する道路の車・バスか）。
     /// 一つひとつの点ではなく、点の離れ方の中央値と8割の所で見る（電車の中の GPS の揺れ・飛びに強い）
-    func followsRails(_ leg: [TimedCoordinate], along path: [GeoPoint]) -> Bool {
+    /// - Parameter limits: 離れ方の上限（中央値・8割）。nil なら電車とみなす条件（乗り物と分かっていれば少し緩く）
+    func followsRails(_ leg: [TimedCoordinate], along path: [GeoPoint],
+                      limits: (median: Double, p80: Double)? = nil) -> Bool {
         let offsets = leg.map { Geo.project($0.coordinate, onto: path).distance }.sorted()
         guard !offsets.isEmpty else { return false }
         let median = offsets[offsets.count / 2]
@@ -689,8 +785,8 @@ public struct TransitMatcher: Sendable {
         let riding = motion.map { motion in
             leg.first.flatMap { a in leg.last.map { b in motion.isRiding(from: a.timestamp, to: b.timestamp) } } ?? false
         } ?? false
-        let (maxMedian, maxP80) = riding ? (config.ridingMedianOffset, config.ridingP80Offset)
-            : (config.maxMedianOffset, config.maxP80Offset)
+        let (maxMedian, maxP80) = limits ?? (riding ? (config.ridingMedianOffset, config.ridingP80Offset)
+            : (config.maxMedianOffset, config.maxP80Offset))
         return median <= maxMedian && p80 <= maxP80
     }
 
@@ -765,4 +861,101 @@ public struct TransitMatcher: Sendable {
         }
         return path.count >= 2 ? path : nil
     }
+
+    // MARK: - 見分けの理由（開発用のログ）
+
+    /// 電車かもしれない範囲を、どう見分けたか（線路に合わせたか、合わせなかった理由）
+    public func diagnose(_ points: [TimedCoordinate], network: RailNetwork?) -> [RideDiagnosis] {
+        let fast = candidateRanges(points)
+        let station = stationRideRanges(points, excluding: fast)
+        let stretches = network.map { railStretches(in: points, network: $0) } ?? []
+        func covered(_ range: ClosedRange<Int>) -> Double {
+            let a = points[range.lowerBound].timestamp, b = points[range.upperBound].timestamp
+            let span = b.timeIntervalSince(a)
+            guard span > 0 else { return 0 }
+            let inside = stretches.reduce(0.0) { total, stretch in
+                guard let s0 = stretch.points.first?.timestamp, let s1 = stretch.points.last?.timestamp else { return total }
+                return total + max(0, min(b, s1).timeIntervalSince(max(a, s0)))
+            }
+            return min(inside / span, 1)
+        }
+        func diagnosis(_ range: ClosedRange<Int>, source: RideDiagnosis.Source) -> RideDiagnosis {
+            let leg = Array(points[range])
+            let distance = zip(leg, leg.dropFirst()).reduce(0) { $0 + $1.0.coordinate.distance(to: $1.1.coordinate) }
+            let duration = leg[leg.count - 1].timestamp.timeIntervalSince(leg[0].timestamp)
+            var result = RideDiagnosis(start: leg[0].timestamp, end: leg[leg.count - 1].timestamp,
+                                       startPoint: leg[0].coordinate, endPoint: leg[leg.count - 1].coordinate,
+                                       pointCount: leg.count, distance: distance,
+                                       averageSpeed: distance / max(duration, 1), source: source,
+                                       outcome: .railsUnavailable, railCoverage: 0)
+            guard let network else { return result }
+            result.railCoverage = covered(range)
+            if result.railCoverage >= 0.9 { result.outcome = .rail; return result }
+            if source == .stationToStation, trimmedToStations(points, range, network: network) == nil {
+                result.outcome = result.railCoverage > 0 ? .partlyRail : .notBetweenStations
+                return result
+            }
+            guard let path = railPath(for: leg, network: network) else {
+                result.outcome = result.railCoverage > 0 ? .partlyRail : .noRailPath
+                return result
+            }
+            let offsets = leg.map { Geo.project($0.coordinate, onto: path).distance }.sorted()
+            result.medianOffset = offsets[offsets.count / 2]
+            result.p80Offset = offsets[min(offsets.count - 1, Int(Double(offsets.count) * 0.8))]
+            result.outcome = result.railCoverage > 0 ? .partlyRail : .notAlongRails
+            return result
+        }
+        return (fast.map { diagnosis($0, source: .fast) } + station.map { diagnosis($0, source: .stationToStation) })
+            .sorted { $0.start < $1.start }
+    }
+
+    /// 線路沿いに合わせた区間（開発用のログ。曲に関係なく1日の位置の並びで見分けたもの）
+    public func railSpans(_ points: [TimedCoordinate], network: RailNetwork) -> [(start: Date, end: Date)] {
+        railStretches(in: points, network: network).compactMap { stretch in
+            guard let a = stretch.points.first?.timestamp, let b = stretch.points.last?.timestamp else { return nil }
+            return (a, b)
+        }
+    }
+
+}
+
+/// 電車かもしれない範囲の見分けの結果（開発用のログ）
+public struct RideDiagnosis: Sendable, Equatable, Codable {
+    public enum Source: String, Sendable, Codable {
+        /// 速く動いた点の間が続いた
+        case fast
+        /// 駅の近くから別の駅の近くへ、歩くより速く動いた
+        case stationToStation
+    }
+
+    public enum Outcome: String, Sendable, Codable {
+        /// 線路に合わせた
+        case rail
+        /// 一部だけ線路に合わせた（残りは道沿い）
+        case partlyRail
+        /// 点が線路沿いの道のりから離れていた（車・バス、または GPS が大きく外れた）
+        case notAlongRails
+        /// 両端の近くに線路がない・線路沿いにつながらない（遠回りになる）
+        case noRailPath
+        /// 両端が別々の駅の近くではなかった
+        case notBetweenStations
+        /// 線路の網を読めなかった
+        case railsUnavailable
+    }
+
+    public var start: Date
+    public var end: Date
+    public var startPoint: GeoPoint
+    public var endPoint: GeoPoint
+    public var pointCount: Int
+    /// 点をたどった道のり（m）と平均の速さ（m/s）
+    public var distance: Double
+    public var averageSpeed: Double
+    public var source: Source
+    public var outcome: Outcome
+    /// 線路に合わせた時間の割合（0...1）
+    public var railCoverage: Double
+    /// 線路沿いの道のりからの点の離れ方（中央値・8割。m）。線路沿いの道のりが分かったときだけ
+    public var medianOffset: Double?
+    public var p80Offset: Double?
 }

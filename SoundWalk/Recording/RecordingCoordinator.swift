@@ -36,7 +36,7 @@ final class RecordingCoordinator {
     private var watchdogTask: Task<Void, Never>?
     /// 最後に再生状態が届いた時刻
     private var lastSnapshotReceivedAt = Date()
-    /// これだけ再生状態が届かなければ（通信が切れた・Spotify に繋がらない）、再生しているか分からないので
+    /// これだけ再生状態が届かなければ（アプリが止まっていた・ミュージックから読めない）、再生しているか分からないので
     /// 位置を取り続ける（取らずにいると、オフラインで聴いた曲のルートが残らない）
     private let unknownPlaybackAfter: TimeInterval = 40
     /// これより長く届かなければ（飛行機・長い圏外）、位置を取り続けるのをやめて眠る（電池のため）
@@ -98,6 +98,7 @@ final class RecordingCoordinator {
         startPlayback()
         startWatchdog()
         save()
+        AppEventLog.record("recordingStarted")
     }
 
     /// 再生状態が届かない間は、再生しているか分からないので位置を取り続ける。
@@ -106,8 +107,13 @@ final class RecordingCoordinator {
         watchdogTask?.cancel()
         lastSnapshotReceivedAt = Date()
         watchdogTask = Task { [weak self] in
+            var lastTick = Date()
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(10))
+                // 10秒ごとのはずが大きく空いた＝その間 iOS に眠らされていた（開発用のログに残す）
+                let slept = Date().timeIntervalSince(lastTick) - 10
+                if slept > 50 { AppEventLog.record("suspended", "seconds=\(Int(slept))") }
+                lastTick = Date()
                 // 開いたまま日付が変わったとき（位置が来なくても）前の日の足跡を消す
                 self?.refreshTrailIfNewDay()
                 guard let self, self.isRecording, self.lastError == nil else { continue }
@@ -154,11 +160,9 @@ final class RecordingCoordinator {
             for await snapshot in snapshots {
                 self?.handle(snapshot)
             }
-            // ストリームが終わった＝再ログインが必要など
+            // ストリームが終わった＝アクセスが取り消されたなど
             if let self, self.isRecording, !Task.isCancelled {
-                self.lastError = MusicServiceSettings.current == .appleMusic
-                    ? "再生情報を取得できなくなりました。ミュージックへのアクセスを確かめてください"
-                    : "再生情報を取得できなくなりました。Spotifyに再ログインしてください"
+                self.lastError = "再生情報を取得できなくなりました。ミュージックへのアクセスを確かめてください"
             }
         }
     }
@@ -175,6 +179,7 @@ final class RecordingCoordinator {
         locationTask = nil
         locationRecorder.stop()
         endWakeTask()
+        AppEventLog.record("recordingStopped")
 
         let now = Date()
         if let events = tracker?.finish(at: now) { apply(events) }
@@ -195,6 +200,13 @@ final class RecordingCoordinator {
     private func setLocating(_ locating: Bool) {
         isLocating = locating
         locationRecorder.setActive(locating)
+        AppEventLog.record("locating", locating ? "on" : "off")
+    }
+
+    /// 前面に出たとき。裏で起こされて始めた位置の連続取得を、前面でかけ直す
+    func appBecameActive() {
+        guard isRecording else { return }
+        locationRecorder.restartInForeground()
     }
 
     private func updatePrecision(with snapshot: PlaybackSnapshot) {
@@ -213,9 +225,10 @@ final class RecordingCoordinator {
     private var wakeTask: UIBackgroundTaskIdentifier = .invalid
 
     /// 位置の取得を止めて眠っている間に、大きく移動してiOSに起こされた。
-    /// すぐにSpotifyを確かめ、再生中なら位置の取得を再開する（確かめ終わるまで眠らないよう時間をもらう）
+    /// すぐに再生状態を確かめ、再生中なら位置の取得を再開する（確かめ終わるまで眠らないよう時間をもらう）
     private func woke() {
         guard isRecording, wakeTask == .invalid else { return }
+        AppEventLog.record("woke")
         wakeTask = UIApplication.shared.beginBackgroundTask(withName: "CheckPlayback") { [weak self] in
             self?.endWakeTask()
         }
@@ -302,6 +315,9 @@ final class RecordingCoordinator {
         if Date().timeIntervalSince(lastSavedAt) > locationSaveInterval { save() }
     }
 
+    /// 再生状態を残す間隔（秒）。状態が変わらない間はこの間隔でだけ残す（判定のテストもこの間隔で回している）
+    private static let snapshotStoreInterval: TimeInterval = 12
+
     private func handle(_ snapshot: PlaybackSnapshot) {
         guard let session, tracker != nil else { return }
         lastSnapshot = snapshot
@@ -309,10 +325,10 @@ final class RecordingCoordinator {
         updatePrecision(with: snapshot)
         // 常時記録では何も再生していない時間が長いので、「何も再生していない」は切り替わりのときだけ残す
         let isIdle = snapshot.content == nil
-        // 画面に出ている間は3秒ごとに取るので、残すのは状態が変わったときと、裏と同じ間隔（12秒）ごとだけにする
+        // 再生状態はこまめに届くので、残すのは状態が変わったときと、一定の間隔（12秒）ごとだけにする
         let changed = snapshot.content != lastStoredSnapshot?.content || snapshot.isPlaying != lastStoredSnapshot?.isPlaying
         let due = snapshot.observedAt.timeIntervalSince(lastStoredSnapshot?.observedAt ?? .distantPast)
-            >= SpotifyConfig.pollInterval - 0.5
+            >= Self.snapshotStoreInterval - 0.5
         if !(isIdle && lastSnapshotWasIdle), changed || due {
             let record = PlaybackSnapshotRecord(snapshot)
             record.session = session

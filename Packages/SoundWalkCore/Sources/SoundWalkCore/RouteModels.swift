@@ -152,7 +152,7 @@ public struct PlayRoute: Sendable, Equatable, Codable {
     }
 
     /// 時刻順の点列から時刻tの座標を線形補間。範囲外は端点
-    static func interpolate(_ points: [TimedCoordinate], at t: Date) -> GeoPoint? {
+    public static func interpolate(_ points: [TimedCoordinate], at t: Date) -> GeoPoint? {
         guard let first = points.first, let last = points.last else { return nil }
         if t <= first.timestamp { return first.coordinate }
         if t >= last.timestamp { return last.coordinate }

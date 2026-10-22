@@ -17,12 +17,9 @@ struct LyricsLine: View {
     var font: Font = .system(.headline, design: .rounded).weight(.bold)
     var lineLimit: Int? = 3
 
-    /// 実際に聞こえるまでの遅れ（ミリ秒）。Spotify の再生位置は、スピーカーやイヤホンから音が出るより少し先を指すので、
-    /// その分だけ歌詞を遅らせる（遅らせないと、次の行がフライングして見える）。
-    /// Apple Music は再生位置を iPhone の中で直に読むので、音の出口（イヤホンなど）の遅れの分だけ
-    static var outputLatencyMs: Int {
-        MusicServiceSettings.current == .appleMusic ? AppleMusicCatalog.outputLatencyMs : 600
-    }
+    /// 実際に聞こえるまでの遅れ（ミリ秒）。再生位置は iPhone の中で直に読むので、音の出口（イヤホンなど）の遅れの分だけ
+    /// 歌詞を遅らせる（遅らせないと、次の行がフライングして見える）
+    static var outputLatencyMs: Int { AppleMusicCatalog.outputLatencyMs }
     /// 次の行は歌い出しの少し前に出す。入れ替わりのぼかしが晴れるのに時間がかかるので、
     /// ちょうどに切り替えると、読めるようになるのが歌い出しより遅れる（塗りは歌い出しから）
     static let leadMs = 350
@@ -121,6 +118,13 @@ enum LyricSweep {
         let spans = line.spans.count == count ? line.spans : LyricsService.spans(for: line, in: lines)
         let ms = Double(heardMs)
         return spans.map { CGFloat($0.progress(at: ms)) }
+    }
+
+    /// 後ろで重ねて歌う声の塗りの進み（今の行の間だけ出すので、いつも今の行として塗る）
+    static func backgroundBrightness(_ line: LyricLine, heardMs: Int, swept: Bool = true) -> [CGFloat] {
+        let count = line.background.count
+        guard swept, line.backgroundSpans.count == count else { return Array(repeating: 1, count: count) }
+        return line.backgroundSpans.map { CGFloat($0.progress(at: Double(heardMs))) }
     }
 
     /// 塗り終わった文字は白、先端の文字は途中の明るさ、残りは薄く
@@ -418,16 +422,28 @@ struct LyricsFullView: View {
             } label: {
                 // 今の行もほかの行も同じ作りで描く（作りが変わると、行が変わる瞬間に文字の並びがずれる）。
                 // ほかの行は塗り終わった形を薄くして出すので、今の行の未だの所の薄さとそろい、入れ替わりがつながる
-                TimelineView(.animation(minimumInterval: 1 / 30, paused: !(active && isPlaying))) { _ in
-                    LyricSweepText(line: line,
-                                   fill: active ? LyricSweep.brightness(line, in: lines, heardMs: heardMs,
-                                                                        active: true, swept: swept)
-                                                : Array(repeating: 1, count: line.text.count))
+                // デュエットの2人目の行は右に寄せる。後ろで重ねて歌う声は、今の行の間だけ下に小さく出す（ミュージックアプリと同じ）
+                let edge: HorizontalAlignment = line.isSecondVoice ? .trailing : .leading
+                VStack(alignment: edge, spacing: 6) {
+                    TimelineView(.animation(minimumInterval: 1 / 30, paused: !(active && isPlaying))) { _ in
+                        LyricSweepText(line: line,
+                                       fill: active ? LyricSweep.brightness(line, in: lines, heardMs: heardMs,
+                                                                            active: true, swept: swept)
+                                                    : Array(repeating: 1, count: line.text.count))
+                    }
+                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                    if active, !line.background.isEmpty {
+                        TimelineView(.animation(minimumInterval: 1 / 30, paused: !isPlaying)) { _ in
+                            LyricSweepText(line: LyricLine(id: line.id, ms: line.ms, text: line.background),
+                                           fill: LyricSweep.backgroundBrightness(line, heardMs: heardMs, swept: swept))
+                        }
+                        .font(.system(size: 21, weight: .bold, design: .rounded))
+                        .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: line.isSecondVoice ? .topTrailing : .topLeading)))
+                    }
                 }
-                .font(.system(size: 30, weight: .bold, design: .rounded))
-                .multilineTextAlignment(.leading)
+                .multilineTextAlignment(line.isSecondVoice ? .trailing : .leading)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: line.isSecondVoice ? .trailing : .leading)
                 .padding(.vertical, 12)
                 .contentShape(Rectangle())
             }
@@ -435,7 +451,7 @@ struct LyricsFullView: View {
             .opacity(active ? 1 : 0.35)
             // 今の行から離れるほど少しぼかす（指で送っている間は読めるように外す）
             .blur(radius: isHolding || reduceMotion ? 0 : min(CGFloat(distance), 3) * 0.9)
-            .scaleEffect(active ? 1 : 0.97, anchor: .leading)
+            .scaleEffect(active ? 1 : 0.97, anchor: line.isSecondVoice ? .trailing : .leading)
             .animation(Self.lineSpring, value: active)
             .animation(Self.lineSpring, value: isHolding)
             .accessibilityLabel(line.text)

@@ -2,7 +2,7 @@ import Foundation
 import SoundWalkCore
 
 /// 再生位置に合わせて出す歌詞（時刻付き）の1行。text が空なら間奏（前奏）
-struct LyricLine: Equatable, Sendable, Identifiable {
+struct LyricLine: Equatable, Sendable, Identifiable, Codable {
     let id: Int
     /// この行が始まる曲内位置（ミリ秒）
     let ms: Int
@@ -11,6 +11,12 @@ struct LyricLine: Equatable, Sendable, Identifiable {
     var words: [LyricWord] = []
     /// 文字ごとの塗りの時刻（text の文字と同じ数。`LyricsService.timeline` で決める）
     var spans: [LyricTiming.Span] = []
+    /// 後ろで重ねて歌う声（Apple Music の歌詞だけ。本文の下に小さく出す）。なければ空
+    var background = ""
+    /// background の文字ごとの塗りの時刻
+    var backgroundSpans: [LyricTiming.Span] = []
+    /// デュエットの2人目が歌う行（画面いっぱいの歌詞では右に寄せる。Apple Music の歌詞だけ）
+    var isSecondVoice = false
 
     var isInterlude: Bool { text.isEmpty }
 }
@@ -45,7 +51,7 @@ enum LyricsSettings {
     }
 }
 
-/// 時刻付きの歌詞を探す。Spotify の Web API は歌詞を返さないので、曲名・アーティスト名・長さで探す。
+/// 時刻付きの歌詞を探す。Apple Music の歌詞が読めない曲は、曲名・アーティスト名・長さで探す。
 /// 0. Apple Music の曲なら、まず Apple Music の歌詞（TTML。音節ごとの時刻付きもある。`AppleMusicCatalog.lyrics`）
 /// 1. LRCLIB（https://lrclib.net 、無料の公開API）。行ごとの時刻（単語ごとの時刻付きの版もある）
 ///    - まず曲名・アーティスト名・アルバム名・長さがそろうものを1つ読む（`/api/get`）
@@ -53,8 +59,12 @@ enum LyricsSettings {
 ///      さらに「曲名 アーティスト名」の自由な検索、曲名だけで探してアーティスト名が合うもの、の順に探す
 /// 2. 見つからない・行ごとの時刻しかなければプチリリ（`PetitLyrics`。非公式の利用。文字ごとの時刻まで分かる）
 /// 時刻付きの歌詞が見つからない曲は nil（プレイヤーには何も出さない）。
-/// 一度調べた曲は覚えておく（見つからなかった曲も）。通信できなかった・サーバーが混んでいたときは覚えず、
-/// 呼ぶ側があとで探し直す（`cached(for:)` が nil のまま）。同じ曲を同時に探したとき（プレイヤーと地図）は1回だけ探す
+/// 早く出すため、Apple Music・LRCLIB・プチリリへは同時に問い合わせ、上の順で良いものを使う（良いものが決まれば残りは止める）。
+/// LRCLIB の探し方も、確かなものから数個ずつまとめて問い合わせる。
+/// 一度調べた曲は覚えておく（見つからなかった曲も）。見つかった歌詞は端末にも残し、次に起動したときもすぐ出す
+/// （見つからなかった曲は、あとで歌詞が足されることもあるので数日で忘れる）。通信できなかった・サーバーが混んでいたときは覚えず、
+/// 呼ぶ側があとで探し直す（`cached(for:)` が nil のまま）。同じ曲を同時に探したとき（プレイヤーと地図）は1回だけ探す。
+/// 次に流れる曲の歌詞も先に探しておく（`LyricsPrefetch`）
 actor LyricsService {
     static let shared = LyricsService()
 
@@ -63,7 +73,7 @@ actor LyricsService {
     private var inFlight: [String: Task<[LyricLine]??, Never>] = [:]
     private let session: URLSession = {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForRequest = 10
         // LRCLIB はアプリ名の分かる User-Agent を求めている
         config.httpAdditionalHeaders = ["User-Agent": "SoundWalk/1.0 (iOS)"]
         return URLSession(configuration: config)
@@ -72,9 +82,18 @@ actor LyricsService {
     /// 長さがこれ以内の版を同じ曲とみなす（秒）
     static let durationTolerance: Double = 15
 
-    /// もう調べてある曲か（調べてあれば、その結果。見つからなかった曲は .some(nil)）
+    /// もう調べてある曲か（調べてあれば、その結果。見つからなかった曲は .some(nil)）。端末に残したものも読む
     func cached(for track: TrackInfo) -> [LyricLine]?? {
-        cache[track.id]
+        if let known = cache[track.id] { return known }
+        guard let stored = Self.loadFromDisk(track.id) else { return nil }
+        cache[track.id] = stored
+        return stored
+    }
+
+    /// 覚えている歌詞を全部忘れる（開発用の設定から）
+    func clearCache() {
+        cache = [:]
+        try? FileManager.default.removeItem(at: Self.directory)
     }
 
     /// 通信できず分からなかったときに探し直すまでの待ち（秒）。だんだん長くする
@@ -93,31 +112,51 @@ actor LyricsService {
     }
 
     func lyrics(for track: TrackInfo) async -> [LyricLine]? {
-        if let cached = cache[track.id] { return cached }
+        if let cached = cached(for: track) { return cached }
         if let running = inFlight[track.id] { return await running.value ?? nil }
         let task = Task { await self.find(track) }
         inFlight[track.id] = task
         let found = await task.value
         inFlight[track.id] = nil
         // 通信できなかったとき（取れたかどうか分からない）は覚えない
-        if let found { cache[track.id] = found }
+        if let found {
+            cache[track.id] = found
+            Self.saveToDisk(found, id: track.id)
+        }
         return found ?? nil
     }
 
-    /// 見つからなければ .some(nil)、通信できず分からなければ nil
+    /// 見つからなければ .some(nil)、通信できず分からなければ nil。
+    /// どこにも同時に問い合わせ、Apple Music → LRCLIB（単語ごとの時刻付き）→ プチリリ → LRCLIB（行ごとの時刻）の順に使う
     private func find(_ track: TrackInfo) async -> [LyricLine]?? {
+        // 以前 Spotify で記録した曲は ID が数字ではないので、Apple Music の歌詞は読まない
+        let isAppleMusic = MusicLinks.isCatalogID(track.id)
+        let id = track.id
         // Apple Music の曲は、まず Apple Music の歌詞（読めなければ、ほかと同じく LRCLIB などで探す）
-        if track.source == .appleMusic || MusicService.of(trackID: track.id) == .appleMusic {
-            let id = track.id
+        let apple: Task<[LyricLine]?, Never>? = isAppleMusic ? Task {
             let result = await Task { @MainActor in await AppleMusicCatalog.shared.lyrics(trackID: id) }.value
-            if case .ttml(let ttml) = result, let lines = Self.parseTTML(ttml) { return .some(lines) }
-        }
-        let lrclib = await search(track)
-        // 単語ごとの時刻まで分かれば、それで決まり
-        if case .some(.some(let lines)) = lrclib, lines.contains(where: { !$0.words.isEmpty }) { return lrclib }
-        guard LyricsSettings.isPetitLyricsEnabled else { return lrclib }
+            if case .ttml(let ttml) = result { return Self.parseTTML(ttml) }
+            return nil
+        } : nil
+        let lrclibTask = Task { await self.search(track) }
         // 見つからない曲と、行ごとの時刻しかない曲は、文字ごとの時刻が分かるプチリリでも探す（見つかればそちらを使う）
-        let petit = await PetitLyrics.search(track, session: session)
+        let session = session
+        let petitTask: Task<[LyricLine]??, Never>? = LyricsSettings.isPetitLyricsEnabled
+            ? Task { await PetitLyrics.search(track, session: session) } : nil
+
+        if let apple, let lines = await apple.value {
+            lrclibTask.cancel()
+            petitTask?.cancel()
+            return .some(lines)
+        }
+        let lrclib = await lrclibTask.value
+        // 単語ごとの時刻まで分かれば、それで決まり
+        if case .some(.some(let lines)) = lrclib, lines.contains(where: { !$0.words.isEmpty }) {
+            petitTask?.cancel()
+            return lrclib
+        }
+        guard let petitTask else { return lrclib }
+        let petit = await petitTask.value
         if case .some(.some) = petit { return petit }
         if case .some(.some) = lrclib { return lrclib }
         // どちらでも見つからなかった。どちらかで通信できなかったなら、分からないままにする（あとで探し直す）
@@ -125,48 +164,55 @@ actor LyricsService {
         return .some(nil)
     }
 
-    /// LRCLIB で探す。見つからなければ .some(nil)、どこかで通信できず見つからなければ nil
+    /// LRCLIB で探す。見つからなければ .some(nil)、どこかで通信できず見つからなければ nil。
+    /// 確かな探し方から順に並べ、数個ずつまとめて問い合わせる（まとめた中では、前の探し方で見つかったものを使う）
     private func search(_ track: TrackInfo) async -> [LyricLine]?? {
         let titles = LyricsQuery.titleVariants(track.title)
         let artists = LyricsQuery.artistVariants(track.artist)
         let artist = artists[0]
-        var failed = false
-
-        func take(_ outcome: Outcome) -> [LyricLine]? {
-            switch outcome {
-            case .found(let results):
-                return Self.best(results, durationMs: track.durationMs, artist: track.artist).flatMap(Self.parse)
-            case .notFound: return nil
-            case .failed: failed = true; return nil
-            }
-        }
 
         // 1. 曲名・アーティスト名・アルバム名・長さがそろうもの（いちばん確か）
         var exact = [URLQueryItem(name: "track_name", value: track.title),
                      URLQueryItem(name: "artist_name", value: artist),
                      URLQueryItem(name: "duration", value: String(Int((Double(track.durationMs) / 1000).rounded())))]
         if let album = track.album, !album.isEmpty { exact.append(URLQueryItem(name: "album_name", value: album)) }
-        if let lines = take(await request(path: "get", query: exact)) { return .some(lines) }
-
+        var queries: [(path: String, query: [URLQueryItem])] = [("get", exact)]
         // 2. 曲名（飾りを外した形も）とアーティスト名で探す
         for title in titles.prefix(4) {
             for name in artists.prefix(2) {
-                if let lines = take(await request(path: "search", query: [URLQueryItem(name: "track_name", value: title),
-                                                                         URLQueryItem(name: "artist_name", value: name)])) {
-                    return .some(lines)
-                }
+                queries.append(("search", [URLQueryItem(name: "track_name", value: title),
+                                           URLQueryItem(name: "artist_name", value: name)]))
             }
         }
         // 3. 「曲名 アーティスト名」の自由な検索
         for title in [titles[0], titles[titles.count - 1]].uniqued() {
-            if let lines = take(await request(path: "search", query: [URLQueryItem(name: "q", value: "\(title) \(artist)")])) {
-                return .some(lines)
-            }
+            queries.append(("search", [URLQueryItem(name: "q", value: "\(title) \(artist)")]))
         }
         // 4. 曲名だけで探して、アーティスト名が合うもの（アーティスト名の書き方が登録先と違う曲）
-        if let lines = take(await request(path: "search", query: [URLQueryItem(name: "track_name",
-                                                                           value: titles[titles.count - 1])])) {
-            return .some(lines)
+        queries.append(("search", [URLQueryItem(name: "track_name", value: titles[titles.count - 1])]))
+
+        var failed = false
+        // 初めは確かな3つ（たいていここで見つかる）、残りはまとめて
+        for batch in [Array(queries.prefix(3)), Array(queries.dropFirst(3))] where !batch.isEmpty {
+            if Task.isCancelled { return nil }
+            let outcomes = await withTaskGroup(of: (Int, Outcome).self) { group in
+                for (index, query) in batch.enumerated() {
+                    group.addTask { (index, await self.request(path: query.path, query: query.query)) }
+                }
+                var outcomes = [Outcome](repeating: .notFound, count: batch.count)
+                for await (index, outcome) in group { outcomes[index] = outcome }
+                return outcomes
+            }
+            for outcome in outcomes {
+                switch outcome {
+                case .found(let results):
+                    if let lines = Self.best(results, durationMs: track.durationMs, artist: track.artist).flatMap(Self.parse) {
+                        return .some(lines)
+                    }
+                case .notFound: break
+                case .failed: failed = true
+                }
+            }
         }
         return failed ? nil : .some(nil)
     }
@@ -290,10 +336,67 @@ actor LyricsService {
         return spans
     }
 
-    /// Apple Music の歌詞（TTML）を読む。音節ごとの時刻があれば、それで塗る
+    /// Apple Music の歌詞（TTML）を読む。音節ごとの時刻があれば、それで塗る。
+    /// 後ろで重ねて歌う声と、デュエットの2人目の行も読む
     static func parseTTML(_ ttml: String) -> [LyricLine]? {
-        guard let lines = TTMLLyrics.parse(ttml) else { return nil }
-        return timeline(lines.map { ($0.startMs, $0.text, $0.words, $0.endMs) })
+        guard let source = TTMLLyrics.parse(ttml),
+              var lines = timeline(source.map { ($0.startMs, $0.text, $0.words, $0.endMs) }) else { return nil }
+        // いちばん多く歌う人を1人目とする（v1000 は全員で歌う行）
+        let agents = source.compactMap(\.agent).filter { $0 != "v1000" }
+        let primary = Dictionary(grouping: agents, by: { $0 }).max { $0.value.count < $1.value.count }?.key
+        var used = Set<Int>()
+        for index in lines.indices where !lines[index].isInterlude {
+            guard let match = source.indices.first(where: {
+                !used.contains($0) && source[$0].startMs == lines[index].ms && source[$0].text == lines[index].text
+            }) else { continue }
+            used.insert(match)
+            let item = source[match]
+            if let agent = item.agent, let primary, agent != primary, agent != "v1000" { lines[index].isSecondVoice = true }
+            guard !item.background.isEmpty else { continue }
+            lines[index].background = item.background
+            let start = item.backgroundWords.first?.startMs ?? lines[index].ms
+            lines[index].backgroundSpans = LyricTiming.spans(text: item.background, words: item.backgroundWords)
+                ?? LyricTiming.estimatedSpans(text: item.background, startMs: start,
+                                              deadlineMs: max(item.endMs ?? LyricSweep.deadline(lines[index], in: lines), start + 1))
+        }
+        return lines
+    }
+
+    // MARK: - 端末に残す
+
+    /// 残し方を変えたら上げる（古い形のものは読まない）
+    private static let diskVersion = 1
+    /// 見つからなかった曲を覚えておく長さ（あとで歌詞が足されることもある）
+    private static let notFoundLifetime: TimeInterval = 3 * 24 * 3600
+
+    private struct Stored: Codable {
+        let version: Int
+        let savedAt: Date
+        let lines: [LyricLine]?
+    }
+
+    fileprivate static var directory: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("Lyrics", isDirectory: true)
+    }
+
+    private static func file(for id: String) -> URL {
+        let name = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? String(id.hashValue)
+        return directory.appendingPathComponent(name).appendingPathExtension("json")
+    }
+
+    /// 端末に残した結果（なければ・古ければ nil。見つからなかった曲は .some(nil)）
+    private static func loadFromDisk(_ id: String) -> [LyricLine]?? {
+        guard let data = try? Data(contentsOf: file(for: id)),
+              let stored = try? JSONDecoder().decode(Stored.self, from: data),
+              stored.version == diskVersion else { return nil }
+        if stored.lines == nil, Date().timeIntervalSince(stored.savedAt) > notFoundLifetime { return nil }
+        return .some(stored.lines)
+    }
+
+    private static func saveToDisk(_ lines: [LyricLine]?, id: String) {
+        guard let data = try? JSONEncoder().encode(Stored(version: diskVersion, savedAt: Date(), lines: lines)) else { return }
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try? data.write(to: file(for: id), options: .atomic)
     }
 
     /// LRC 形式（「[01:23.45] 歌詞」。1行に時刻が複数付くこともある）を読む。
@@ -327,6 +430,24 @@ actor LyricsService {
 
     /// これより短い歌詞の切れ目は間奏として出さない（ミリ秒）
     static let minimumInterludeMs = 4000
+}
+
+/// 次に流れる曲の歌詞を先に探しておく（曲が変わったとき、「読み込み中」を出さずにすぐ出せるように）。
+/// プレイヤーと地図の両方から呼ばれるので、同じ曲の後には1回だけ
+@MainActor
+enum LyricsPrefetch {
+    private static var lastTrackID: String?
+
+    static func upcoming(after track: TrackInfo, model: AppModel) async {
+        guard LyricsSettings.isEnabled, lastTrackID != track.id else { return }
+        lastTrackID = track.id
+        guard let tracks = try? await model.queue() else { return }
+        for next in tracks.prefix(2) where next.id != track.id {
+            if Task.isCancelled { return }
+            if await LyricsService.shared.cached(for: next) != nil { continue }
+            _ = await LyricsService.shared.lyrics(for: next)
+        }
+    }
 }
 
 private extension Array where Element: Equatable {

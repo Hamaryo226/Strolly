@@ -1,29 +1,28 @@
 import CoreMotion
 import SwiftUI
 
-/// 初回起動時のイントロ。アプリの説明 → 記録のしくみ（記録できる場面・できない場面）→ 位置情報 → 歩数と動き →
-/// 音楽サービスを選ぶ →（Spotify なら）開発者アプリ → ログイン ／（Apple Music なら）ミュージックへのアクセス → 完了 の順に進む。
+/// 初回起動時のイントロ。最初に「Apple Musicで始める」（ミュージックへのアクセスを許可してもらう）→ 許可されたら
+/// アプリの説明 → 記録のしくみ（記録できる場面・できない場面）→ 位置情報 → 歩数と動き → 完了 の順に進む。
 /// 見た目は iOS の初期設定（設定アシスタント）に合わせる: 白（ダークでは黒）の背景、上に大きな記号と見出し、
 /// 色の付いた記号を添えた説明の並び、下にいっぱいの幅のボタン。
 /// 各ステップで必要な設定が済むまで「次へ」は押せない（位置情報と歩数・動きは「あとで」も選べる）。
 struct OnboardingView: View {
     @Environment(AppModel.self) private var model
     @AppStorage("onboardingCompleted") private var completed = false
-    @State private var step: Step = .welcome
+    @State private var step: Step = .start
     @State private var forward = true
 
     enum Step: Int, CaseIterable {
-        case welcome, limits, location, motion, service, spotifyApp, spotifyLogin, appleMusic, done
+        case start, welcome, limits, location, motion, done
     }
 
-    /// 戻る先（Apple Music を選んだときは、Spotify の手順を飛ばす）
+    /// 戻る先（「Apple Musicで始める」へは戻らない）
     private var previousStep: Step {
-        switch step {
-        case .appleMusic: return .service
-        case .done: return model.service == .appleMusic ? .appleMusic : .spotifyLogin
-        default: return Step(rawValue: step.rawValue - 1) ?? .welcome
-        }
+        Step(rawValue: step.rawValue - 1).map { $0 == .start ? .welcome : $0 } ?? .welcome
     }
+
+    /// 戻るボタンを出さないステップ
+    private var hidesBack: Bool { step == .start || step == .welcome || step == .done }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -58,8 +57,8 @@ struct OnboardingView: View {
                 .frame(height: 44)
                 .contentShape(Rectangle())
             }
-            .opacity(step == .welcome || step == .done ? 0 : 1)
-            .disabled(step == .welcome || step == .done)
+            .opacity(hidesBack ? 0 : 1)
+            .disabled(hidesBack)
             .accessibilityLabel("戻る")
 
             Spacer()
@@ -76,6 +75,8 @@ struct OnboardingView: View {
     @ViewBuilder
     private func page(for step: Step) -> some View {
         switch step {
+        case .start:
+            StartStep { go(to: .welcome) }
         case .welcome:
             WelcomeStep { go(to: .limits) }
         case .limits:
@@ -83,18 +84,64 @@ struct OnboardingView: View {
         case .location:
             LocationStep { go(to: .motion) }
         case .motion:
-            MotionStep { go(to: .service) }
-        case .service:
-            ServiceStep { go(to: model.service == .appleMusic ? .appleMusic : .spotifyApp) }
-        case .appleMusic:
-            AppleMusicStep { go(to: .done) }
-        case .spotifyApp:
-            SpotifyAppStep { go(to: .spotifyLogin) }
-        case .spotifyLogin:
-            SpotifyLoginStep { go(to: .done) }
+            MotionStep { go(to: .done) }
         case .done:
             DoneStep { completed = true }
         }
+    }
+}
+
+// MARK: - 0. Apple Musicで始める
+
+/// イントロの前に、Apple Music で使うことを決め、ミュージックへのアクセスを許可してもらう。許可されたらイントロへ
+private struct StartStep: View {
+    let next: () -> Void
+    @Environment(AppModel.self) private var model
+    @Environment(\.openURL) private var openURL
+    @State private var isAsking = false
+
+    private var isDenied: Bool {
+        model.musicAccessStatus == .denied || model.musicAccessStatus == .restricted
+    }
+
+    var body: some View {
+        OnboardingPage(primaryTitle: isDenied ? "設定を開く" : "Apple Musicで始める",
+                       primaryAction: isDenied ? openSettings : start,
+                       primaryShowsAppleMusicIcon: !isDenied,
+                       isBusy: isAsking) {
+            Spacer(minLength: 40)
+            // Apple の公式のアイコンをそのまま（影を付けない。周りはアイコンの高さの 1/10 以上あける）
+            AppleMusicMark(size: 96)
+                .padding(.top, 24)
+                .accessibilityHidden(true)
+            Text("Footnote")
+                .font(.largeTitle.bold())
+            Text("Apple Musicで聴いた曲を、歩いた道に残します。")
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            if isDenied {
+                StatusBanner(kind: .warning, text: "ミュージックへのアクセスが許可されていません。設定 > Footnote でオンにしてください。")
+            }
+            InstructionCard(title: "Footnoteが読み取るもの") {
+                InstructionLine(symbol: "play.circle", text: "再生中の曲と再生位置")
+                InstructionLine(symbol: "square.stack", text: "曲のジャケット・アルバム・アーティストの情報")
+            }
+            .padding(.top, 8)
+        }
+        .animation(.snappy(duration: 0.3), value: isDenied)
+    }
+
+    private func start() {
+        isAsking = true
+        Task {
+            if model.musicAccessStatus != .authorized { await model.requestMusicAccess() }
+            isAsking = false
+            if model.musicAccessStatus == .authorized { next() }
+        }
+    }
+
+    private func openSettings() {
+        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
     }
 }
 
@@ -278,7 +325,7 @@ private struct MotionStep: View {
                 StatusBanner(kind: .ok, text: "歩数と動きが使えるようになりました")
             case .denied:
                 StatusBanner(kind: .warning, text: "「モーションとフィットネス」が許可されていません")
-                Text("このままでも記録できます。あとで設定アプリの「SoundWalk」から許可できます。")
+                Text("このままでも記録できます。あとで設定アプリの「Footnote」から許可できます。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -308,190 +355,27 @@ private struct MotionStep: View {
     }
 }
 
-// MARK: - 5. 音楽サービス
-
-/// Spotify と Apple Music のどちらで聴くかを選ぶ（あとで設定から切り替えられる）
-private struct ServiceStep: View {
-    let next: () -> Void
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        OnboardingPage(primaryTitle: "次へ", primaryAction: next) {
-            HeroIcon(symbol: "music.note.house.fill")
-            Text("どれで聴きますか？")
-                .font(.largeTitle.bold())
-            Text("いつも曲を聴いているサービスを選んでください。あとで設定から切り替えられます。")
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            GlassSection {
-                ForEach(MusicService.allCases) { service in
-                    Button {
-                        Task { await model.setService(service) }
-                    } label: {
-                        HStack(spacing: 14) {
-                            SpotifyMark(size: 32, service: service)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(service.displayName).font(.headline)
-                                Text(service == .spotify
-                                     ? "Spotify アプリで聴く。自分の開発者アプリを作ります（5分ほど）"
-                                     : "iPhone の「ミュージック」アプリで聴く")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.leading)
-                            }
-                            Spacer(minLength: 8)
-                            Image(systemName: model.service == service ? "checkmark.circle.fill" : "circle")
-                                .font(.title2)
-                                .foregroundStyle(model.service == service ? Color.accentColor : .secondary)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(model.service == service ? .isSelected : [])
-                }
-            }
-            .padding(.top, 8)
-        }
-        .animation(.snappy(duration: 0.25), value: model.service)
-    }
-}
-
-// MARK: - 5b. ミュージックへのアクセス（Apple Music）
-
-private struct AppleMusicStep: View {
-    let next: () -> Void
-    @Environment(AppModel.self) private var model
-    @Environment(\.openURL) private var openURL
-    @State private var isAsking = false
-
-    private var isReady: Bool {
-        if case .ready = model.account { return true }
-        return false
-    }
-
-    var body: some View {
-        OnboardingPage(primaryTitle: isReady ? "次へ" : "ミュージックへのアクセスを許可",
-                       primaryAction: isReady ? next : ask,
-                       isBusy: isAsking) {
-            HeroIcon(symbol: "music.note")
-            Text("ミュージックへのアクセス")
-                .font(.largeTitle.bold())
-            Text("「ミュージック」アプリで聴いている曲と再生位置を読むために、アクセスを許可してください。")
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-
-            if isReady {
-                StatusBanner(kind: .ok, text: "許可しました")
-            } else if model.musicAccessStatus == .denied || model.musicAccessStatus == .restricted {
-                StatusBanner(kind: .warning, text: "アクセスが許可されていません。設定 > SoundWalk でオンにしてください。")
-                Button("設定を開く") {
-                    if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
-                }
-            }
-
-            InstructionCard(title: "SoundWalkが読み取るもの") {
-                InstructionLine(symbol: "play.circle", text: "再生中の曲と再生位置")
-                InstructionLine(symbol: "square.stack", text: "曲のジャケット・アルバム・アーティストの情報")
-            }
-        }
-        .animation(.snappy(duration: 0.3), value: model.account)
-    }
-
-    private func ask() {
-        isAsking = true
-        Task {
-            await model.requestMusicAccess()
-            isAsking = false
-            if isReady { next() }
-        }
-    }
-}
-
-// MARK: - 6. Spotifyの開発者アプリ
-
-private struct SpotifyAppStep: View {
-    let next: () -> Void
-
-    var body: some View {
-        // 見出しは中身と一緒に送る（上に固定すると、送った中身が見出しの下に重なって透ける）
-        ClientIDSetupView(onSaved: next, title: "Spotifyの準備")
-            .scrollContentBackground(.hidden)
-    }
-}
-
-// MARK: - 6. ログイン
-
-private struct SpotifyLoginStep: View {
-    let next: () -> Void
-    @Environment(AppModel.self) private var model
-    @State private var isLoggingIn = false
-
-    private var isReady: Bool {
-        if case .ready = model.account { return true }
-        return false
-    }
-
-    var body: some View {
-        OnboardingPage(primaryTitle: isReady ? "次へ" : "Spotifyでログイン",
-                       primaryAction: isReady ? next : login,
-                       isBusy: isLoggingIn) {
-            HeroIcon(symbol: "music.note.list")
-            Text("Spotifyにログイン")
-                .font(.largeTitle.bold())
-            Text("さきほど開発者アプリを作ったのと同じSpotifyアカウントでログインしてください。")
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-
-            if case .ready(let name) = model.account {
-                StatusBanner(kind: .ok, text: name.map { "\($0) としてログインしました" } ?? "ログインしました")
-            } else if model.account == .notPremium {
-                StatusBanner(kind: .warning, text: "Spotify Premiumのアカウントが必要です")
-            } else if let error = model.authError {
-                StatusBanner(kind: .warning, text: error)
-            }
-
-            InstructionCard(title: "SoundWalkが読み取るもの") {
-                InstructionLine(symbol: "play.circle", text: "再生中の曲と再生位置")
-                InstructionLine(symbol: "clock.arrow.circlepath", text: "最近再生した曲（アプリが止まっていた間の補完用）")
-                InstructionLine(symbol: "person.circle", text: "アカウントの表示名")
-            }
-        }
-        .animation(.snappy(duration: 0.3), value: model.account)
-        .animation(.snappy(duration: 0.3), value: model.authError)
-    }
-
-    private func login() {
-        isLoggingIn = true
-        Task {
-            await model.login()
-            isLoggingIn = false
-            if isReady { next() }
-        }
-    }
-}
-
-// MARK: - 7. 完了
+// MARK: - 5. 完了
 
 private struct DoneStep: View {
     let finish: () -> Void
-    @Environment(AppModel.self) private var model
 
     var body: some View {
         OnboardingPage(primaryTitle: "地図をひらく", primaryAction: finish) {
             HeroIcon(symbol: "checkmark", tint: .green)
             Text("準備ができました")
                 .font(.largeTitle.bold())
-            Text("\(model.service == .appleMusic ? "ミュージック" : "Spotify")で曲を流して歩くと、聴き終えた曲から地図にルートが現れます。")
+            Text("Apple Musicで曲を流して歩くと、聴き終えた曲から地図にルートが現れます。")
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
 
             GlassSection {
                 FeatureRow(symbol: "gearshape.fill", tint: .gray,
-                           title: "設定は地図の右上から",
+                           title: "設定はホームの右上から",
                            detail: "常時記録のオン・オフ、ルートの補正、歌詞、再生履歴を確かめられます。")
                 FeatureRow(symbol: "waveform", tint: .pink,
                            title: "クロスフェードを使っている場合",
-                           detail: "設定で、\(model.service == .appleMusic ? "ミュージック" : "Spotify")アプリと同じ秒数にしてください。")
+                           detail: "設定で、ミュージックアプリと同じ秒数にしてください。")
                 FeatureRow(symbol: "play.circle.fill", tint: .accentColor,
                            title: "再生中のバーからプレイヤーへ",
                            detail: "地図の下のバーをタップすると、曲の操作・歌詞・次に再生を開けます。")
@@ -507,6 +391,8 @@ private struct DoneStep: View {
 private struct OnboardingPage<Content: View>: View {
     var primaryTitle: String
     var primaryAction: () -> Void
+    /// ボタンの左に Apple Music の公式のアイコンを添える（「Apple Musicで始める」）
+    var primaryShowsAppleMusicIcon = false
     var secondaryTitle: String?
     var secondaryAction: (() -> Void)?
     var isBusy = false
@@ -535,19 +421,23 @@ private struct OnboardingPage<Content: View>: View {
             }
 
             VStack(spacing: 4) {
-                Button(action: primaryAction) {
-                    ZStack {
-                        Text(primaryTitle).opacity(isBusy ? 0 : 1)
-                        if isBusy { ProgressView().tint(.white) }
+                if primaryShowsAppleMusicIcon {
+                    AppleMusicStartButton(title: primaryTitle, isBusy: isBusy, action: primaryAction)
+                } else {
+                    Button(action: primaryAction) {
+                        ZStack {
+                            Text(primaryTitle).opacity(isBusy ? 0 : 1)
+                            if isBusy { ProgressView().tint(.white) }
+                        }
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
                     }
-                    .font(.headline)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
+                    .glassProminentButton()
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.large)
+                    .disabled(isBusy)
                 }
-                .glassProminentButton()
-                .buttonBorderShape(.capsule)
-                .controlSize(.large)
-                .disabled(isBusy)
 
                 if let secondaryTitle, let secondaryAction {
                     Button(secondaryTitle, action: secondaryAction)
@@ -559,6 +449,52 @@ private struct OnboardingPage<Content: View>: View {
             .padding(.bottom, 12)
             .frame(maxWidth: 520)
         }
+    }
+}
+
+/// 「Apple Musicで始める」のボタン。Apple Music Identity Guidelines に合わせる:
+/// - アイコンは Apple の公式の色のアイコンをそのまま（形・色を変えない、影や光彩を付けない）。小さい大きさ向けの版を使う
+/// - アイコンの周りは、アイコンの高さの 1/10 以上あける（ほかの文字や縁に近づけない）
+/// - 「Apple Music」は英語のまま書く（ボタンの文言で訳さない）
+/// - ボタンは黒（ダークモードでは白）の無地。色のアイコンが背景に溶けず、はっきり見える
+private struct AppleMusicStartButton: View {
+    let title: String
+    let isBusy: Bool
+    let action: () -> Void
+
+    /// アイコンの大きさ（ポイント）。ガイドラインの最小（30px）より大きく
+    private let iconSize: CGFloat = 28
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                HStack(spacing: iconSize * 0.4) {
+                    AppleMusicMark(size: iconSize)
+                        .padding(iconSize / 10)
+                        .accessibilityHidden(true)
+                    Text(title)
+                        .font(.headline)
+                }
+                .opacity(isBusy ? 0 : 1)
+                if isBusy { ProgressView().tint(Color(uiColor: .systemBackground)) }
+            }
+            .foregroundStyle(Color(uiColor: .systemBackground))
+            .frame(maxWidth: .infinity, minHeight: 54)
+            .background(Color.primary, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(AppleMusicStartButtonStyle())
+        .disabled(isBusy)
+        .accessibilityLabel(title)
+    }
+}
+
+/// 押している間だけ少し薄くする（アイコンそのものは変えない）
+private struct AppleMusicStartButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.75 : 1)
+            .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
     }
 }
 

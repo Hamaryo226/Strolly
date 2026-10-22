@@ -6,7 +6,7 @@ import SwiftUI
 /// 再生中のバーをタップすると開くプレイヤー。iOS のミュージックアプリの「再生中」画面と同じ作り。
 ///
 /// - 背景はジャケットを大きくぼかしてゆっくり動かす。文字とボタンは白
-/// - 大きなジャケット（一時停止中は縮む）、曲名・アーティスト、「…」メニュー（お気に入り・共有・Spotify で開く）
+/// - 大きなジャケット（一時停止中は縮む）、曲名・アーティスト、「…」メニュー（共有・ミュージックで開く）
 /// - 再生位置のバー、前後のスキップ・再生/一時停止、音量
 /// - 下の列: 歌詞、AirPlay（下に再生している機器の名前）、次に再生。歌詞・次に再生を開くとジャケットが上に縮んで一覧が出る
 ///
@@ -27,7 +27,6 @@ struct PlayerSheet: View {
     var onShow: (MusicRoute) -> Void = { _ in }
 
     @State private var canControl = true
-    @State private var isSaved: Bool?
     @State private var isBusy = false
     @State private var errorText: String?
     /// ジャケットを上に縮めて出す一覧（「次に再生」か、画面いっぱいの歌詞）。nil ならジャケットを大きく出す
@@ -43,8 +42,8 @@ struct PlayerSheet: View {
     @State private var lyricsShown = true
     /// 今の曲のアーティストのページ（「…」メニューに出す。曲が変わったら取り直す）
     /// 曲のアーティスト（名前と ID。共演なら複数）
-    @State private var artists: [SpotifyArtistRef] = []
-    /// Spotify が今鳴らしている機器の名前（AirPlay のアイコンの下に出す）
+    @State private var artists: [ArtistRef] = []
+    /// 今鳴らしている機器の名前（AirPlay のアイコンの下に出す）
     @State private var deviceName: String?
     /// 下に引いて閉じるときの引いた量
     @State private var dragOffset: CGFloat = 0
@@ -104,9 +103,8 @@ struct PlayerSheet: View {
         .animation(.snappy(duration: 0.3), value: canControl)
         .animation(.snappy(duration: 0.3), value: errorText)
         .task { await refreshPermissions() }
-        // 許可の確認が終わったあと・曲が変わったときに、お気に入りかとキューを取り直す
+        // 許可の確認が終わったあと・曲が変わったときに、キューを取り直す
         .task(id: RefreshKey(trackID: now?.track.id, canControl: canControl)) {
-            await refreshSaved()
             await refreshQueue()
         }
         .task(id: now?.track.id) { await refreshLyrics() }
@@ -212,9 +210,7 @@ struct PlayerSheet: View {
                     .padding(.top, grabberTop(safeTop))
                 Spacer()
                 ContentUnavailableView("再生していません", systemImage: "music.note",
-                                       description: Text(model.service == .appleMusic
-                                                         ? "ミュージックアプリで曲を再生すると、ここで操作できます。"
-                                                         : "Spotifyで曲を再生すると、ここで操作できます。"))
+                                       description: Text("ミュージックアプリで曲を再生すると、ここで操作できます。"))
                 Spacer()
             }
             .frame(width: width, height: height, alignment: .top)
@@ -508,18 +504,17 @@ struct PlayerSheet: View {
     }
 
     /// 「…」のメニュー。プレイヤーは歌詞の行や再生状態が変わるたびに描き直すので、メニューは別の部品にして、
-    /// 中身（曲・お気に入りか・アーティスト・操作できるか）が変わったときだけ描き直す。
+    /// 中身（曲・アーティスト・操作できるか）が変わったときだけ描き直す。
     /// 開いている間にメニューを描き直すと、中の並びがちらつく
     private func moreMenu(_ now: NowPlaying) -> some View {
         PlayerMoreMenu(trackID: now.track.id, title: now.track.title, artist: now.track.artist,
-                       isSaved: isSaved, canControl: canControl, artists: artists,
-                       onToggleSaved: { toggleSaved(now) },
+                       canControl: canControl, artists: artists,
                        onShowArtist: { onShow(.artist($0)) },
-                       onOpenSpotify: { openSpotifyPage(now.track.id) })
+                       onOpenInMusic: { openInMusic(now.track.id) })
             .equatable()
     }
 
-    private func openSpotifyPage(_ trackID: String) {
+    private func openInMusic(_ trackID: String) {
         Task {
             if let url = await model.pageURL(trackID: trackID) ?? MusicLinks.trackURL(trackID) { openURL(url) }
         }
@@ -610,7 +605,7 @@ struct PlayerSheet: View {
 
     private func currentMs(at date: Date, duration: Int) -> Int {
         // Apple Music は、プレイヤーから直に読む
-        if let id = now?.track.id, MusicService.of(trackID: id) == .appleMusic,
+        if let id = now?.track.id, MusicLinks.isCatalogID(id),
            let live = AppleMusicCatalog.shared.livePositionMs(trackID: id) {
             return min(max(live, 0), duration)
         }
@@ -641,7 +636,7 @@ struct PlayerSheet: View {
     }
 
     private func controlButton(_ symbol: String, label: String, size: CGFloat,
-                               command: @escaping () -> SpotifyAPIClient.PlayerCommand) -> some View {
+                               command: @escaping () -> PlayerCommand) -> some View {
         Button {
             perform(command())
         } label: {
@@ -710,7 +705,7 @@ struct PlayerSheet: View {
         // 開くときはジャケットの上の歌詞をすぐ消す（閉じたときに出し直すのは、補いが出きってから）
         if panel == nil { withAnimation(.easeIn(duration: 0.1)) { lyricsShown = false } }
         withAnimation(.spring(duration: 0.5, bounce: 0.12)) { panel = panel == target ? nil : target }
-        // 「次に再生」は開くたびに取り直す（Spotify 側で足したり並べ替えたりしたのを出す）
+        // 「次に再生」は開くたびに取り直す
         if panel == .queue { Task { await refreshQueue() } }
     }
 
@@ -746,26 +741,24 @@ struct PlayerSheet: View {
     private var notices: some View {
         if !canControl {
             VStack(spacing: 8) {
-                Text(model.service == .appleMusic
-                     ? "曲を操作するには、ミュージックへのアクセスを許可してください。"
-                     : "スキップやお気に入りを使うには、Spotifyにログインし直してください。")
+                Text("曲を操作するには、ミュージックへのアクセスを許可してください。")
                     .font(.footnote)
                     .foregroundStyle(.white.opacity(0.7))
                     .multilineTextAlignment(.center)
-                // ログインに失敗したときは理由を出す（何も起きなかったように見えないように）
-                if let authError = model.authError {
-                    Text(authError)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .multilineTextAlignment(.center)
-                }
-                Button("ログインし直す") {
-                    Task {
-                        await model.login()
-                        await refreshPermissions()
+                if model.musicAccessStatus == .notDetermined {
+                    Button("アクセスを許可") {
+                        Task {
+                            await model.requestMusicAccess()
+                            await refreshPermissions()
+                        }
                     }
+                    .glassProminentButton()
+                } else {
+                    Button("設定を開く") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                    }
+                    .glassProminentButton()
                 }
-                .glassProminentButton()
             }
             .padding(.top, 12)
             .transition(.opacity.combined(with: .move(edge: .bottom)))
@@ -788,14 +781,6 @@ struct PlayerSheet: View {
         canControl = await model.canControlPlayback()
     }
 
-    private func refreshSaved() async {
-        guard let id = now?.track.id, canControl else {
-            isSaved = nil
-            return
-        }
-        isSaved = try? await model.isSaved(trackID: id)
-    }
-
     private func refreshLyrics() async {
         guard let track = now?.track, LyricsSettings.isEnabled else {
             lyrics = nil
@@ -813,6 +798,7 @@ struct PlayerSheet: View {
         if let cached = await LyricsService.shared.cached(for: track) {
             lyrics = cached
             isLoadingLyrics = false
+            await LyricsPrefetch.upcoming(after: track, model: model)
             return
         }
         // 前の曲の歌詞は出さず、探している間は「読み込み中」
@@ -823,6 +809,8 @@ struct PlayerSheet: View {
         guard !Task.isCancelled, track.id == now?.track.id else { return }
         lyrics = found
         isLoadingLyrics = false
+        // 次の曲の歌詞も先に探しておく
+        await LyricsPrefetch.upcoming(after: track, model: model)
     }
 
     private func refreshDevice() async {
@@ -836,7 +824,7 @@ struct PlayerSheet: View {
         if let tracks = try? await model.queue() { queue = tracks }
     }
 
-    private func perform(_ command: SpotifyAPIClient.PlayerCommand) {
+    private func perform(_ command: PlayerCommand) {
         isBusy = true
         errorText = nil
         Task {
@@ -868,31 +856,8 @@ struct PlayerSheet: View {
         }
     }
 
-    private func toggleSaved(_ now: NowPlaying) {
-        guard let current = isSaved else { return }
-        // すぐに見た目を変え、失敗したら戻す
-        isSaved = !current
-        errorText = nil
-        Task {
-            do {
-                try await model.setSaved(!current, trackID: now.track.id)
-            } catch {
-                // 待っている間に曲が変わっていたら、次の曲の表示は戻さない
-                if self.now?.track.id == now.track.id { isSaved = current }
-                errorText = Self.message(for: error)
-            }
-        }
-    }
-
     static func message(for error: Error) -> String {
-        switch error {
-        case SpotifyAPIError.http(status: 404):
-            return "操作できるSpotifyの再生が見つかりません。Spotifyアプリで再生してから試してください。"
-        case SpotifyAPIError.forbidden:
-            return "この操作はSpotify Premiumで、再生中の端末があるときだけ使えます。"
-        default:
-            return AppleMusicError.message(for: error) ?? error.localizedDescription
-        }
+        AppleMusicError.message(for: error) ?? error.localizedDescription
     }
 }
 
@@ -902,7 +867,7 @@ private struct PlayerJumpMenu: View, Equatable {
     let trackID: String
     let album: String?
     let artist: String
-    let artists: [SpotifyArtistRef]
+    let artists: [ArtistRef]
     let font: Font
     let onShow: (MusicRoute) -> Void
 
@@ -911,7 +876,7 @@ private struct PlayerJumpMenu: View, Equatable {
     }
 
     var body: some View {
-        let canJump = MusicService.of(trackID: trackID) != nil
+        let canJump = MusicLinks.isCatalogID(trackID)
         Menu {
             // メニューの行は、見出しの Label の次に置いた Text が2行目（小さい文字）になる
             Button { onShow(.albumOfTrack(trackID)) } label: {
@@ -937,37 +902,26 @@ private struct PlayerJumpMenu: View, Equatable {
     }
 }
 
-/// 「…」のメニュー。ミュージックアプリと同じく、いちばん上にお気に入り・共有を横に並べ、その下にアーティストを見る・
-/// Spotify で開く。中身が同じ間は描き直さない（`Equatable`。操作の処理は比べない）
+/// 「…」のメニュー。いちばん上に共有、その下にアーティストを見る・ミュージックで開く。
+/// 中身が同じ間は描き直さない（`Equatable`。操作の処理は比べない）
 private struct PlayerMoreMenu: View, Equatable {
     let trackID: String
     let title: String
     let artist: String
-    let isSaved: Bool?
     let canControl: Bool
-    let artists: [SpotifyArtistRef]
-    let onToggleSaved: () -> Void
-    let onShowArtist: (SpotifyArtistRef) -> Void
-    let onOpenSpotify: () -> Void
+    let artists: [ArtistRef]
+    let onShowArtist: (ArtistRef) -> Void
+    let onOpenInMusic: () -> Void
 
     static func == (a: Self, b: Self) -> Bool {
-        a.trackID == b.trackID && a.title == b.title && a.artist == b.artist && a.isSaved == b.isSaved
+        a.trackID == b.trackID && a.title == b.title && a.artist == b.artist
             && a.canControl == b.canControl && a.artists == b.artists
     }
 
     var body: some View {
         let url = MusicLinks.trackURL(trackID)
-        // Apple Music には、曲をお気に入りにする公開の仕組みがないので出さない
-        let canSave = MusicService.of(trackID: trackID) != .appleMusic
         Menu {
             ControlGroup {
-                if canSave {
-                    Button(action: onToggleSaved) {
-                        Label(isSaved == true ? "お気に入りから外す" : "お気に入りに追加",
-                              systemImage: isSaved == true ? "star.fill" : "star")
-                    }
-                    .disabled(!canControl || isSaved == nil)
-                }
                 if let url {
                     ShareLink(item: url, subject: Text(title), message: Text("\(title) - \(artist)")) {
                         Label("共有", systemImage: "square.and.arrow.up")
@@ -983,7 +937,7 @@ private struct PlayerMoreMenu: View, Equatable {
                                   systemImage: "music.microphone")
                         }
                     }
-                    Button(action: onOpenSpotify) {
+                    Button(action: onOpenInMusic) {
                         // メニューは記号を元の大きさで描いて縮めるので、大きな PDF のままだと縁がぎざぎざになる。
                         // メニューの記号の大きさに描き直したものを使う
                         Label { Text(MusicLinks.openLabel(trackID)) } icon: { Image(uiImage: MusicLinks.menuIcon(trackID)) }
@@ -998,9 +952,8 @@ private struct PlayerMoreMenu: View, Equatable {
                 .frame(width: 44, height: 44)
                 .contentShape(Circle())
         }
-        // 上に開いても、並びを入れ替えない（お気に入り・共有がいちばん上）
+        // 上に開いても、並びを入れ替えない（共有がいちばん上）
         .menuOrder(.fixed)
-        .sensoryFeedback(.success, trigger: isSaved == true) { _, new in new }
         .accessibilityLabel("その他")
     }
 }
@@ -1120,7 +1073,7 @@ private struct VolumeSlider: View {
         }
         .onAppear {
             // 音量の変化を受け取るには音声を有効にする必要がある。既定の設定（soloAmbient）のまま有効にすると、
-            // Spotify などほかのアプリの再生が止まるので、ほかのアプリと一緒に鳴らす設定にしてから有効にする。
+            // ほかのアプリの再生が止まるので、ほかのアプリと一緒に鳴らす設定にしてから有効にする。
             // このアプリ自身は音を出さない
             // アプリの中の Apple Music のプレイヤーも、この設定なら止まらない（既定の設定のまま有効にすると止まる）
             let session = AVAudioSession.sharedInstance()

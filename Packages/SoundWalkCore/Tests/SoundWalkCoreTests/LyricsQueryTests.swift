@@ -2,7 +2,7 @@ import XCTest
 @testable import SoundWalkCore
 
 final class LyricsQueryTests: XCTestCase {
-    func testTitleVariantsDropSpotifyDecorations() {
+    func testTitleVariantsDropStoreDecorations() {
         XCTAssertEqual(LyricsQuery.titleVariants("Here Comes The Sun - Remastered 2009"),
                        ["Here Comes The Sun - Remastered 2009", "Here Comes The Sun"])
         XCTAssertEqual(LyricsQuery.titleVariants("マトリョシカ - ORIGINAL").last, "マトリョシカ")

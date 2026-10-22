@@ -11,6 +11,12 @@ struct MapScreen: View {
     @Environment(AppModel.self) private var model
     /// 横向き（高さが詰まっている）。シートの代わりに左に浮かべるパネルで曲を出し、再生中のバーも左に寄せる
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    /// 横に送るページ（`AppPager`）の中で、今このページが出ているか。隠れたら選んでいる曲のシートを閉じる
+    @Environment(\.isAppPageActive) private var isPageActive
+    /// ほかのページからプレイヤーを出してほしいときの合図
+    @Environment(\.playerRequest) private var playerRequest
+    @Environment(\.showsNowPlayingBar) private var showsNowPlayingBar
+    @Environment(\.openMusicRoute) private var openMusicRoute
 
     @Query(filter: #Predicate<TrackPlayRecord> { $0.statusRaw == "processed" },
            sort: \TrackPlayRecord.observedAt)
@@ -44,13 +50,10 @@ struct MapScreen: View {
     /// 記録閲覧モードの帯の高さと、地図の見えている高さ（帯で隠れる分を空けて、曲のルートを地図に合わせる）
     @State private var browseBarHeight: CGFloat = 0
     @State private var mapVisibleHeight: CGFloat = 0
-    @State private var showsHistory = false
     /// プレイヤーから移った、アルバム・アーティストのページ
     @State private var musicRoute: MusicRoute?
     /// 再生中のバーをタップしたときのプレイヤー
     @State private var showsPlayer = false
-    /// ミュージックのタブ（Apple Music のホーム）を出しているか
-    @State private var showsMusicHome = false
     /// プレイヤーを開いている（開こうとしている）間。プレイヤーは縦に固定するので、横向きで曲を選んだまま開くと
     /// 地図も縦に回る。その間に縦向きのシートが出てプレイヤーとぶつからないよう、シートを出さない
     @State private var isPlayerUp = false
@@ -168,8 +171,6 @@ struct MapScreen: View {
             .background(MapTapCatcher { point in handleTap(at: point, proxy: proxy) }
                 .frame(width: 0, height: 0))
         }
-        .navigationDestination(isPresented: $showsHistory) { HistoryView() }
-        .navigationDestination(isPresented: $showsMusicHome) { MusicHomeView(onOpenPlayer: openPlayer) }
         // プレイヤーの曲名・アーティスト名から移る、アルバム・アーティストのページ（下に再生中のバー。タップするとプレイヤーを開く）。
         // そのページの中からさらに移るとき（アーティストのページから作品へ、など）も同じページを使う
         .navigationDestination(item: $musicRoute) { musicPage($0) }
@@ -197,6 +198,10 @@ struct MapScreen: View {
         .mapsLikeTopEdge()
         // 別の画面へ移るときはシートを閉じる
         .onDisappear { closeSheet() }
+        // ほかのページへ送ったときも閉じる（横に並べたページは消えないので onDisappear が呼ばれない）
+        .onChange(of: isPageActive) { _, active in if !active { closeSheet() } }
+        // ホーム・Apple Music のページで再生中のバーなどをタップした（プレイヤーはこの画面が出す）
+        .onChange(of: playerRequest) { openPlayer() }
         // 地図の安全領域には入れず、上に重ねる（安全領域に入れると、帯の出し入れや大きさが変わるたびに地図全体がずれる）。
         // 地図を合わせるときは、帯で隠れる分を上に空ける（`fitVisibleRoutes`）
         .overlay(alignment: .top) {
@@ -252,28 +257,6 @@ struct MapScreen: View {
                     .accessibilityLabel(isBrowsing ? "記録閲覧モードを終える" : "記録閲覧モード")
                     .accessibilityAddTraits(isBrowsing ? .isSelected : [])
                 }
-            }
-            // ミュージックのタブ（Apple Music のホーム・検索・プレイリスト）。Apple Music を使うときだけ
-            if model.service == .appleMusic {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        closeSheet()
-                        showsMusicHome = true
-                    } label: {
-                        Image(systemName: "music.note.house")
-                    }
-                    .accessibilityLabel("ミュージック")
-                }
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                // シートを閉じてから移る（シートは地図の画面の上に出ているので、そのままだと履歴の上に残る）
-                Button {
-                    closeSheet()
-                    showsHistory = true
-                } label: {
-                    Image(systemName: "gearshape")
-                }
-                .accessibilityLabel("設定と再生履歴")
             }
         }
         // 出す前に中身の高さを測る（出してから高さが変わると、シートが2段階で動いてもたつく）
@@ -387,7 +370,9 @@ struct MapScreen: View {
                         .frame(maxWidth: .infinity, alignment: .trailing)
                         .transition(.opacity)
                 }
-                NowPlayingBar(nowPlaying: coordinator.nowPlaying, compactness: 0, onTap: openPlayer)
+                if showsNowPlayingBar {
+                    NowPlayingBar(nowPlaying: coordinator.nowPlaying, compactness: 0, onTap: openPlayer)
+                }
             }
         }
         .frame(width: Self.landscapeColumnWidth)
@@ -405,7 +390,7 @@ struct MapScreen: View {
             ScrollView { panelContent }
                 .scrollIndicators(.hidden)
         }
-        // 閉じるのは地図をタップ・動かしたとき（縦向きのシートと同じ。右上は曲詳細の Spotify のアイコンが使う）
+        // 閉じるのは地図をタップ・動かしたとき（縦向きのシートと同じ。右上は曲詳細の Apple Music のアイコンが使う）
         .glassCard(cornerRadius: 26)
     }
 
@@ -655,7 +640,12 @@ struct MapScreen: View {
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(0.45))
             closeSheet()
-            musicRoute = route
+            // ほかのページからプレイヤーを開いていたときは、Apple Music のページで開く（地図のページは隠れている）
+            if !isPageActive, let openMusicRoute {
+                openMusicRoute(route)
+            } else {
+                musicRoute = route
+            }
         }
     }
 
@@ -752,11 +742,11 @@ struct MapScreen: View {
     private func blockerMessage(_ blocker: AppModel.StartBlocker) -> String {
         switch blocker {
         case .locationDenied:
-            return "位置情報が許可されていません。設定 > SoundWalk > 位置情報 で「常に」を選んでください。"
+            return "位置情報が許可されていません。設定 > Footnote > 位置情報 で「常に」を選んでください。"
         case .locationRestricted:
             return "スクリーンタイムなどの制限で、このiPhoneでは位置情報を使えません。"
         case .reducedAccuracy:
-            return "「正確な位置情報」がオフです。設定 > SoundWalk > 位置情報 でオンにしてください。"
+            return "「正確な位置情報」がオフです。設定 > Footnote > 位置情報 でオンにしてください。"
         case .permissionPending:
             return "位置情報の利用を許可すると、記録が始まります。"
         }
@@ -1057,7 +1047,13 @@ struct MapScreen: View {
                     recordingNotice
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
-                if coordinator.isRecording {
+                if coordinator.isRecording && !showsNowPlayingBar {
+                    // 再生中のバーはタブバーの上に出る（`AppTabs`）。地図には今の1行の歌詞だけ右に寄せて出す
+                    MapLyricsPill(onTap: openPlayer)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .opacity(isSheetPresented ? 0 : 1)
+                        .padding(.horizontal, 16)
+                } else if coordinator.isRecording {
                     NowPlayingBar(nowPlaying: coordinator.nowPlaying, compactness: compactness,
                                   onTap: openPlayer)
                         // 今の1行の歌詞を、バーの右上に小さく浮かべる。高さは測らない（出入りや折り返しで地図と Maps の表記を動かさない）。
@@ -1121,14 +1117,6 @@ struct MapScreen: View {
                 model.locationPermission.requestAlways()
             } label: {
                 Text("アプリを閉じても記録を続け、Dynamic Island の位置情報の表示を出さないようにするには、位置情報を「常に」にしてください")
-                    .font(.caption)
-            }
-            .statusCard()
-        } else if coordinator.isRecording && model.needsReloginForBackfill {
-            Button {
-                Task { await model.login() }
-            } label: {
-                Text("アプリが止まっていた間の曲を補うには、Spotifyにログインし直してください")
                     .font(.caption)
             }
             .statusCard()
@@ -1201,7 +1189,7 @@ private struct ArtworkBalloon: View {
         VStack(spacing: 0) {
             Artwork(url: url, size: size, placeholderTint: color)
                 .padding(3)
-                .background(.white, in: RoundedRectangle(cornerRadius: SpotifyBrand.artworkCornerRadius + 3))
+                .background(.white, in: RoundedRectangle(cornerRadius: ArtworkStyle.cornerRadius + 3))
             Triangle()
                 .fill(.white)
                 .frame(width: 12, height: 7)
@@ -1235,8 +1223,8 @@ struct Artwork: View {
     let url: URL?
     var size: CGFloat
     var placeholderTint: Color = .secondary
-    /// Spotify のガイドラインでは小さい表示は4pt、大きい表示は8pt
-    var cornerRadius: CGFloat = SpotifyBrand.artworkCornerRadius
+    /// 小さい表示は4pt、大きい表示は8pt
+    var cornerRadius: CGFloat = ArtworkStyle.cornerRadius
 
     var body: some View {
         AsyncImage(url: url) { image in

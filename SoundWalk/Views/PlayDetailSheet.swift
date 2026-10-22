@@ -66,7 +66,7 @@ struct PlayDetailSheet: View {
                     .overlay(Image(systemName: "music.note").foregroundStyle(overlay.color))
             }
             .frame(width: 52, height: 52)
-            .clipShape(RoundedRectangle(cornerRadius: SpotifyBrand.artworkCornerRadius))
+            .clipShape(RoundedRectangle(cornerRadius: ArtworkStyle.cornerRadius))
 
             VStack(alignment: .leading, spacing: 2) {
                 // 省略表示しても長押しで全文を確認できるようにする（ガイドライン）
@@ -77,7 +77,7 @@ struct PlayDetailSheet: View {
             }
             Spacer(minLength: 0)
             VStack(alignment: .trailing, spacing: 6) {
-                SpotifyIconLink(trackID: overlay.trackID)
+                AppleMusicLink(trackID: overlay.trackID)
                 roadMatchBadge
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -134,11 +134,11 @@ struct PlayDetailSheet: View {
             Label(TimeText.distance(overlay.route.distanceMeters), systemImage: "figure.walk")
             if overlay.isEstimated {
                 Label("推定", systemImage: "clock.arrow.circlepath")
-                    .help("アプリが止まっていた間の曲を、Spotifyの再生履歴から補いました。シーク・スキップは確かめていません")
+                    .help("アプリが止まっていた間の曲を、再生履歴から補いました。シーク・スキップは確かめていません")
             }
             if overlay.isRecovered {
                 Label("途切れを補完", systemImage: "antenna.radiowaves.left.and.right.slash")
-                    .help("再生の途中で通信が切れたかアプリが止まった曲を、Spotifyの再生履歴で最後まで聴いたと確かめました。途切れた間のルートは前後の位置をつないでいます")
+                    .help("再生の途中で通信が切れたかアプリが止まった曲を、再生履歴で最後まで聴いたと確かめました。途切れた間のルートは前後の位置をつないでいます")
             }
             if !pausePositions.isEmpty {
                 Label("一時停止\(pausePositions.count)回", systemImage: "pause.circle")

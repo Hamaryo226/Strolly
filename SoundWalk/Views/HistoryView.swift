@@ -4,7 +4,7 @@ import SoundWalkCore
 import SwiftData
 import SwiftUI
 
-/// 設定。記録・ルートの補正・歌詞・再生履歴・Spotify のアカウント
+/// 設定。記録・ルートの補正・歌詞・再生履歴・Apple Music
 struct HistoryView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openURL) private var openURL
@@ -15,6 +15,8 @@ struct HistoryView: View {
     @AppStorage(LyricsSettings.sweepKey) private var sweepsLyrics = true
     @Query private var plays: [TrackPlayRecord]
     @Environment(\.dismiss) private var dismiss
+    /// 開発者向けのページを出すか（デバッグビルドと TestFlight のビルド）
+    @State private var showsDeveloperTools = BuildChannel.isDebug
 
     var body: some View {
         List {
@@ -34,61 +36,25 @@ struct HistoryView: View {
                 }
             }
 
-            // 曲の再生に使うサービス。切り替えても、記録した曲はそのまま残る
             Section {
-                // 2つから選ぶので、並べて一目で分かるようにする
-                Picker("音楽サービス", selection: Binding(get: { model.service },
-                                                     set: { service in Task { await model.setService(service) } })) {
-                    ForEach(MusicService.allCases) { service in
-                        Text(service.displayName).tag(service)
-                    }
+                LabeledContent {
+                    Text(model.musicAccessStatus == .authorized ? "許可" : "許可されていません")
+                } label: {
+                    SettingLabel("ミュージックへのアクセス", symbol: "music.note.list", tint: .pink)
                 }
-                .pickerStyle(.segmented)
+                if model.musicAccessStatus == .notDetermined {
+                    Button("アクセスを許可") { Task { await model.requestMusicAccess() } }
+                } else if model.musicAccessStatus != .authorized {
+                    Button("設定で許可") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                    }
+                } else {
+                    AppleMusicMembershipRow()
+                }
             } header: {
-                Text("音楽サービス")
+                Text("Apple Music")
             } footer: {
-                Text(model.service == .appleMusic
-                     ? "アプリの中で再生した曲と、iPhoneの「ミュージック」アプリで聴いている曲を記録します。アルバムやアーティストのページから再生するとアプリの中で鳴り、「次に再生」の一覧も使えます（ミュージックアプリで再生した曲では使えません）。お気に入りは使えず、アプリが止まっていた間の曲は補えません。"
-                     : "Spotifyアプリで聴いている曲を記録します（自分の開発者アプリを使います）。")
-            }
-
-            if model.service == .spotify {
-                Section {
-                    if case .ready(let name) = model.account {
-                        LabeledContent {
-                            Text(name ?? "ログイン中")
-                        } label: {
-                            SettingLabel("アカウント", symbol: "person.crop.circle", tint: .green)
-                        }
-                    }
-                    Button("Client IDを変更") { Task { await model.changeClientID() } }
-                    Button("ログアウト", role: .destructive) { Task { await model.logout() } }
-                } header: {
-                    Text("Spotify")
-                } footer: {
-                    Text("Client IDを変更すると、ログアウトしてから新しい開発者アプリで入り直します。")
-                }
-            } else {
-                Section {
-                    LabeledContent {
-                        Text(model.musicAccessStatus == .authorized ? "許可" : "許可されていません")
-                    } label: {
-                        SettingLabel("ミュージックへのアクセス", symbol: "music.note.list", tint: .pink)
-                    }
-                    if model.musicAccessStatus == .notDetermined {
-                        Button("アクセスを許可") { Task { await model.requestMusicAccess() } }
-                    } else if model.musicAccessStatus != .authorized {
-                        Button("設定で許可") {
-                            if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
-                        }
-                    } else {
-                        AppleMusicMembershipRow()
-                    }
-                } header: {
-                    Text("Apple Music")
-                } footer: {
-                    Text("アプリの中で曲を再生するには、Apple Musicのメンバーシップが必要です。Apple Accountは、iPhoneでサインインしているものを使います。")
-                }
+                Text("アプリの中で再生した曲と、iPhoneの「ミュージック」アプリで聴いている曲を記録します。アプリの中で曲を再生するには、Apple Musicのメンバーシップが必要です。Apple Accountは、iPhoneでサインインしているものを使います。")
             }
 
             Section {
@@ -111,7 +77,7 @@ struct HistoryView: View {
             } header: {
                 Text("記録")
             } footer: {
-                Text("アプリを開いていなくても記録を続けます。位置情報を「常に」にすると、iOSにアプリを終了されても移動したときに記録が再開し、Dynamic Islandの位置情報の表示も出ません。クロスフェードは音楽アプリ（Spotifyまたはミュージック）と同じ秒数にしてください（変えると、そのとき再生中の曲は記録されません）。")
+                Text("アプリを開いていなくても記録を続けます。位置情報を「常に」にすると、iOSにアプリを終了されても移動したときに記録が再開し、Dynamic Islandの位置情報の表示も出ません。クロスフェードはミュージックアプリと同じ秒数にしてください（変えると、そのとき再生中の曲は記録されません）。")
             }
 
             Section {
@@ -182,20 +148,23 @@ struct HistoryView: View {
                 }
             }
 
-            // 開発・デバッグ用の項目は1ページにまとめ、デバッグビルドだけに出す（一般に配るビルドには出さない）
-            #if DEBUG
-            Section {
-                NavigationLink {
-                    DeveloperSettingsView()
-                } label: {
-                    SettingLabel("開発者向け", symbol: "hammer.fill", tint: .gray)
+            // 開発・デバッグ用の項目は1ページにまとめ、デバッグビルドと TestFlight のビルドだけに出す（App Store では出さない）
+            if showsDeveloperTools {
+                Section {
+                    NavigationLink {
+                        DeveloperSettingsView()
+                    } label: {
+                        SettingLabel("開発者向け", symbol: "hammer.fill", tint: .gray)
+                    }
+                } footer: {
+                    Text("移動ログの書き出し・診断（デバッグビルドでは、非公式の歌詞の取得元・疑似再生・デモの記録も）。テスト用のビルドだけに出ます。")
                 }
-            } footer: {
-                Text("非公式の歌詞の取得元・疑似再生・デモの記録・診断。デバッグビルドだけに出ます。")
             }
-            #endif
         }
         .navigationTitle("設定")
+        .task {
+            if !showsDeveloperTools, await BuildChannel.isTestFlight() { showsDeveloperTools = true }
+        }
     }
 
     private var locationStatus: String {
@@ -253,8 +222,8 @@ struct PlayHistoryView: View {
         }
         .navigationTitle("再生履歴")
         .toolbar {
-            // 曲名などSpotifyから取った情報の提供元（ガイドライン）
-            ToolbarItem(placement: .topBarTrailing) { SpotifyMark(size: 21) }
+            // 曲名などの情報の提供元
+            ToolbarItem(placement: .topBarTrailing) { AppleMusicMark(size: 21) }
         }
     }
 }
@@ -274,11 +243,10 @@ private struct PlayRow: View {
             .foregroundStyle(.secondary)
         }
         .contextMenu {
-            // メタデータからSpotifyの該当の曲へのリンク（ガイドライン）
+            // ミュージックでその曲を開く
             if let url = MusicLinks.trackURL(play.trackID) {
                 Link(destination: url) {
-                    Label(MusicService.of(trackID: play.trackID) == .appleMusic ? "ミュージックで開く" : "LISTEN ON SPOTIFY",
-                          systemImage: "arrow.up.right")
+                    Label(MusicLinks.openLabel(play.trackID), systemImage: "arrow.up.right")
                 }
             }
         }

@@ -15,7 +15,7 @@ struct PlayOverlay: Identifiable, Equatable {
     let endedAt: Date?
     let route: PlayRoute
     let roadMatch: RoadMatchStatus?
-    /// Spotifyの「最近再生した曲」から補った再生（シーク・スキップは未確認）
+    /// 再生履歴から補った再生（以前の Spotify の版。シーク・スキップは未確認）
     let isEstimated: Bool
     /// 途中で通信が切れた・アプリが止まった曲を、あとから最後まで聴いたと確かめたもの（途切れた間のルートはつないだもの）
     let isRecovered: Bool

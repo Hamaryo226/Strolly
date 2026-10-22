@@ -50,7 +50,7 @@ final class LocationSample {
     }
 }
 
-/// Spotifyから取得した生の再生状態。判定ロジックを改良したときに再処理できるよう残しておく
+/// 読み取った生の再生状態。判定ロジックを改良したときに再処理できるよう残しておく
 @Model
 final class PlaybackSnapshotRecord {
     var observedAt: Date
@@ -122,7 +122,7 @@ final class TrackPlayRecord {
     var endedAt: Date?
     /// [PlayRun] をJSONで保持（SwiftDataの複合型より移行が楽なため）
     var runsData: Data?
-    /// アプリが止まっていた間の曲を、Spotifyの「最近再生した曲」から補った再生。
+    /// アプリが止まっていた間の曲を、再生履歴から補った再生（以前の Spotify の版で補ったもの）。
     /// シーク・スキップの有無は確かめられず、0秒から最後まで続けて鳴ったものとして扱う
     var isEstimated: Bool = false
     /// 判定の途中で通信が切れた・アプリが止まったため確かめきれなかった再生を、あとから
@@ -205,7 +205,7 @@ final class TrackPlayRecord {
 
     var trackInfo: TrackInfo {
         TrackInfo(id: trackID, title: title, artist: artist, album: album, durationMs: durationMs,
-                  artworkURL: artworkURL, source: MusicSourceKind(rawValue: sourceRaw) ?? .spotify)
+                  artworkURL: artworkURL, source: MusicSourceKind(rawValue: sourceRaw) ?? .appleMusic)
     }
 }
 

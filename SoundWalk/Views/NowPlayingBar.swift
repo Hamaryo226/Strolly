@@ -21,7 +21,7 @@ struct NowPlayingBar: View {
     private static let compactSize: CGFloat = artworkSize + compactInset * 2
     private static let fullHeight: CGFloat = 60
     /// 縮んだときの角の丸み。ジャケットの角丸と同心にする
-    private static let compactRadius: CGFloat = SpotifyBrand.artworkCornerRadius + compactInset
+    private static let compactRadius: CGFloat = ArtworkStyle.cornerRadius + compactInset
 
     private var t: CGFloat { min(max(compactness, 0), 1) }
 
@@ -79,7 +79,7 @@ struct NowPlayingBar: View {
                 HStack(spacing: 4) {
                     Text(now.isPlaying ? "再生中" : "一時停止中")
                         .contentTransition(.opacity)
-                    SpotifyMark(style: .inline)
+                    AppleMusicMark(style: .inline)
                 }
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -194,12 +194,14 @@ struct MapLyricsPill: View {
         guard !Task.isCancelled, track.id == coordinator.nowPlaying?.track.id else { return }
         lyrics = found
         lyricsTrackID = track.id
+        // 次の曲の歌詞も先に探しておく
+        await LyricsPrefetch.upcoming(after: track, model: model)
     }
 
     /// 前回取れた位置から時計で進めた、今の曲内位置
     private func positionMs(duration: Int) -> Int {
         // Apple Music は、プレイヤーから直に読む
-        if let id = coordinator.nowPlaying?.track.id, MusicService.of(trackID: id) == .appleMusic,
+        if let id = coordinator.nowPlaying?.track.id, MusicLinks.isCatalogID(id),
            let live = AppleMusicCatalog.shared.livePositionMs(trackID: id) {
             return min(max(live, 0), duration)
         }

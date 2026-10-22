@@ -22,9 +22,10 @@ struct AlbumPage: View {
     var onOpenPlayer: () -> Void = {}
 
     @Environment(AppModel.self) private var model
+    @Environment(\.showsNowPlayingBar) private var showsNowPlayingBar
     @Environment(\.openURL) private var openURL
     @State private var canControl = true
-    @State private var album: SpotifyAlbum?
+    @State private var album: MusicAlbum?
     @State private var loadError: String?
     @State private var playingID: String?
     @State private var errorText: String?
@@ -37,7 +38,7 @@ struct AlbumPage: View {
     /// このページから移る先（アーティスト）
     @State private var next: MusicRoute?
 
-    /// Spotify のアルバムのページで選んでおく曲（曲から開いたときはその曲）
+    /// ミュージックのアルバムのページで選んでおく曲（曲から開いたときはその曲）
     private var highlightTrackID: String? {
         if case .track(let id) = source { return id }
         return album?.tracks.first?.id
@@ -87,7 +88,7 @@ struct AlbumPage: View {
         }
         // 地図と同じ再生中のバー。タップするとプレイヤーを開く
         .safeAreaInset(edge: .bottom) {
-            if model.coordinator.isRecording {
+            if model.coordinator.isRecording && showsNowPlayingBar {
                 NowPlayingBar(nowPlaying: nowPlaying, compactness: 0, onTap: onOpenPlayer)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 8)
@@ -111,7 +112,7 @@ struct AlbumPage: View {
 
     // MARK: - 中身
 
-    private func content(_ album: SpotifyAlbum) -> some View {
+    private func content(_ album: MusicAlbum) -> some View {
         List {
             // 上の部分（ジャケット・名前・ボタン）も一覧の行なので、行の背景を消して背景の色を通す（最後に付ける）
             Section {
@@ -158,7 +159,7 @@ struct AlbumPage: View {
         .scrollContentBackground(.hidden)
     }
 
-    private func header(_ album: SpotifyAlbum) -> some View {
+    private func header(_ album: MusicAlbum) -> some View {
         VStack(spacing: 4) {
             // 大きい表示なので角丸は8pt（ガイドライン）。画面の幅の3分の2ほど
             Artwork(url: album.artworkURL, size: 270, cornerRadius: 8)
@@ -209,7 +210,7 @@ struct AlbumPage: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func row(_ track: SpotifyAlbum.Track, in album: SpotifyAlbum) -> some View {
+    private func row(_ track: MusicAlbum.Track, in album: MusicAlbum) -> some View {
         let isCurrent = nowPlaying?.track.id == track.id
         // ミュージックアプリと同じ並び: 番号（今流れている曲は番号の代わりに弾む棒）・曲名・「…」。
         // 区切りの線は曲名の左から
@@ -269,22 +270,20 @@ struct AlbumPage: View {
         .listRowInsets(EdgeInsets(top: 0, leading: 14, bottom: 0, trailing: 10))
     }
 
-    private func footer(_ album: SpotifyAlbum) -> some View {
+    private func footer(_ album: MusicAlbum) -> some View {
         let minutes = album.tracks.reduce(0) { $0 + $1.durationMs } / 60_000
         return VStack(alignment: .leading, spacing: 6) {
             if let date = Self.releaseLabel(album.releaseDate) { Text(date) }
             Text("\(album.tracks.count)曲、\(minutes)分")
             if !canControl {
-                Text(MusicService.of(trackID: album.id) == .appleMusic
-                     ? "曲を再生するには、ミュージックへのアクセスを許可してください（Apple Music に登録している必要があります）。"
-                     : "曲を再生するには、Spotify Premium で、Spotify アプリで何かを再生している必要があります。")
+                Text("曲を再生するには、ミュージックへのアクセスを許可してください（Apple Music に登録している必要があります）。")
             }
-            // 提供元の表示と、Spotify のアルバムのページへのリンク（ガイドライン）
+            // 提供元の表示と、ミュージックのアルバムのページへのリンク
             Button {
                 if let url = MusicLinks.albumURL(albumID: album.id, trackID: highlightTrackID) { openURL(url) }
             } label: {
                 HStack(spacing: 6) {
-                    SpotifyMark(size: 21, service: MusicService.of(trackID: album.id))
+                    AppleMusicMark(size: 21)
                     Text(MusicLinks.openLabel(album.id))
                 }
             }
@@ -297,7 +296,7 @@ struct AlbumPage: View {
     }
 
     @ViewBuilder
-    private func artistName(_ album: SpotifyAlbum) -> some View {
+    private func artistName(_ album: MusicAlbum) -> some View {
         let text = Text(album.artist)
             .font(.title3)
             .foregroundStyle(.white.opacity(0.9))
@@ -329,7 +328,7 @@ struct AlbumPage: View {
         }
     }
 
-    private func play(_ track: SpotifyAlbum.Track, in album: SpotifyAlbum, shuffle: Bool? = nil) {
+    private func play(_ track: MusicAlbum.Track, in album: MusicAlbum, shuffle: Bool? = nil) {
         guard playingID == nil else { return }
         playingID = track.id
         errorText = nil
@@ -344,20 +343,20 @@ struct AlbumPage: View {
     }
 
     /// シャッフルをオンにして、ばらばらに選んだ曲から流す
-    private func shuffle(_ album: SpotifyAlbum) {
+    private func shuffle(_ album: MusicAlbum) {
         guard let track = album.tracks.randomElement() else { return }
         play(track, in: album, shuffle: true)
     }
 
     // MARK: - 表示の文字
 
-    private func discs(_ album: SpotifyAlbum) -> [(disc: Int, tracks: [SpotifyAlbum.Track])] {
+    private func discs(_ album: MusicAlbum) -> [(disc: Int, tracks: [MusicAlbum.Track])] {
         Dictionary(grouping: album.tracks, by: \.disc)
             .sorted { $0.key < $1.key }
             .map { (disc: $0.key, tracks: $0.value.sorted { $0.number < $1.number }) }
     }
 
-    private static func kindLabel(_ kind: SpotifyAlbum.Kind) -> String {
+    private static func kindLabel(_ kind: MusicAlbum.Kind) -> String {
         switch kind {
         case .album: return "アルバム"
         case .single: return "シングル"

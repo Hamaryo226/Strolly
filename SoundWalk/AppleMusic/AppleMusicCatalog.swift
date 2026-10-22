@@ -51,7 +51,7 @@ enum AppleMusicError: LocalizedError {
 
 /// Apple Music のカタログ（MusicKit）と、iPhone の「ミュージック」アプリの再生の操作。
 ///
-/// - 曲・アルバム・アーティストのページの中身は MusicKit のカタログから読む（Spotify のページと同じ形にする）。
+/// - 曲・アルバム・アーティストのページの中身は MusicKit のカタログから読む。
 ///   カタログを読むには、App ID の App Services で MusicKit を有効にしておく必要がある
 /// - アプリから曲を再生するときは、アプリの中のプレイヤー（`ApplicationMusicPlayer`）で鳴らす
 ///   （Apple Music のメンバーシップが要る。ミュージックアプリの再生とは別で、「次に再生」の一覧も読める）
@@ -62,9 +62,9 @@ final class AppleMusicCatalog {
     static let shared = AppleMusicCatalog()
 
     private var tracks: [String: TrackInfo] = [:]
-    private var songs: [String: Song] = [:]
-    private var albums: [String: SpotifyAlbum] = [:]
-    private var artistPages: [String: SpotifyArtistPage] = [:]
+    private(set) var songs: [String: Song] = [:]
+    private var albums: [String: MusicAlbum] = [:]
+    private var artistPages: [String: ArtistPageContent] = [:]
     private var player: MPMusicPlayerController { .systemMusicPlayer }
     private var appPlayer: ApplicationMusicPlayer { .shared }
     /// 今の曲がアプリの中のプレイヤーで鳴っているか（false ならミュージックアプリの再生を読む・操作する）
@@ -75,6 +75,8 @@ final class AppleMusicCatalog {
     var playlists: [String: Playlist] = [:]
     var playlistTracks: [String: [Track]] = [:]
     var stations: [String: Station] = [:]
+    /// 検索の「カテゴリーを探す」のジャンル（ジャンルのページでチャートを読むときに使う）
+    var genres: [Genre] = []
 
     static var isAuthorized: Bool { MusicAuthorization.currentStatus == .authorized }
 
@@ -188,27 +190,27 @@ final class AppleMusicCatalog {
     }
 
     /// 曲の入っているアルバムのページの中身
-    func album(forTrack trackID: String) async throws -> SpotifyAlbum {
+    func album(forTrack trackID: String) async throws -> MusicAlbum {
         let song = try await song(id: trackID).with([.albums])
         guard let album = song.albums?.first else { throw AppleMusicError.notInCatalog }
         return try await self.album(id: album.id.rawValue)
     }
 
-    /// アルバムのページの中身（Spotify のアルバムのページと同じ形）
-    func album(id: String) async throws -> SpotifyAlbum {
+    /// アルバムのページの中身
+    func album(id: String) async throws -> MusicAlbum {
         guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
         if let cached = albums[id] { return cached }
         let request = MusicCatalogResourceRequest<Album>(matching: \.id, equalTo: MusicItemID(id))
         guard let found = try await request.response().items.first else { throw AppleMusicError.notInCatalog }
         let album = try await found.with([.tracks, .artists])
-        let artists = (album.artists ?? []).map { SpotifyArtistRef(id: $0.id.rawValue, name: $0.name) }
+        let artists = (album.artists ?? []).map { ArtistRef(id: $0.id.rawValue, name: $0.name) }
         let items = (album.tracks ?? []).map { track in
-            SpotifyAlbum.Track(id: track.id.rawValue, title: track.title, artist: track.artistName,
+            MusicAlbum.Track(id: track.id.rawValue, title: track.title, artist: track.artistName,
                                artists: track.artistName == album.artistName ? artists : [],
                                durationMs: Int((track.duration ?? 0) * 1000),
                                number: track.trackNumber ?? 0, disc: track.discNumber ?? 1)
         }
-        let result = SpotifyAlbum(id: album.id.rawValue, name: album.title, artist: album.artistName,
+        let result = MusicAlbum(id: album.id.rawValue, name: album.title, artist: album.artistName,
                                   artists: artists, kind: Self.kind(of: album),
                                   releaseDate: album.releaseDate.map(Self.dateString),
                                   artworkURL: album.artwork?.url(width: 1000, height: 1000), tracks: items,
@@ -218,13 +220,13 @@ final class AppleMusicCatalog {
     }
 
     /// 曲のアーティスト（名前と ID。共演なら複数）
-    func artists(ofTrack trackID: String) async -> [SpotifyArtistRef] {
+    func artists(ofTrack trackID: String) async -> [ArtistRef] {
         guard let song = try? await song(id: trackID).with([.artists]) else { return [] }
-        return (song.artists ?? []).map { SpotifyArtistRef(id: $0.id.rawValue, name: $0.name) }
+        return (song.artists ?? []).map { ArtistRef(id: $0.id.rawValue, name: $0.name) }
     }
 
     /// アーティストのページの中身（写真・人気の曲・作品）
-    func artistPage(id: String) async throws -> SpotifyArtistPage {
+    func artistPage(id: String) async throws -> ArtistPageContent {
         guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
         if let cached = artistPages[id] { return cached }
         let request = MusicCatalogResourceRequest<Artist>(matching: \.id, equalTo: MusicItemID(id))
@@ -232,18 +234,18 @@ final class AppleMusicCatalog {
         let artist = try await found.with([.topSongs, .albums])
         let topTracks = artist.topSongs.map { songs in
             songs.map { song in
-                SpotifyTopTrack(track: Self.trackInfo(song), year: song.releaseDate.map { Self.dateString($0).prefix(4) }.map(String.init))
+                TopTrack(track: Self.trackInfo(song), year: song.releaseDate.map { Self.dateString($0).prefix(4) }.map(String.init))
             }
         }
         let albums = artist.albums.map { albums in
             albums.map { album in
-                SpotifyAlbumSummary(id: album.id.rawValue, name: album.title, kind: Self.kind(of: album),
+                AlbumSummary(id: album.id.rawValue, name: album.title, kind: Self.kind(of: album),
                                     releaseDate: album.releaseDate.map(Self.dateString),
                                     artworkURL: album.artwork?.url(width: 600, height: 600),
                                     totalTracks: album.trackCount)
             }
         }
-        let page = SpotifyArtistPage(id: id, name: artist.name, imageURL: artist.artwork?.url(width: 1500, height: 1500),
+        let page = ArtistPageContent(id: id, name: artist.name, imageURL: artist.artwork?.url(width: 1500, height: 1500),
                                      topTracks: topTracks, albums: albums)
         artistPages[id] = page
         return page
@@ -343,7 +345,7 @@ final class AppleMusicCatalog {
                   artworkURL: song.artwork?.url(width: 600, height: 600), source: .appleMusic)
     }
 
-    private static func kind(of album: Album) -> SpotifyAlbum.Kind {
+    private static func kind(of album: Album) -> MusicAlbum.Kind {
         if album.isCompilation == true { return .compilation }
         if album.isSingle == true { return .single }
         return .album
@@ -402,7 +404,7 @@ final class AppleMusicCatalog {
 
     // MARK: - 再生の操作
 
-    func send(_ command: SpotifyAPIClient.PlayerCommand) async throws {
+    func send(_ command: PlayerCommand) async throws {
         guard isPlayingInApp else {
             switch command {
             case .next: player.skipToNextItem()
@@ -452,7 +454,7 @@ final class AppleMusicCatalog {
     }
 
     /// アルバムをその曲から再生する（続きもアルバムの順）
-    func play(album: SpotifyAlbum, fromTrack trackID: String, shuffle: Bool?) async throws {
+    func play(album: MusicAlbum, fromTrack trackID: String, shuffle: Bool?) async throws {
         let ids = album.tracks.map(\.id)
         let start = shuffle == true ? Int.random(in: 0..<max(ids.count, 1)) : (ids.firstIndex(of: trackID) ?? 0)
         try await play(trackIDs: ids, from: start, shuffle: shuffle)

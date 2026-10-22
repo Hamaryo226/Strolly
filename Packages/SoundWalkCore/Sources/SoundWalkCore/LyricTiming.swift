@@ -9,7 +9,7 @@ import Foundation
 /// - 行ごとの時刻しかない歌詞は、行の始まりから終わりまでを、文字の読みの長さに合わせて割り振る
 public enum LyricTiming {
     /// 1文字の塗りの時刻（ミリ秒）。空白や記号は start == end（一瞬で塗る）
-    public struct Span: Equatable, Sendable {
+    public struct Span: Equatable, Sendable, Codable {
         public var start: Double
         public var end: Double
 
@@ -26,7 +26,7 @@ public enum LyricTiming {
     }
 
     /// 単語（文字）の時刻
-    public struct Word: Equatable, Sendable {
+    public struct Word: Equatable, Sendable, Codable {
         public var startMs: Int
         public var endMs: Int
         public var text: String

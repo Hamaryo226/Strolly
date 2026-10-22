@@ -387,4 +387,114 @@ final class TransitMatcherTests: XCTestCase {
         let points = Stations.alongside(speed: 1.4)
         XCTAssertTrue(TransitMatcher().stationRideRanges(points).isEmpty)
     }
+
+    // MARK: - 乗っている途中で道沿いにならない
+
+    /// 本線の上を、s0 から s1 まで speed m/s で進む点（4秒ごと。止まっている間は stop 秒、同じ所）。lateral は線路から北へずらす量
+    private func run(from s0: Double, to s1: Double, speed: Double, at t: inout Double, stop: Double = 0,
+                     noise: Double = 10, lateral: (Double) -> Double = { _ in 0 },
+                     rng: inout SeededRandom) -> [TimedCoordinate] {
+        var points: [TimedCoordinate] = []
+        var s = s0
+        var waited = 0.0
+        while s <= s1 {
+            var p = Geo.point(on: Line.main, at: s)
+            p = GeoPoint(latitude: p.latitude + (lateral(s) + Double.random(in: -noise...noise, using: &rng)) / Line.metersPerDegreeLat,
+                         longitude: p.longitude + Double.random(in: -noise...noise, using: &rng) / Line.metersPerDegreeLon)
+            points.append(TimedCoordinate(timestamp: Line.base + t, coordinate: p))
+            t += 4
+            if waited < stop { waited += 4 } else { s += speed * 4 }
+        }
+        return points
+    }
+
+    /// 途中の駅で4分止まる（待避）。止まっている間も線路の上で、乗車はひと続き
+    func testLongStationStopStaysOnTheTracks() async throws {
+        var rng = SeededRandom(seed: 11)
+        var t = 0.0
+        let points = run(from: 0, to: 1500, speed: 15, at: &t, rng: &rng)
+            + run(from: 1500, to: 1500, speed: 15, at: &t, stop: 240, rng: &rng)
+            + run(from: 1504, to: Line.railLength, speed: 15, at: &t, rng: &rng)
+        let stretches = TransitMatcher().railStretches(in: points, network: Line.network)
+        XCTAssertEqual(stretches.count, 1)
+        let result = await TransitMatcher().match(route(points), rails: FixedRails(network: Line.network),
+                                                  using: StraightRouter())
+        let out = try XCTUnwrap(result.route.segments.first?.points)
+        for p in out { XCTAssertLessThan(Geo.project(p.coordinate, onto: Line.main).distance, 1) }
+    }
+
+    /// 駅の手前などで3分ほど徐行する（約16km/h。電車の速さより遅いが歩くより速い）。徐行した所も線路の上
+    func testSlowRunningStaysOnTheTracks() async throws {
+        var rng = SeededRandom(seed: 12)
+        var t = 0.0
+        let points = run(from: 0, to: 1500, speed: 15, at: &t, rng: &rng)
+            + run(from: 1504, to: 2300, speed: 4.5, at: &t, noise: 2, rng: &rng)
+            + run(from: 2320, to: Line.railLength, speed: 15, at: &t, rng: &rng)
+        XCTAssertEqual(TransitMatcher().candidateRanges(points).count, 1)
+        let result = await TransitMatcher().match(route(points), rails: FixedRails(network: Line.network),
+                                                  using: StraightRouter())
+        XCTAssertEqual(result.railStretches, 1)
+        let out = try XCTUnwrap(result.route.segments.first?.points)
+        for p in out { XCTAssertLessThan(Geo.project(p.coordinate, onto: Line.main).distance, 1) }
+    }
+
+    /// 乗っている途中で GPS が線路から100mほどずれた所（ビルの谷間・駅の屋根の下）も、線路の上のまま
+    func testModerateGPSDriftMidRideStaysOnTheTracks() async throws {
+        var rng = SeededRandom(seed: 13)
+        var t = 0.0
+        let points = run(from: 0, to: Line.railLength, speed: 15, at: &t,
+                         lateral: { s in (1200...2400).contains(s) ? 110 : 0 }, rng: &rng)
+        let stretches = TransitMatcher().railStretches(in: points, network: Line.network)
+        XCTAssertEqual(stretches.count, 1)
+        let covered = Geo.length(try XCTUnwrap(stretches.first).points.map(\.coordinate))
+        XCTAssertGreaterThan(covered, Line.railLength * 0.85)
+    }
+
+    /// 途中の駅で降り、駅から離れて5分歩いてから、また乗った。歩いた所は線路にしない（2つの乗車のまま）
+    func testGettingOffAndWalkingAwayIsNotBridged() {
+        var rng = SeededRandom(seed: 14)
+        var t = 0.0
+        var points = run(from: 0, to: 1500, speed: 15, at: &t, rng: &rng)
+        // 駅から北へ400m歩いて、戻る
+        let station = Geo.point(on: Line.main, at: 1500)
+        for k in 0..<75 {
+            let y = Double(k < 38 ? k : 75 - k) * 11
+            points.append(TimedCoordinate(timestamp: Line.base + t,
+                                          coordinate: GeoPoint(latitude: station.latitude + y / Line.metersPerDegreeLat,
+                                                               longitude: station.longitude)))
+            t += 4
+        }
+        points += run(from: 1500, to: Line.railLength, speed: 15, at: &t, rng: &rng)
+        let stretches = TransitMatcher().railStretches(in: points, network: Line.network)
+        XCTAssertEqual(stretches.count, 2)
+    }
+
+    // MARK: - 見分けの理由（開発用のログ）
+
+    func testDiagnosisReportsRailRide() throws {
+        let diagnosis = TransitMatcher().diagnose(Line.trip(), network: Line.network)
+        let ride = try XCTUnwrap(diagnosis.first)
+        XCTAssertEqual(ride.outcome, .rail)
+        XCTAssertGreaterThan(ride.railCoverage, 0.9)
+        XCTAssertGreaterThan(ride.averageSpeed, 8)
+    }
+
+    func testDiagnosisExplainsCarAwayFromTheTracks() throws {
+        let diagnosis = TransitMatcher().diagnose(Line.trip(road: true), network: Line.network)
+        let ride = try XCTUnwrap(diagnosis.first)
+        XCTAssertNotEqual(ride.outcome, .rail)
+        XCTAssertEqual(ride.railCoverage, 0)
+    }
+
+    func testDiagnosisWithoutRails() throws {
+        let ride = try XCTUnwrap(TransitMatcher().diagnose(Line.trip(), network: nil).first)
+        XCTAssertEqual(ride.outcome, .railsUnavailable)
+    }
+
+    func testStationNames() throws {
+        let network = RailNetwork(lines: [RailLine(nodeIDs: (0..<Line.main.count).map { Int64($0) }, points: Line.main)],
+                                  stations: [Stations.first, Stations.last], stationNames: ["始発", nil])
+        XCTAssertEqual(network.stationName(near: Line.point(east: 350, north: 20), within: 300)?.name, "始発")
+        XCTAssertNil(network.stationName(near: Stations.last, within: 300))
+    }
 }
