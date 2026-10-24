@@ -94,13 +94,16 @@ struct ArtistPage: View {
         .toolbar {
             if let url = musicURL {
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    // 共有と「…」は白（ミュージックアプリと同じ。アプリの色にしない）
                     ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
+                        .tint(.white)
                         .accessibilityLabel("共有")
                     Menu {
                         Button { openURL(url) } label: { Label(MusicLinks.openLabel(artist.id), systemImage: "arrow.up.right") }
                     } label: {
                         Image(systemName: "ellipsis")
                     }
+                    .tint(.white)
                     .accessibilityLabel("その他")
                 }
             }

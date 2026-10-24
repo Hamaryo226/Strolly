@@ -30,9 +30,26 @@ struct MusicAlbum: Sendable, Equatable {
     var webURL: URL? = nil
     /// 対応している音の形式の印（Dolby Atmos・ロスレスなど）
     var audioBadges: [AudioBadge] = []
+    /// ジャンル（「R&B／ソウル」など。「ミュージック」は除く）
+    var genre: String? = nil
+    /// アルバムの紹介文（Apple Music の編集部が書いたもの。ない作品も多い）
+    var notes: String? = nil
+    /// 「℗ 〇〇」の権利の表記
+    var copyright: String? = nil
+    /// Apple Digital Master（高い音質で作られた作品の印）
+    var isAppleDigitalMaster = false
+    /// ジャケットの背景の色（Apple Music が作品ごとに決めている色。赤・緑・青の 0〜1）。ページの背景の色の元にする
+    var artworkBackground: [Double]? = nil
 
     var year: String? { releaseDate.map { String($0.prefix(4)) } }
     var hasManyDiscs: Bool { Set(tracks.map(\.disc)).count > 1 }
+}
+
+/// アルバムのページの下の段（`AppleMusicCatalog.albumShelves`）
+struct AlbumShelves {
+    var moreByArtist: [MusicShelfItem] = []
+    var appearsOn: [MusicShelfItem] = []
+    var related: [MusicShelfItem] = []
 }
 
 /// アーティスト（名前と ID）
