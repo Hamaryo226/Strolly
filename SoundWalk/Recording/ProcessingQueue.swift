@@ -91,22 +91,28 @@ final class ProcessingQueue {
         rematchSparseRoutesOnce()
         let playing = TrackPlayStatus.playing.rawValue
         let pending = TrackPlayStatus.pending.rawValue
-        // 立ち止まったまま聴いて「位置情報がありません」になっていたものも、もう一度処理する
+        // 立ち止まったまま聴いて「位置情報がありません」になっていたものも、もう一度処理する。
+        // 起動のたびに全部を処理し直すと、そうした曲がたまったとき（数千曲）に起動が何秒も止まるので、最近（7日以内）の曲だけ
         let failed = TrackPlayStatus.failed.rawValue
         let noCoverage = Self.noCoverageReason
+        let retrySince = Date().addingTimeInterval(-Self.noCoverageRetryWindow)
         let leftovers = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
             predicate: #Predicate { $0.statusRaw == playing || $0.statusRaw == pending
-                || ($0.statusRaw == failed && $0.failureReason == noCoverage && !$0.isEstimated) }))) ?? []
+                || ($0.statusRaw == failed && $0.failureReason == noCoverage && !$0.isEstimated
+                    && $0.observedAt >= retrySince) }))) ?? []
+        var retries: [UUID] = []
         for play in leftovers {
             if play.status == .playing {
                 play.status = .discarded
                 play.discardReason = .recordingStopped
             } else {
                 if play.status == .failed { play.status = .pending }
-                process(play.playID)
+                retries.append(play.playID)
             }
         }
+        // 先に保存してから1曲ずつ読む（保存していない変更があると、曲を読むたびに変更のある曲を全部調べて遅い）
         save()
+        for playID in retries { process(playID) }
         attachMotionToRecentPlaysOnce()
         recheckRailsOnce()
         rematchBoundariesOnce()
@@ -280,6 +286,7 @@ final class ProcessingQueue {
             play.railStretchCount = 0
             play.railChecked = false
             save()
+            RecordChanges.shared.changed()
             // ウィジェットの今日の曲数・距離
             WidgetBridge.refreshCounts(context: context)
             SpotlightIndexer.reindex()
@@ -419,6 +426,7 @@ final class ProcessingQueue {
             if result.railsUnavailable { railsUnavailable.append(playID) }
             play.roadMatchedAt = Date()
             save()
+            RecordChanges.shared.changed()
         }
         roadWorker = nil
         if !railsUnavailable.isEmpty { retryRails(railsUnavailable) }
@@ -550,6 +558,8 @@ final class ProcessingQueue {
     }
 
     private static let noCoverageReason = "再生中の位置情報がありません"
+    /// 「位置情報がありません」の曲を起動のたびに処理し直す期間
+    private static let noCoverageRetryWindow: TimeInterval = 7 * 24 * 3600
     private static let flightReason = "飛行機での移動は記録しません"
     /// これより速い平均の速さ（m/s）は飛行機とみなす
     private static let flightSpeed: Double = 100

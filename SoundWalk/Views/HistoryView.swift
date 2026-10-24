@@ -16,7 +16,9 @@ struct HistoryView: View {
     @AppStorage(LyricsSettings.translationKey) private var showsLyricsTranslation = true
     @AppStorage(LyricsSettings.transliterationKey) private var showsLyricsTransliteration = false
     @AppStorage(LyricsSettings.lrclibKey) private var usesLRCLIB = true
-    @Query private var plays: [TrackPlayRecord]
+    @Environment(\.modelContext) private var modelContext
+    /// 再生履歴の件数（開いたとき・戻ってきたとき・記録が変わったときに数える。`@Query` で全部を読まない）
+    @State private var playCount = 0
     @State private var notifiesPlaceMemories = PlaceMemories.Settings.isEnabled
     @Environment(\.dismiss) private var dismiss
     /// 開発者向けのページを出すか（デバッグビルドと TestFlight のビルド）
@@ -35,7 +37,7 @@ struct HistoryView: View {
                     PlayHistoryView()
                 } label: {
                     SettingLabel("再生履歴", symbol: "clock", tint: .blue) {
-                        Text("\(plays.count)件")
+                        Text("\(playCount)件")
                     }
                 }
                 NavigationLink {
@@ -198,6 +200,8 @@ struct HistoryView: View {
             }
         }
         .navigationTitle("設定")
+        .onAppear { countPlays() }
+        .onChange(of: RecordChanges.shared.version) { countPlays() }
         .task {
             if !showsDeveloperTools, await BuildChannel.isTestFlight() { showsDeveloperTools = true }
         }
@@ -243,19 +247,36 @@ struct SettingLabel<Trailing: View>: View {
     }
 }
 
-/// 再生履歴（記録対象外も含めた判定結果の一覧）
+/// 再生履歴（記録対象外も含めた判定結果の一覧）。
+/// 記録は数千件になるので、新しい方から200件ずつ読み、下まで見たら続きを読む
 struct PlayHistoryView: View {
-    @Query(sort: \TrackPlayRecord.observedAt, order: .reverse) private var plays: [TrackPlayRecord]
+    @Environment(\.modelContext) private var modelContext
+    @State private var plays: [TrackPlayRecord] = []
+    @State private var limit = Self.pageSize
+    @State private var hasMore = false
+    @State private var loaded = false
+
+    private static let pageSize = 200
 
     var body: some View {
         List {
-            if plays.isEmpty {
+            if loaded && plays.isEmpty {
                 Text("まだ記録がありません").foregroundStyle(.secondary)
             }
             ForEach(plays) { play in
                 PlayRow(play: play)
             }
+            if hasMore {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+                    .onAppear {
+                        limit += Self.pageSize
+                        load()
+                    }
+            }
         }
+        .onAppear { load() }
+        .onChange(of: RecordChanges.shared.version) { load() }
         .navigationTitle("再生履歴")
         .toolbar {
             // 曲名などの情報の提供元
@@ -341,3 +362,20 @@ private struct AppleMusicMembershipRow: View {
     }
 }
 
+
+private extension HistoryView {
+    func countPlays() {
+        playCount = (try? modelContext.fetchCount(FetchDescriptor<TrackPlayRecord>())) ?? 0
+    }
+}
+
+private extension PlayHistoryView {
+    func load() {
+        var descriptor = FetchDescriptor<TrackPlayRecord>(sortBy: [SortDescriptor(\.observedAt, order: .reverse)])
+        descriptor.fetchLimit = limit + 1
+        let fetched = (try? modelContext.fetch(descriptor)) ?? []
+        hasMore = fetched.count > limit
+        plays = Array(fetched.prefix(limit))
+        loaded = true
+    }
+}

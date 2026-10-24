@@ -225,6 +225,7 @@ final class AppModel {
 
     func removeDemoRecords() {
         DemoRecords.removeAll(context: context)
+        RecordChanges.shared.changed(deleted: true)
     }
     #endif
 
@@ -398,6 +399,7 @@ final class AppModel {
     func deletePlays(_ plays: [TrackPlayRecord]) {
         for play in plays { context.delete(play) }
         try? context.save()
+        RecordChanges.shared.changed(deleted: true)
     }
 
     /// その日の記録をすべて消す（曲・歩いた位置・再生状態）
@@ -409,6 +411,7 @@ final class AppModel {
         try? context.delete(model: PlaybackSnapshotRecord.self,
                             where: #Predicate { $0.observedAt >= start && $0.observedAt < end })
         try? context.save()
+        RecordChanges.shared.changed(deleted: true)
         if Calendar.current.isDateInToday(start) { coordinator.reloadTodayTrail() }
     }
 
