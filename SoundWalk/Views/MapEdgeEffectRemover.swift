@@ -133,6 +133,8 @@ struct MapTouchForwarder: UIViewRepresentable {
 struct MapTapCatcher: UIViewRepresentable {
     /// タップした位置（画面全体の座標）
     let onTap: (CGPoint) -> Void
+    /// 長押しした位置（画面全体の座標）
+    var onLongPress: ((CGPoint) -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator(onTap: onTap) }
 
@@ -145,18 +147,26 @@ struct MapTapCatcher: UIViewRepresentable {
 
     func updateUIView(_ uiView: FinderView, context: Context) {
         context.coordinator.onTap = onTap
+        context.coordinator.onLongPress = onLongPress
         uiView.attachIfNeeded()
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var onTap: (CGPoint) -> Void
+        var onLongPress: ((CGPoint) -> Void)?
         weak var recognizer: UITapGestureRecognizer?
+        weak var longPressRecognizer: UILongPressGestureRecognizer?
 
         init(onTap: @escaping (CGPoint) -> Void) { self.onTap = onTap }
 
         @objc func tapped(_ recognizer: UITapGestureRecognizer) {
             guard recognizer.state == .ended else { return }
             onTap(recognizer.location(in: nil))
+        }
+
+        @objc func longPressed(_ recognizer: UILongPressGestureRecognizer) {
+            guard recognizer.state == .began else { return }
+            onLongPress?(recognizer.location(in: nil))
         }
 
         /// 地図の操作（ドラッグ・ピンチ・ダブルタップ）と一緒に動く
@@ -182,11 +192,18 @@ struct MapTapCatcher: UIViewRepresentable {
             guard let map = maps.max(by: { $0.bounds.width * $0.bounds.height < $1.bounds.width * $1.bounds.height })
             else { return }
             if let old = coordinator.recognizer { old.view?.removeGestureRecognizer(old) }
+            if let old = coordinator.longPressRecognizer { old.view?.removeGestureRecognizer(old) }
             let tap = UITapGestureRecognizer(target: coordinator, action: #selector(Coordinator.tapped(_:)))
             tap.cancelsTouchesInView = false
             tap.delegate = coordinator
             map.addGestureRecognizer(tap)
             coordinator.recognizer = tap
+            let longPress = UILongPressGestureRecognizer(target: coordinator, action: #selector(Coordinator.longPressed(_:)))
+            longPress.minimumPressDuration = 0.5
+            longPress.cancelsTouchesInView = false
+            longPress.delegate = coordinator
+            map.addGestureRecognizer(longPress)
+            coordinator.longPressRecognizer = longPress
             attachedMap = map
         }
 

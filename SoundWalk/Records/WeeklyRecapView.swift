@@ -3,11 +3,12 @@ import SoundWalkCore
 import SwiftData
 import SwiftUI
 
-/// 週の振り返り。その週に歩いた地図・曲数・距離・歩いた日数・よく聴いた曲とアーティスト・いちばん歩いた日を1枚にまとめ、
-/// 画像にして共有できる（Apple Music Replay の、場所つきの版）。左右の矢印で前の週も見られる
+/// 振り返り（週・月・年）。その間に歩いた地図・曲数・距離・歩いた日数・よく聴いた曲とアーティスト・いちばん歩いた日を1枚にまとめ、
+/// 画像にして共有できる（Apple Music Replay の、場所つきの版）。左右の矢印で前の週・月・年も見られる
 struct WeeklyRecapView: View {
     @Environment(\.modelContext) private var context
-    @State private var weekStart = WeeklyRecap.startOfWeek(Date())
+    @State private var period = RecapPeriod.week
+    @State private var weekStart = RecapPeriod.week.start(of: Date())
     @State private var recap: WeeklyRecap?
     @State private var snapshot: UIImage?
     @State private var shareImage: Image?
@@ -15,12 +16,17 @@ struct WeeklyRecapView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
+                Picker("期間", selection: $period) {
+                    ForEach(RecapPeriod.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
                 weekPicker
                 if let recap, !recap.isEmpty {
                     RecapCard(recap: recap, snapshot: snapshot)
                         .padding(.horizontal, 16)
                     if let shareImage {
-                        ShareLink(item: shareImage, preview: SharePreview("今週の振り返り", image: shareImage)) {
+                        ShareLink(item: shareImage, preview: SharePreview(recap.title, image: shareImage)) {
                             Label("画像で共有", systemImage: "square.and.arrow.up")
                                 .frame(maxWidth: .infinity)
                         }
@@ -29,40 +35,41 @@ struct WeeklyRecapView: View {
                         .padding(.horizontal, 16)
                     }
                 } else if recap != nil {
-                    ContentUnavailableView("この週の記録はありません", systemImage: "figure.walk",
-                                           description: Text("曲を聴きながら歩くと、週ごとにまとまります"))
+                    ContentUnavailableView("この\(period.label)の記録はありません", systemImage: "figure.walk",
+                                           description: Text("曲を聴きながら歩くと、\(period.label)ごとにまとまります"))
                         .padding(.top, 40)
                 }
             }
             .padding(.vertical, 12)
         }
         .background(Color(uiColor: .systemGroupedBackground))
-        .navigationTitle("週の振り返り")
+        .navigationTitle("振り返り")
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: weekStart) { await load() }
+        .onChange(of: period) { _, period in weekStart = period.start(of: Date()) }
+        .task(id: "\(period)-\(weekStart.timeIntervalSince1970)") { await load() }
     }
 
     private var weekPicker: some View {
         HStack {
             Button { move(-1) } label: { Image(systemName: "chevron.left") }
-                .accessibilityLabel("前の週")
+                .accessibilityLabel("前の\(period.label)")
             Spacer()
-            Text(WeeklyRecap.title(weekStart)).font(.headline)
+            Text(period.title(weekStart)).font(.headline)
             Spacer()
             Button { move(1) } label: { Image(systemName: "chevron.right") }
-                .disabled(weekStart >= WeeklyRecap.startOfWeek(Date()))
-                .accessibilityLabel("次の週")
+                .disabled(weekStart >= period.start(of: Date()))
+                .accessibilityLabel("次の\(period.label)")
         }
         .font(.title3)
         .padding(.horizontal, 24)
     }
 
-    private func move(_ weeks: Int) {
-        weekStart = Calendar.current.date(byAdding: .weekOfYear, value: weeks, to: weekStart) ?? weekStart
+    private func move(_ steps: Int) {
+        weekStart = Calendar.current.date(byAdding: period.component, value: steps, to: weekStart) ?? weekStart
     }
 
     private func load() async {
-        let recap = WeeklyRecap(weekStart: weekStart, context: context)
+        let recap = WeeklyRecap(period: period, start: weekStart, context: context)
         self.recap = recap
         snapshot = nil
         shareImage = nil
@@ -84,7 +91,7 @@ private struct RecapCard: View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Footnote").font(.caption.weight(.bold)).foregroundStyle(.white.opacity(0.7))
-                Text(WeeklyRecap.title(recap.weekStart)).font(.title2.bold()).foregroundStyle(.white)
+                Text(recap.title).font(.title2.bold()).foregroundStyle(.white)
             }
             ZStack {
                 Color.white.opacity(0.1)
@@ -149,7 +156,51 @@ private struct RecapCard: View {
     }
 }
 
-/// 1週間（月曜から）の集計
+/// 振り返りの期間
+enum RecapPeriod: CaseIterable {
+    case week, month, year
+
+    var label: String {
+        switch self {
+        case .week: return "週"
+        case .month: return "月"
+        case .year: return "年"
+        }
+    }
+
+    var component: Calendar.Component {
+        switch self {
+        case .week: return .weekOfYear
+        case .month: return .month
+        case .year: return .year
+        }
+    }
+
+    /// date を含む期間の始まり（週は月曜から）
+    func start(of date: Date) -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.firstWeekday = 2
+        return calendar.dateInterval(of: component, for: date)?.start ?? Calendar.current.startOfDay(for: date)
+    }
+
+    func end(from start: Date) -> Date {
+        Calendar.current.date(byAdding: component, value: 1, to: start) ?? start
+    }
+
+    func title(_ start: Date) -> String {
+        switch self {
+        case .week:
+            let end = Calendar.current.date(byAdding: .day, value: 6, to: start) ?? start
+            return "\(start.formatted(.dateTime.month().day()))〜\(end.formatted(.dateTime.month().day()))"
+        case .month:
+            return start.formatted(.dateTime.year().month())
+        case .year:
+            return start.formatted(.dateTime.year())
+        }
+    }
+}
+
+/// 1つの期間（週・月・年）の集計
 struct WeeklyRecap {
     struct TopSong {
         let title: String
@@ -158,6 +209,7 @@ struct WeeklyRecap {
         let count: Int
     }
 
+    let period: RecapPeriod
     let weekStart: Date
     let songCount: Int
     let distanceMeters: Double
@@ -168,22 +220,13 @@ struct WeeklyRecap {
     let lines: [[GeoPoint]]
 
     var isEmpty: Bool { songCount == 0 }
-
-    static func startOfWeek(_ date: Date) -> Date {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.firstWeekday = 2
-        return calendar.dateInterval(of: .weekOfYear, for: date)?.start ?? Calendar.current.startOfDay(for: date)
-    }
-
-    static func title(_ start: Date) -> String {
-        let end = Calendar.current.date(byAdding: .day, value: 6, to: start) ?? start
-        return "\(start.formatted(.dateTime.month().day()))〜\(end.formatted(.dateTime.month().day()))"
-    }
+    var title: String { period.title(weekStart) }
 
     @MainActor
-    init(weekStart: Date, context: ModelContext) {
+    init(period: RecapPeriod, start weekStart: Date, context: ModelContext) {
+        self.period = period
         self.weekStart = weekStart
-        let end = Calendar.current.date(byAdding: .day, value: 7, to: weekStart) ?? weekStart
+        let end = period.end(from: weekStart)
         let processed = TrackPlayStatus.processed.rawValue
         let plays = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
             predicate: #Predicate { $0.statusRaw == processed && $0.observedAt >= weekStart && $0.observedAt < end }))) ?? []

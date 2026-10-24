@@ -17,7 +17,7 @@ struct RecordsView: View {
                 NavigationLink {
                     WeeklyRecapView()
                 } label: {
-                    Label("週の振り返り", systemImage: "sparkles")
+                    Label("振り返り（週・月・年）", systemImage: "sparkles")
                 }
             }
             if loaded && days.isEmpty {
@@ -124,6 +124,10 @@ struct DayRecordView: View {
     @State private var message: String?
     /// 一覧に出す曲の数（曲がとても多い日でも、一覧を作り直すのが重くならないように少しずつ）
     @State private var visibleCount = 100
+    /// 曲を聴きながら歩いている間に撮った写真（写真の読み込みを許可したときだけ）
+    @State private var photos: [WalkPhoto] = []
+    @State private var photoStatus = WalkPhotos.status
+    @State private var selectedPhoto: WalkPhoto?
 
     init(day: Date) {
         self.day = Calendar.current.startOfDay(for: day)
@@ -165,6 +169,8 @@ struct DayRecordView: View {
                 }
                 .frame(maxWidth: .infinity)
             }
+
+            photoSection
 
             Section {
                 actionButton("地図で開く", symbol: "map") {
@@ -248,10 +254,81 @@ struct DayRecordView: View {
         .fullScreenCover(isPresented: $showsReplay) {
             RouteReplayView(items: replayItems)
         }
+        .sheet(item: $selectedPhoto) { photo in
+            WalkPhotoDetail(photo: photo, play: plays.first { $0.playID == photo.playID })
+        }
         .task {
             loadPlays()
             await prepareRoutes()
         }
+    }
+
+    /// 散歩中に撮った写真。許可していなければ、出すためのボタン（押したときに許可を聞く）
+    @ViewBuilder
+    private var photoSection: some View {
+        if !photos.isEmpty {
+            Section {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Array(photos.enumerated()), id: \.element.id) { index, photo in
+                            Button { selectedPhoto = photo } label: {
+                                WalkPhotoImage(id: photo.id, side: 88)
+                                    .frame(width: 88, height: 88)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .overlay(alignment: .topLeading) {
+                                        Text("\(index + 1)")
+                                            .font(.caption2.bold())
+                                            .foregroundStyle(RoutePalette.color(at: photo.colorIndex))
+                                            .frame(width: 20, height: 20)
+                                            .background(.white, in: Circle())
+                                            .padding(4)
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("写真 \(index + 1)・\(photo.takenAt.formatted(.dateTime.hour().minute()))")
+                        }
+                    }
+                }
+                .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+            } header: {
+                Text("散歩中に撮った写真")
+            } footer: {
+                Text("写真を押すと、撮ったときに聴いていた曲が分かります。地図の番号は写真の場所です。")
+            }
+        } else if photoStatus == .notDetermined, routes?.isEmpty == false {
+            Section {
+                Button {
+                    Task {
+                        _ = await WalkPhotos.requestAccess()
+                        photoStatus = WalkPhotos.status
+                        await loadPhotos()
+                    }
+                } label: {
+                    Label("散歩中に撮った写真を地図に出す", systemImage: "photo.on.rectangle")
+                }
+            } footer: {
+                Text("曲を聴きながら歩いている間に撮った写真を、撮った場所に番号で出します。写真はこの iPhone の中で読むだけで、どこにも送りません。")
+            }
+        }
+    }
+
+    /// 写真を探し、地図の画像に番号を付けて描き直す
+    private func loadPhotos() async {
+        guard let routes, WalkPhotos.canRead else { return }
+        photos = await WalkPhotos.find(in: routes)
+        await drawMap()
+    }
+
+    private func drawMap() async {
+        let lines = (routes ?? []).flatMap { route in
+            route.lines.map { RouteSnapshot.Line(points: $0, color: UIColor(RoutePalette.color(at: route.colorIndex))) }
+        }
+        let markers = photos.enumerated().map { index, photo in
+            RouteSnapshot.Marker(point: photo.coordinate, label: "\(index + 1)",
+                                 color: UIColor(RoutePalette.color(at: photo.colorIndex)))
+        }
+        mapImage = await RouteSnapshot.image(lines: lines, markers: markers, size: CGSize(width: 400, height: 260),
+                                             dark: false, lineWidth: 4)
     }
 
     private var timeSpan: String {
@@ -325,10 +402,8 @@ struct DayRecordView: View {
         }.value
         self.routes = routes
         gpxURL = gpx
-        let lines = routes.flatMap { route in
-            route.lines.map { RouteSnapshot.Line(points: $0, color: UIColor(RoutePalette.color(at: route.colorIndex))) }
-        }
-        mapImage = await RouteSnapshot.image(lines: lines, size: CGSize(width: 400, height: 260), dark: false, lineWidth: 4)
+        if WalkPhotos.canRead { photos = await WalkPhotos.find(in: routes) }
+        await drawMap()
     }
 }
 

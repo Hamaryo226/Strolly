@@ -10,7 +10,15 @@ enum RouteSnapshot {
         let color: UIColor
     }
 
-    static func image(lines: [Line], size: CGSize, dark: Bool, lineWidth: CGFloat = 3) async -> UIImage? {
+    /// 番号の付いた印（散歩中に撮った写真の場所）
+    struct Marker {
+        let point: GeoPoint
+        let label: String
+        let color: UIColor
+    }
+
+    static func image(lines: [Line], markers: [Marker] = [], size: CGSize, dark: Bool,
+                      lineWidth: CGFloat = 3) async -> UIImage? {
         var rect = MKMapRect.null
         for line in lines {
             for p in line.points {
@@ -39,6 +47,21 @@ enum RouteSnapshot {
                     i == 0 ? cg.move(to: point) : cg.addLine(to: point)
                 }
                 cg.strokePath()
+            }
+            // 印は線の上に。白い丸に色の縁と番号
+            let radius: CGFloat = 9
+            let font = UIFont.systemFont(ofSize: 10, weight: .bold)
+            for marker in markers {
+                let center = shot.point(for: marker.point.clCoordinate)
+                let circle = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+                cg.setFillColor(UIColor.white.cgColor)
+                cg.fillEllipse(in: circle)
+                cg.setStrokeColor(marker.color.cgColor)
+                cg.setLineWidth(2.5)
+                cg.strokeEllipse(in: circle)
+                let text = NSAttributedString(string: marker.label, attributes: [.font: font, .foregroundColor: marker.color])
+                let textSize = text.size()
+                text.draw(at: CGPoint(x: center.x - textSize.width / 2, y: center.y - textSize.height / 2))
             }
         }
     }

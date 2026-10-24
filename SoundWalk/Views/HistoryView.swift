@@ -20,6 +20,7 @@ struct HistoryView: View {
     /// 再生履歴の件数（開いたとき・戻ってきたとき・記録が変わったときに数える。`@Query` で全部を読まない）
     @State private var playCount = 0
     @State private var notifiesPlaceMemories = PlaceMemories.Settings.isEnabled
+    @AppStorage(WalkActivity.Settings.key) private var showsWalkActivity = true
     @Environment(\.dismiss) private var dismiss
     /// 開発者向けのページを出すか（デバッグビルドと TestFlight のビルド）
     @State private var showsDeveloperTools = BuildChannel.isDebug
@@ -39,6 +40,11 @@ struct HistoryView: View {
                     SettingLabel("再生履歴", symbol: "clock", tint: .blue) {
                         Text("\(playCount)件")
                     }
+                }
+                NavigationLink {
+                    RecordBackupView()
+                } label: {
+                    SettingLabel("バックアップ", symbol: "externaldrive", tint: .gray)
                 }
                 NavigationLink {
                     RecordingLimitsView()
@@ -136,6 +142,17 @@ struct HistoryView: View {
                 Text("思い出")
             } footer: {
                 Text("前に曲を聴いた場所にまた来たら、そのとき聴いた曲を通知で知らせます。通知から、その曲をすぐ再生できます。最近（7日以内）聴いた場所と、よく通る場所は知らせません。場所の見張りは iOS がするので、電池はほとんど使いません。")
+            }
+
+            Section {
+                Toggle(isOn: $showsWalkActivity) {
+                    SettingLabel("ライブアクティビティ", symbol: "figure.walk", tint: .pink)
+                }
+                .onChange(of: showsWalkActivity) { _, enabled in
+                    if !enabled { WalkActivity.end() }
+                }
+            } footer: {
+                Text("アプリの中で曲を再生している間、ロック画面と Dynamic Island に、今の曲と今日の曲数・歩いた距離を出します。一時停止して10分たつと消えます。")
             }
 
             Section {
