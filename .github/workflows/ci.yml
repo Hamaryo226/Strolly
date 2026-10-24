@@ -43,8 +43,12 @@ jobs:
 
   app-build:
     name: App build (iOS Simulator)
-    runs-on: macos-15
+    # アプリは iOS 26 の API（タブの下のアクセサリなど）を使うので、Xcode 26 の SDK で作る。
+    # macos-15 の Xcode 16 では作れない（Xcode 27 はまだランナーにない。iOS 27 の所は実行時の確認だけなので 26 で作れる）
+    runs-on: macos-26
     timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
       - uses: actions/checkout@v5
       - name: Install XcodeGen
