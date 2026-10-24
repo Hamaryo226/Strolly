@@ -23,6 +23,11 @@ final class RecordingCoordinator {
     private(set) var isLocating = true
     /// 今日歩いた軌跡（地図に薄く描く）。間が空いたところで分ける
     private(set) var trail: [[CLLocationCoordinate2D]] = []
+    /// 地図に描く軌跡（trail の点を、見た目が変わらない程度に減らしたもの。地図の描き直しを軽くする）。
+    /// 位置が来るたびに作り直すのは、伸びていく最後の線だけ
+    private(set) var displayTrail: [[CLLocationCoordinate2D]] = []
+    /// 軌跡の点を省くときの誤差（メートル）
+    private static let trailSimplifyMeters: Double = 2
 
     private let context: ModelContext
     private var source: any MusicSource
@@ -114,6 +119,7 @@ final class RecordingCoordinator {
                 let slept = Date().timeIntervalSince(lastTick) - 10
                 if slept > 50 { AppEventLog.record("suspended", "seconds=\(Int(slept))") }
                 lastTick = Date()
+                self?.recordActivityIfDue()
                 // 開いたまま日付が変わったとき（位置が来なくても）前の日の足跡を消す
                 self?.refreshTrailIfNewDay()
                 guard let self, self.isRecording, self.lastError == nil else { continue }
@@ -195,6 +201,41 @@ final class RecordingCoordinator {
         save()
     }
 
+    // MARK: - 電池の調査用の記録
+
+    /// 1時間ごとに、その間に動いた回数を移動ログに残す（どの処理が裏で電池を使っているかを実機で確かめる）
+    private struct Activity {
+        var since = Date()
+        var locations = 0
+        var snapshots = 0
+        var saves = 0
+        /// 前面・裏・位置を取っていた時間（秒。10秒ごとに足す）
+        var foreground: TimeInterval = 0
+        var background: TimeInterval = 0
+        var locating: TimeInterval = 0
+    }
+    private var activity = Activity()
+    private var activityTickAt = Date()
+
+    private func recordActivityIfDue() {
+        let now = Date()
+        // 眠らされていた間は数えない（10秒ごとの見張りの間隔より大きく空いた分）
+        let elapsed = min(now.timeIntervalSince(activityTickAt), 15)
+        activityTickAt = now
+        if UIApplication.shared.applicationState == .background {
+            activity.background += elapsed
+        } else {
+            activity.foreground += elapsed
+        }
+        if isLocating { activity.locating += elapsed }
+        guard now.timeIntervalSince(activity.since) >= 3600 else { return }
+        AppEventLog.record("activity", "minutes=\(Int(now.timeIntervalSince(activity.since) / 60))"
+            + " awakeFg=\(Int(activity.foreground)) awakeBg=\(Int(activity.background)) locating=\(Int(activity.locating))"
+            + " locations=\(activity.locations) snapshots=\(activity.snapshots) saves=\(activity.saves)"
+            + " lowPower=\(ProcessInfo.processInfo.isLowPowerModeEnabled)")
+        activity = Activity(since: now)
+    }
+
     // MARK: - 精度の切り替え
 
     private func setLocating(_ locating: Bool) {
@@ -205,6 +246,10 @@ final class RecordingCoordinator {
 
     /// 前面に出たとき。裏で起こされて始めた位置の連続取得を、前面でかけ直す
     func appBecameActive() {
+        if displayTrailIsStale {
+            refreshDisplayTrail(all: true)
+            displayTrailIsStale = false
+        }
         guard isRecording else { return }
         locationRecorder.restartInForeground()
     }
@@ -263,13 +308,30 @@ final class RecordingCoordinator {
         lastTrailAt = nil
         for sample in (try? context.fetch(descriptor)) ?? [] {
             appendTrail(CLLocationCoordinate2D(latitude: sample.latitude, longitude: sample.longitude),
-                        at: sample.timestamp)
+                        at: sample.timestamp, refreshDisplay: false)
+        }
+        refreshDisplayTrail(all: true)
+    }
+
+    /// 地図に描く軌跡を作り直す。all でなければ、最後の線だけ（線の数が変わったときは全部）
+    private func refreshDisplayTrail(all: Bool) {
+        func simplified(_ line: [CLLocationCoordinate2D]) -> [CLLocationCoordinate2D] {
+            LineSimplifier.simplify(line.map { GeoPoint(latitude: $0.latitude, longitude: $0.longitude) },
+                                    toleranceMeters: Self.trailSimplifyMeters)
+                .map(\.clCoordinate)
+        }
+        if all || displayTrail.count != trail.count || displayTrail.isEmpty {
+            displayTrail = trail.map(simplified)
+        } else if let last = trail.last {
+            displayTrail[displayTrail.count - 1] = simplified(last)
         }
     }
 
     private var lastTrailAt: Date?
+    /// 裏にいる間に軌跡が伸びて、地図に描く線がまだ追いついていない
+    private var displayTrailIsStale = false
 
-    private func appendTrail(_ coordinate: CLLocationCoordinate2D, at timestamp: Date) {
+    private func appendTrail(_ coordinate: CLLocationCoordinate2D, at timestamp: Date, refreshDisplay: Bool = true) {
         // 記録中に日付が変わった。前の日の足跡は消して、今日の分から描き始める
         if let trailDay, !Calendar.current.isDate(timestamp, inSameDayAs: trailDay) {
             trail = []
@@ -284,8 +346,10 @@ final class RecordingCoordinator {
         lastTrailAt = timestamp
         // 古い方から捨てる
         var total = trail.reduce(0) { $0 + $1.count }
+        var trimmed = false
         while total > maxTrailPoints, !trail.isEmpty {
             let overflow = total - maxTrailPoints
+            trimmed = true
             if trail[0].count <= overflow {
                 total -= trail.removeFirst().count
             } else {
@@ -293,11 +357,21 @@ final class RecordingCoordinator {
                 total -= overflow
             }
         }
+        // 地図に描く線は、裏にいる間は作り直さない（見えないのに点を減らす計算を位置が来るたびにしていた）。前面に戻ったときにまとめて作る
+        if refreshDisplay {
+            if UIApplication.shared.applicationState == .background {
+                displayTrailIsStale = true
+            } else {
+                refreshDisplayTrail(all: trimmed || displayTrailIsStale)
+                displayTrailIsStale = false
+            }
+        }
     }
 
     // MARK: - 入力処理
 
     private func record(_ location: CLLocation) {
+        activity.locations += 1
         guard let session else { return }
         let sample = LocationSample(
             sessionID: session.id,
@@ -319,6 +393,7 @@ final class RecordingCoordinator {
     private static let snapshotStoreInterval: TimeInterval = 12
 
     private func handle(_ snapshot: PlaybackSnapshot) {
+        activity.snapshots += 1
         guard let session, tracker != nil else { return }
         lastSnapshot = snapshot
         lastSnapshotReceivedAt = Date()
@@ -407,8 +482,11 @@ final class RecordingCoordinator {
         return try? context.fetch(descriptor).first
     }
 
+    /// 変わったものがあるときだけ書く（再生状態は2秒おきに届くが、たいていは何も残さないので、毎回書くと裏で無駄に電池を使う）
     private func save() {
         lastSavedAt = Date()
+        guard context.hasChanges else { return }
+        activity.saves += 1
         do {
             try context.save()
         } catch {

@@ -15,6 +15,9 @@ struct SoundWalkApp: App {
             let model = AppModel(container: container)
             _model = State(initialValue: model)
             AppDelegate.onTerminate = { model.applicationWillTerminate() }
+            PlaybackAudioSession.start()
+            EnergyMetrics.shared.start()
+            ListenTogether.shared.startListening()
         } catch {
             fatalError("ModelContainer の作成に失敗: \(error)")
         }

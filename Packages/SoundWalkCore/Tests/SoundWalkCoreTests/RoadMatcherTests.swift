@@ -408,3 +408,23 @@ final class RoadMatcherTests: XCTestCase {
         XCTAssertEqual(Geo.isotonic([5, 4, 3]), [4, 4, 4])
     }
 }
+
+final class LineSimplifierTests: XCTestCase {
+    func testDropsPointsOnStraightLine() {
+        // 東へまっすぐ 100 点（約1mおき）。途中の点は省いて、両端だけ残す
+        let line = (0..<100).map { GeoPoint(latitude: 35.0, longitude: 139.0 + Double($0) * 0.00001) }
+        let simplified = LineSimplifier.simplify(line, toleranceMeters: 2)
+        XCTAssertEqual(simplified.count, 2)
+        XCTAssertEqual(simplified.first, line.first)
+        XCTAssertEqual(simplified.last, line.last)
+    }
+
+    func testKeepsCorners() {
+        // 東へ進んでから北へ曲がる。曲がり角は残す
+        let east = (0...50).map { GeoPoint(latitude: 35.0, longitude: 139.0 + Double($0) * 0.00001) }
+        let north = (1...50).map { GeoPoint(latitude: 35.0 + Double($0) * 0.00001, longitude: 139.0005) }
+        let simplified = LineSimplifier.simplify(east + north, toleranceMeters: 2)
+        XCTAssertEqual(simplified.count, 3)
+        XCTAssertEqual(simplified[1], east.last)
+    }
+}

@@ -37,6 +37,8 @@ struct AlbumPage: View {
     @State private var showsTitle = false
     /// このページから移る先（アーティスト）
     @State private var next: MusicRoute?
+    /// 曲の「…」のメニューの操作
+    @State private var trackActions = TrackActions()
 
     /// ミュージックのアルバムのページで選んでおく曲（曲から開いたときはその曲）
     private var highlightTrackID: String? {
@@ -108,6 +110,11 @@ struct AlbumPage: View {
             accent = colors?.accent
         }
         .task { canControl = await model.canControlPlayback() }
+        // 曲の「…」のメニューに出す、お気に入りとライブラリのプレイリストを読んでおく
+        .task(id: album?.id) {
+            if let album { await trackActions.load(trackIDs: album.tracks.map(\.id)) }
+        }
+        .trackActionsPresentation(trackActions)
     }
 
     // MARK: - 中身
@@ -176,6 +183,13 @@ struct AlbumPage: View {
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.6))
                 .padding(.top, 2)
+            // Dolby Atmos・ロスレス（ミュージックアプリと同じく、種類と年の下に）
+            if !album.audioBadges.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(album.audioBadges, id: \.self) { AudioBadgeLabel(badge: $0) }
+                }
+                .padding(.top, 4)
+            }
             HStack(spacing: 18) {
                 // シャッフル（丸いボタン）
                 Button { shuffle(album) } label: {
@@ -201,7 +215,9 @@ struct AlbumPage: View {
                 // 左右を同じ幅にして、再生のボタンを真ん中に置く
                 Color.clear.frame(width: 54, height: 54)
             }
-            .disabled(!canControl || album.tracks.isEmpty || playingID != nil)
+            // 曲をタップして鳴らし始めている間も、上のボタンは薄くしない（その曲の行にだけ読み込み中を出す）。
+            // 続けて押されても、鳴らし始めている間は play が受け付けない
+            .disabled(!canControl || album.tracks.isEmpty)
             .opacity(canControl ? 1 : 0.4)
             .padding(.top, 18)
             .padding(.bottom, 10)
@@ -241,17 +257,21 @@ struct AlbumPage: View {
             .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
             Spacer(minLength: 8)
             Menu {
-                Button { play(track, in: album) } label: { Label("この曲から再生", systemImage: "play") }
-                    .disabled(!canControl)
-                ForEach(track.artists) { artist in
-                    Button { next = .artist(artist) } label: {
-                        Label(track.artists.count > 1 ? "\(artist.name)を見る" : "アーティストを見る",
-                              systemImage: "music.microphone")
+                // ミュージックアプリと同じ中身（追加・お気に入り・共有・プレイリストに追加・次に再生など）。
+                // その下に、この曲から再生・アーティストを見る・ミュージックで開く
+                TrackMenuItems(trackID: track.id, shareURL: MusicLinks.albumURL(albumID: album.id, trackID: track.id),
+                               actions: trackActions) {
+                    Button { play(track, in: album) } label: { Label("この曲から再生", systemImage: "play") }
+                        .disabled(!canControl)
+                    ForEach(track.artists) { artist in
+                        Button { next = .artist(artist) } label: {
+                            Label(track.artists.count > 1 ? "\(artist.name)を見る" : "アーティストを見る",
+                                  systemImage: "music.microphone")
+                        }
                     }
-                }
-                if let url = MusicLinks.albumURL(albumID: album.id, trackID: track.id) {
-                    Button { openURL(url) } label: { Label(MusicLinks.openLabel(album.id), systemImage: "arrow.up.right") }
-                    ShareLink(item: url) { Label("共有", systemImage: "square.and.arrow.up") }
+                    if let url = MusicLinks.albumURL(albumID: album.id, trackID: track.id) {
+                        Button { openURL(url) } label: { Label(MusicLinks.openLabel(album.id), systemImage: "arrow.up.right") }
+                    }
                 }
             } label: {
                 Image(systemName: "ellipsis")
@@ -259,6 +279,8 @@ struct AlbumPage: View {
                     .frame(width: 40, height: 40)
                     .contentShape(Rectangle())
             }
+            // メニューの記号は白（ミュージックアプリと同じ。ページの色にしない）
+            .tint(.white)
             .accessibilityLabel("その他")
         }
         .foregroundStyle(.white)
@@ -323,6 +345,8 @@ struct AlbumPage: View {
             case .track(let trackID): album = try await model.album(forTrack: trackID)
             case .album(let albumID): album = try await model.album(id: albumID)
             }
+            // アーティストのページを先に読んでおく（アーティスト名から移ったとき、すぐ出せるように）
+            AppleMusicCatalog.shared.prefetchArtists((album?.artists ?? []).map(\.id))
         } catch {
             loadError = PlayerSheet.message(for: error)
         }

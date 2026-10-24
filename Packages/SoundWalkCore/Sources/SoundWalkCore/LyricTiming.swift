@@ -48,11 +48,17 @@ public enum LyricTiming {
 
     /// 単語の時刻から、行の文字ごとの時刻。合わせられなければ nil（行ごとの時刻で割り振る）
     public static func spans(text: String, words: [Word]) -> [Span]? {
+        syllables(text: text, words: words)?.spans
+    }
+
+    /// 単語の時刻から、行の文字ごとの時刻と、文字ごとにどの単語（音節。words の番号）から来たか
+    /// （合わなかった文字・空白は -1）。合わせられなければ nil
+    public static func syllables(text: String, words: [Word]) -> (spans: [Span], syllables: [Int])? {
         let characters = Array(text)
         guard !characters.isEmpty, !words.isEmpty else { return nil }
         // 単語の文字を1つずつに分け、単語の時間を読みの長さで割り振る
-        var timed: [(character: Character, span: Span)] = []
-        for word in words where word.endMs >= word.startMs {
+        var timed: [(character: Character, span: Span, word: Int)] = []
+        for (wordIndex, word) in words.enumerated() where word.endMs >= word.startMs {
             let letters = Array(word.text)
             let weights = beatWeights(letters)
             let total = weights.reduce(0, +)
@@ -60,7 +66,7 @@ public enum LyricTiming {
             let length = Double(word.endMs - word.startMs)
             for (letter, weight) in zip(letters, weights) {
                 let share = total > 0 ? length * weight / total : 0
-                timed.append((letter, Span(start: cursor, end: cursor + share)))
+                timed.append((letter, Span(start: cursor, end: cursor + share), wordIndex))
                 cursor += share
             }
         }
@@ -68,6 +74,7 @@ public enum LyricTiming {
 
         // 行の文字と結ぶ。空白・記号は飛ばして、合う文字を少し先まで探す
         var result: [Span?] = Array(repeating: nil, count: characters.count)
+        var origin = Array(repeating: -1, count: characters.count)
         var next = 0
         var matched = 0
         let comparable = characters.filter { !isSilent($0) }.count
@@ -76,12 +83,13 @@ public enum LyricTiming {
             let window = timed[next..<min(timed.count, next + 6)]
             guard let found = window.firstIndex(where: { normalized($0.character) == key }) else { continue }
             result[index] = timed[found].span
+            origin[index] = timed[found].word
             next = found + 1
             matched += 1
         }
         // 半分も合わなければ別の歌詞とみなす
         guard comparable > 0, Double(matched) >= Double(comparable) * 0.6 else { return nil }
-        return fill(result, characters: characters)
+        return (fill(result, characters: characters), origin)
     }
 
     /// 行ごとの時刻しかないとき、行の始まりから塗り終える時刻までを、文字の読みの長さに合わせて割り振る
@@ -207,6 +215,56 @@ public enum LyricTiming {
             .applyingTransform(.fullwidthToHalfwidth, reverse: false)?
             .applyingTransform(.hiraganaToKatakana, reverse: true)?
             .lowercased() ?? String(character).lowercased()
+    }
+
+    // MARK: - 後ろで重ねて歌う声（括弧の中）
+
+    /// 行の中の括弧（「( )」「（ ）」）の中を、後ろで重ねて歌う声として本文から分ける
+    /// （LRCLIB などの歌詞は、ミュージックアプリが本文の下に小さく出す声を「本文 (声)」と括弧で書く）。
+    /// 単語の時刻があれば、単語も本文と声に分ける（括弧をまたぐ単語は、同じ時刻で両方に分ける）。
+    /// 括弧がない・行全体が括弧の中（声だけの行は、そのまま本文として出す）なら nil
+    public static func splitBackground(text: String, words: [Word])
+        -> (text: String, words: [Word], background: String, backgroundWords: [Word])? {
+        let opens: Set<Character> = ["(", "（"], closes: Set<Character> = [")", "）"]
+        guard text.contains(where: { opens.contains($0) }) else { return nil }
+        // 単語の時刻がなければ、行の文字全体を1つの単語のように扱う
+        let pieces = words.isEmpty ? [Word(startMs: 0, endMs: 0, text: text)] : words
+        var depth = 0
+        var main = "", background = ""
+        var mainWords: [Word] = [], backgroundWords: [Word] = []
+        for piece in pieces {
+            var mainPart = "", backgroundPart = ""
+            for character in piece.text {
+                if opens.contains(character) {
+                    // 別の括弧の声との間は空ける
+                    if depth == 0, !background.isEmpty || !backgroundPart.isEmpty { backgroundPart += " " }
+                    depth += 1
+                    continue
+                }
+                if closes.contains(character) {
+                    depth = max(depth - 1, 0)
+                    continue
+                }
+                if depth > 0 {
+                    backgroundPart.append(character)
+                } else {
+                    mainPart.append(character)
+                }
+            }
+            main += mainPart
+            background += backgroundPart
+            if !mainPart.isEmpty { mainWords.append(Word(startMs: piece.startMs, endMs: piece.endMs, text: mainPart)) }
+            if !backgroundPart.trimmingCharacters(in: .whitespaces).isEmpty {
+                backgroundWords.append(Word(startMs: piece.startMs, endMs: piece.endMs, text: backgroundPart))
+            }
+        }
+        let collapse = { (value: String) in
+            value.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let mainText = collapse(main), backgroundText = collapse(background)
+        guard !mainText.isEmpty, !backgroundText.isEmpty else { return nil }
+        return (mainText, words.isEmpty ? [] : mainWords, backgroundText, words.isEmpty ? [] : backgroundWords)
     }
 
     // MARK: - 単語ごとの時刻付きの LRC

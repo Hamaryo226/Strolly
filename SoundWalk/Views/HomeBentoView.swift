@@ -7,15 +7,22 @@ import SwiftUI
 /// - 再生中の曲（タップでプレイヤー）
 /// - 今日の足跡の小さな地図（タップで地図のページ）・今日記録した曲数・歩いた距離
 /// - 最近記録した曲（タップで地図のページ）
-/// - 今週いちばん聴いたアーティスト・Apple Music（タップで Apple Music のページ）
+/// - 今週いちばん聴いたアーティスト（写真を背景に。タップでアーティストのページ）・
+///   Apple Music（最近聴いた曲のジャケットを並べた背景。タップで Apple Music のページ）
 struct HomeBentoView: View {
     var onOpenPlayer: () -> Void = {}
 
     @Environment(AppModel.self) private var model
     @Environment(\.showAppPage) private var showAppPage
     @Environment(\.zoomToAppPage) private var zoomToAppPage
-    /// タップしたタイルの枠（画面全体の座標）。移る先のページをここから広げる
-    @State private var tileFrames: [String: CGRect] = [:]
+    @Environment(\.openMusicRoute) private var openMusicRoute
+    /// 今週いちばん聴いたアーティスト（Apple Music のカタログで見つかれば、写真と ID）
+    @State private var topArtistInfo: ArtistRef?
+    @State private var topArtistImage: URL?
+    /// タップしたタイルの枠（画面全体の座標）。移る先のページをここから広げる。
+    /// スクロールのたびに変わるので、画面の描き直しを起こさない入れ物に覚えておく（`@State` の値に入れると、
+    /// 送っている間ずっとホーム全体を描き直し、地図の線や記録の集計も毎回作り直して重くなる）
+    @State private var tileFrames = TileFrames()
     @Query(filter: #Predicate<TrackPlayRecord> { $0.statusRaw == "processed" },
            sort: \TrackPlayRecord.observedAt, order: .reverse)
     private var plays: [TrackPlayRecord]
@@ -48,13 +55,14 @@ struct HomeBentoView: View {
                     topArtistTile
                     appleMusicTile
                 }
-                .frame(height: 150)
+                // ミュージックアプリの「あなたへのピックアップ」のカードのように縦長に
+                .frame(height: 230)
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 16)
         }
         .background(Color(uiColor: .systemGroupedBackground))
-        .navigationTitle("Footnote")
+        .navigationTitle("ホーム")
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
             // 設定と再生履歴（地図の画面から移した）
@@ -106,7 +114,7 @@ struct HomeBentoView: View {
         }
         .buttonStyle(TileButtonStyle())
         .accessibilityHint(now == nil ? "Apple Musicのページへ" : "プレイヤーを開く")
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { tileFrames["nowPlaying"] = $0 }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { tileFrames.frames["nowPlaying"] = $0 }
     }
 
     /// 今日の足跡の小さな地図（触っても動かない。タップで地図のページへ）
@@ -115,8 +123,8 @@ struct HomeBentoView: View {
             ZStack(alignment: .topLeading) {
                 Map(initialPosition: .userLocation(fallback: .automatic), interactionModes: []) {
                     UserAnnotation()
-                    ForEach(coordinator.trail.indices, id: \.self) { index in
-                        MapPolyline(coordinates: coordinator.trail[index])
+                    ForEach(coordinator.displayTrail.indices, id: \.self) { index in
+                        MapPolyline(coordinates: coordinator.displayTrail[index])
                             .stroke(.blue, style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
                     }
                 }
@@ -137,7 +145,7 @@ struct HomeBentoView: View {
         .buttonStyle(TileButtonStyle())
         .accessibilityLabel("今日の地図")
         .accessibilityHint("地図のページへ")
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { tileFrames["map"] = $0 }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { tileFrames.frames["map"] = $0 }
     }
 
     private func statTile(value: String, unit: String, label: String, symbol: String, tint: Color) -> some View {
@@ -203,64 +211,118 @@ struct HomeBentoView: View {
         }
         .buttonStyle(TileButtonStyle())
         .accessibilityHint("地図のページへ")
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { tileFrames["recent"] = $0 }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { tileFrames.frames["recent"] = $0 }
     }
 
-    /// 今週いちばん聴いたアーティスト
+    /// 今週いちばん聴いたアーティスト。ミュージックアプリの「あなたへのピックアップ」のアルバムのカードと同じく、
+    /// 写真をカードいっぱいに敷き、下の方は写真をぼかしながら写真の色へ溶かして、その上に小さな見出し・太い名前・曲数を置く。
+    /// 写真が読めなければ、そのアーティストの曲のジャケット。タップするとアーティストのページへ
     private var topArtistTile: some View {
         let top = topArtist
-        return VStack(alignment: .leading, spacing: 4) {
-            Image(systemName: "crown.fill")
-                .font(.headline)
-                .foregroundStyle(.orange)
-            Spacer(minLength: 0)
-            Text("今週よく聴いた")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Text(top?.name ?? "まだありません")
-                .font(.headline)
-                .lineLimit(2)
-            if let top {
-                Text("\(top.count)曲")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+        return Button {
+            if let artist = topArtistInfo { openMusicRoute?(.artist(artist)) }
+        } label: {
+            ZStack(alignment: .bottomLeading) {
+                PhotoCardBackground(url: topArtistImage ?? top?.artworkURL, fallback: [.orange, .pink])
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("今週よく聴いたアーティスト")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.6))
+                    Text(top?.name ?? "まだありません")
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                    if let top {
+                        Text("\(top.count)曲")
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.9))
+                    }
+                }
+                .padding(14)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .cardShape(Self.corner)
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .tile()
+        .buttonStyle(TileButtonStyle())
+        .disabled(topArtistInfo == nil)
         .accessibilityElement(children: .combine)
+        .accessibilityHint(topArtistInfo == nil ? "" : "アーティストのページへ")
+        .task(id: top?.name) { await loadTopArtist(top) }
     }
 
-    /// Apple Music のページへ（公式のアイコンを添える）
+    /// Apple Music のページへ。ミュージックアプリの「New Music」のカードと同じく、ぼけたピンクの面に、
+    /// 右上に公式のアイコン、真ん中に大きな白い名前、下に最近聴いたアーティストを並べる
     private var appleMusicTile: some View {
         Button { open(.music, from: "appleMusic") } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                AppleMusicMark(size: 34)
-                    .padding(3.4)
-                    .accessibilityHidden(true)
-                Spacer(minLength: 0)
-                Text("Apple Music")
-                    .font(.headline)
-                Text("おすすめ・検索")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .tile()
+            VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Spacer()
+                        AppleMusicMark(size: 24)
+                            .accessibilityHidden(true)
+                    }
+                    Spacer(minLength: 0)
+                    Text("Apple\nMusic")
+                        .font(.system(size: 28, weight: .bold))
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.white)
+                        .minimumScaleFactor(0.7)
+                        .frame(maxWidth: .infinity)
+                    Spacer(minLength: 6)
+                    Text(recentArtists.isEmpty ? "おすすめ・検索" : "最近聴いた")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.85))
+                    if !recentArtists.isEmpty {
+                        Text(recentArtistsText)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(3)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .background { AppleMusicCardBackground() }
+            .cardShape(Self.corner)
         }
         .buttonStyle(TileButtonStyle())
         .accessibilityLabel("Apple Music")
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { tileFrames["appleMusic"] = $0 }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { tileFrames.frames["appleMusic"] = $0 }
         .accessibilityHint("Apple Musicのページへ")
+    }
+
+    /// 最近聴いたアーティスト（新しい順。同じアーティストは1回。4人まで）
+    private var recentArtists: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for play in plays where !play.artist.isEmpty && seen.insert(play.artist).inserted {
+            result.append(play.artist)
+            if result.count == 4 { break }
+        }
+        return result
+    }
+
+    /// 「A、B、C、およびその他」（ミュージックアプリのカードと同じ書き方）
+    private var recentArtistsText: String {
+        let names = recentArtists
+        let more = Set(plays.prefix(200).map(\.artist)).count > names.count
+        return names.joined(separator: "、") + (more ? "、およびその他" : "")
+    }
+
+    /// いちばん聴いたアーティストの写真を Apple Music のカタログから読む（そのアーティストの曲から、曲のアーティストをたどる）
+    private func loadTopArtist(_ top: (name: String, count: Int, trackID: String?, artworkURL: URL?)?) async {
+        topArtistInfo = nil
+        topArtistImage = nil
+        guard let top, let trackID = top.trackID, MusicLinks.isCatalogID(trackID) else { return }
+        let artists = await AppleMusicCatalog.shared.artists(ofTrack: trackID)
+        guard let artist = artists.first(where: { LyricsQuery.matches($0.name, top.name) }) ?? artists.first else { return }
+        topArtistInfo = artist
+        topArtistImage = try? await AppleMusicCatalog.shared.artistPage(id: artist.id).imageURL
     }
 
     // MARK: - 移る
 
     /// タイルから広げてページを移る（枠が分からなければ、横に送って移る）
     private func open(_ page: AppPage, from tile: String) {
-        if let frame = tileFrames[tile], let zoomToAppPage {
+        if let frame = tileFrames.frames[tile], let zoomToAppPage {
             zoomToAppPage(page, frame)
         } else {
             showAppPage?(page)
@@ -275,11 +337,20 @@ struct HomeBentoView: View {
         return ("\(Int(meters.rounded()))", "m")
     }
 
-    private var topArtist: (name: String, count: Int)? {
+    /// 今週いちばん聴いたアーティスト（名前・曲数と、写真を探すための最近の曲・そのジャケット）
+    private var topArtist: (name: String, count: Int, trackID: String?, artworkURL: URL?)? {
         let weekAgo = Date().addingTimeInterval(-7 * 24 * 3600)
-        let counts = Dictionary(grouping: plays.prefix { $0.observedAt >= weekAgo }, by: \.artist).mapValues(\.count)
-        return counts.max { $0.value < $1.value }.map { ($0.key, $0.value) }
+        let groups = Dictionary(grouping: plays.prefix { $0.observedAt >= weekAgo }, by: \.artist)
+        guard let top = groups.max(by: { $0.value.count < $1.value.count }) else { return nil }
+        // plays は新しい順。カタログの曲を優先する
+        let sample = top.value.first { MusicLinks.isCatalogID($0.trackID) } ?? top.value.first
+        return (top.key, top.value.count, sample?.trackID, top.value.lazy.compactMap(\.artworkURL).first)
     }
+}
+
+/// タイルの枠を覚えておく入れ物（観測されないので、書き換えても画面は描き直さない）
+private final class TileFrames {
+    var frames: [String: CGRect] = [:]
 }
 
 private extension View {
@@ -288,6 +359,83 @@ private extension View {
         background(Color(uiColor: .secondarySystemGroupedBackground),
                    in: RoundedRectangle(cornerRadius: 22, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+}
+
+/// 写真のカードの背景（ミュージックアプリの「あなたへのピックアップ」のアルバムのカード）。写真をカードいっぱいに敷き、
+/// 下の方は写真をだんだん強くぼかしながら、写真の色（暗くしたもの）へ溶かす（文字が読めるように）。
+/// 写真がなければ fallback の色のグラデーション
+private struct PhotoCardBackground: View {
+    let url: URL?
+    let fallback: [Color]
+    @State private var tint: Color?
+
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: fallback, startPoint: .topLeading, endPoint: .bottomTrailing)
+            if let url {
+                // 写真の大きさでカードが広がらないよう、カードの大きさの面に重ねて切り抜く
+                Color.clear.overlay {
+                    AsyncImage(url: url) { image in
+                        image.resizable().scaledToFill()
+                            // 下の方だけ、ぼかした写真を重ねる（だんだん強くぼける）
+                            .overlay {
+                                image.resizable().scaledToFill()
+                                    .blur(radius: 16, opaque: true)
+                                    .mask(LinearGradient(stops: [.init(color: .clear, location: 0.45),
+                                                                 .init(color: .black, location: 0.8)],
+                                                         startPoint: .top, endPoint: .bottom))
+                            }
+                            .transition(.opacity)
+                    } placeholder: {
+                        Color.clear
+                    }
+                }
+                .clipped()
+            }
+            LinearGradient(stops: [.init(color: .clear, location: 0.4),
+                                   .init(color: (tint ?? .black).opacity(0.85), location: 1)],
+                           startPoint: .top, endPoint: .bottom)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+        .animation(.easeOut(duration: 0.3), value: url)
+        .task(id: url) { tint = if let url { await AlbumTint.color(for: url) } else { nil } }
+    }
+}
+
+/// Apple Music のカードの背景（ミュージックアプリの「New Music」のカードのような、ぼけた赤とピンクの面）
+private struct AppleMusicCardBackground: View {
+    private static let red = Color(red: 0.93, green: 0.2, blue: 0.24)
+    private static let pink = Color(red: 0.96, green: 0.55, blue: 0.62)
+    private static let light = Color(red: 0.99, green: 0.78, blue: 0.8)
+
+    var body: some View {
+        if #available(iOS 18.0, *) {
+            MeshGradient(width: 3, height: 3, points: [
+                [0, 0], [0.5, 0], [1, 0],
+                [0, 0.5], [0.62, 0.42], [1, 0.5],
+                [0, 1], [0.45, 1], [1, 1]
+            ], colors: [
+                Self.pink, Self.red, Self.light,
+                Self.red, Self.light, Self.red,
+                Self.pink, Self.red, Self.pink
+            ])
+        } else {
+            LinearGradient(colors: [Self.red, Self.pink, Self.red], startPoint: .topLeading, endPoint: .bottomTrailing)
+        }
+    }
+}
+
+private extension View {
+    /// 写真のカードの形（角を丸め、ミュージックアプリのカードと同じく細い縁を付ける）
+    func cardShape(_ corner: CGFloat) -> some View {
+        clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .strokeBorder(.white.opacity(0.12), lineWidth: 0.5)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
     }
 }
 

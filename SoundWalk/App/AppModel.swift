@@ -238,13 +238,12 @@ final class AppModel {
         return AppleMusicCatalog.isAuthorized
     }
 
-    /// 「次に再生」の曲を読めるか（アプリの中で再生しているときだけ。
-    /// ミュージックアプリの次に再生する曲を読む仕組みはない）
+    /// 「次に再生」の曲を読めるか
     var canReadQueue: Bool {
         #if DEBUG
         if DemoSettings.isPlaybackEnabled { return true }
         #endif
-        return appleMusic.isPlayingInApp
+        return AppleMusicCatalog.isAuthorized
     }
 
     /// 再生の操作。終わったらすぐ再生状態を取り直して画面に反映する。
@@ -364,7 +363,7 @@ final class AppModel {
         #if DEBUG
         if DemoSettings.isPlaybackEnabled { return DemoPlayer.shared.upNext }
         #endif
-        return appleMusic.upNext() ?? []
+        return appleMusic.upNext()
     }
 
     /// 今鳴らしている機器の名前
