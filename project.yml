@@ -21,8 +21,11 @@ targets:
     platform: iOS
     sources:
       - SoundWalk
+      # アプリとウィジェットで共通（受け渡すデータ・再生のボタン）
+      - Shared
     dependencies:
       - package: SoundWalkCore
+      - target: FootnoteWidgets
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ryotahamaguchi.soundwalk
@@ -40,6 +43,8 @@ targets:
       path: SoundWalk/SoundWalk.entitlements
       properties:
         com.apple.developer.group-session: true
+        # ウィジェットに今日の様子を渡す共有フォルダ
+        com.apple.security.application-groups: [group.com.ryotahamaguchi.soundwalk]
     info:
       path: SoundWalk/Info.plist
       properties:
@@ -60,12 +65,40 @@ targets:
         NSLocationTemporaryUsageDescriptionDictionary:
           RouteRecording: 曲ごとのルートを正確に記録するため、記録中は正確な位置情報を使います。
         # 歩数と動きの種類（iPhone が記録している分をあとから読むだけ）。ルートの補正に使う
-        NSAppleMusicUsageDescription: 「ミュージック」アプリで聴いている曲と再生位置を読み、歩いたルートと結びつけるために使います。曲の操作やアルバム・アーティストのページにも使います。
+        NSAppleMusicUsageDescription: Apple Music の曲をアプリの中で再生し、聴いた曲と再生位置を歩いたルートと結びつけるために使います。アルバム・アーティストのページやプレイリストの保存にも使います。
         NSMotionUsageDescription: 歩いた距離や、止まっていた・乗り物に乗っていた時間を見て、曲ごとのルートをより正確に補正するために使います。データはこのiPhoneの中だけで使います。
         UIBackgroundModes: [location, audio]
         # 開発用に書き出した移動ログ（書類の MovementLogs）を、ファイルアプリや Mac の Finder から取り出せるようにする
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
     scheme: {}
+
+  # ホーム画面・ロック画面のウィジェット
+  FootnoteWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Widgets
+      - Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ryotahamaguchi.soundwalk.widgets
+        DEVELOPMENT_TEAM: A9K5YN93F2
+        CODE_SIGN_STYLE: Automatic
+        TARGETED_DEVICE_FAMILY: "1"
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+    entitlements:
+      path: Widgets/FootnoteWidgets.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.ryotahamaguchi.soundwalk]
+    info:
+      path: Widgets/Info.plist
+      properties:
+        CFBundleDisplayName: Footnote
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
 
 # 判定ロジックのテストは Packages/SoundWalkCore で `swift test`（macOS上で実行）

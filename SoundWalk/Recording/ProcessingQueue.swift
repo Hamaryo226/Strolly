@@ -280,6 +280,9 @@ final class ProcessingQueue {
             play.railStretchCount = 0
             play.railChecked = false
             save()
+            // ウィジェットの今日の曲数・距離
+            WidgetBridge.refreshCounts(context: context)
+            SpotlightIndexer.reindex()
             enqueueRoadMatch(playID)
         } catch RouteSliceError.noLocationCoverage {
             markFailed(play, Self.noCoverageReason)

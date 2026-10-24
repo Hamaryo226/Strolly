@@ -49,6 +49,8 @@ struct RootView: View {
             model.coordinator.refreshTrailIfNewDay()
             // 設定アプリで動きと運動の許可を変えて戻ってきたとき
             model.refreshMotionAuthorization()
+            // 前に曲を聴いた場所の見張りを、今いる所の近くに合わせる
+            PlaceMemories.shared.refresh()
             Task { await model.resumeRecordingIfNeeded() }
         }
         .onChange(of: onboardingCompleted) { Task { await model.resumeRecordingIfNeeded() } }
@@ -88,7 +90,7 @@ private struct MusicAccessView: View {
         ContentUnavailableView {
             Label("ミュージックへのアクセス", systemImage: "music.note")
         } description: {
-            Text("「ミュージック」アプリで聴いている曲と再生位置を読むために、アクセスを許可してください。")
+            Text("Apple Music の曲を再生し、聴いた曲を記録するために、アクセスを許可してください。")
         } actions: {
             if model.musicAccessStatus == .notDetermined {
                 Button("アクセスを許可") { Task { await model.requestMusicAccess() } }

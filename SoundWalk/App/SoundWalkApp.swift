@@ -1,6 +1,7 @@
 import SwiftData
 import SwiftUI
 import UIKit
+import UserNotifications
 
 @main
 struct SoundWalkApp: App {
@@ -18,6 +19,11 @@ struct SoundWalkApp: App {
             PlaybackAudioSession.start()
             EnergyMetrics.shared.start()
             ListenTogether.shared.startListening()
+            PlaceMemories.shared.start(container: container)
+            // Siri・Spotlight から記録を読めるように
+            RecordStore.container = container
+            RecordStore.model = model
+            SpotlightIndexer.reindex()
         } catch {
             fatalError("ModelContainer の作成に失敗: \(error)")
         }
@@ -34,8 +40,29 @@ struct SoundWalkApp: App {
 
 /// アプリスイッチャーで上にスワイプして終了したとき（バックグラウンドで動いている間は willTerminate が呼ばれる）に、
 /// 位置情報の取得とバックグラウンドの位置情報の表示（Dynamic Island）を止める
-final class AppDelegate: NSObject, UIApplicationDelegate {
+final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     @MainActor static var onTerminate: (() -> Void)?
+
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
+        return true
+    }
+
+    /// 「前にここで聴いた曲」の通知を押した・「再生」を選んだ: その曲をアプリの中で再生する
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        guard response.notification.request.content.categoryIdentifier == PlaceMemories.categoryID,
+              let trackID = response.notification.request.content.userInfo["trackID"] as? String else { return }
+        await MainActor.run {
+            Task { try? await AppleMusicCatalog.shared.play(trackIDs: [trackID], from: 0) }
+        }
+    }
+
+    /// アプリを開いている間も、通知を出す
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        [.banner, .list]
+    }
 
     func applicationWillTerminate(_ application: UIApplication) {
         MainActor.assumeIsolated { Self.onTerminate?() }

@@ -218,6 +218,13 @@ struct MapScreen: View {
         // 記録閲覧モードで日付・時間帯を変えたら、見えている曲が収まるように地図を動かす
         .onChange(of: halfDay) { if isBrowsing { fitVisibleRoutes() } }
         .onChange(of: browseDay) { if isBrowsing { fitVisibleRoutes() } }
+        // 記録の一覧の「地図で開く」: その日を記録閲覧モードで出す
+        .onChange(of: model.mapDayRequest, initial: true) { _, day in
+            guard let day else { return }
+            model.mapDayRequest = nil
+            showAllDays = true
+            startBrowsing(day: day)
+        }
         // 日付・時間帯を変えたときに軽く手応えを返す
         .sensoryFeedback(.selection, trigger: browseDay)
         .sensoryFeedback(.selection, trigger: halfDay)
@@ -577,11 +584,18 @@ struct MapScreen: View {
 
     /// 記録閲覧モードを始める。いちばん新しい記録の日の終日から見る。
     /// 始める前の見え方を覚えておき、終えたら戻す
-    private func startBrowsing() {
+    private func startBrowsing(day: Date? = nil) {
+        if isBrowsing, let day {
+            // 閲覧中に別の日を頼まれた（記録の一覧の「地図で開く」）
+            browseDay = Calendar.current.startOfDay(for: day)
+            halfDay = .allDay
+            return
+        }
         guard !isBrowsing else { return }
         closeSheet()
         cameraBeforeBrowsing = camera.mapCamera
-        browseDay = recordedDays.first ?? Calendar.current.startOfDay(for: Date())
+        browseDay = day.map { Calendar.current.startOfDay(for: $0) }
+            ?? recordedDays.first ?? Calendar.current.startOfDay(for: Date())
         halfDay = .allDay
         browseBarChangedAt = Date()
         isBrowseBarMinimized = false

@@ -389,6 +389,29 @@ final class AppModel {
     /// 電車の区間を線路に合わせるか
     private(set) var isRailMatchingEnabled = RailMatchingSettings.isEnabled
 
+    // MARK: - 記録の一覧から
+
+    /// 地図で開いてほしい日（記録の一覧の「地図で開く」。地図の画面が受け取って記録閲覧モードで出し、nil に戻す）
+    var mapDayRequest: Date?
+
+    /// 曲の記録を消す
+    func deletePlays(_ plays: [TrackPlayRecord]) {
+        for play in plays { context.delete(play) }
+        try? context.save()
+    }
+
+    /// その日の記録をすべて消す（曲・歩いた位置・再生状態）
+    func deleteDay(_ day: Date) {
+        let start = Calendar.current.startOfDay(for: day)
+        guard let end = Calendar.current.date(byAdding: .day, value: 1, to: start) else { return }
+        try? context.delete(model: TrackPlayRecord.self, where: #Predicate { $0.observedAt >= start && $0.observedAt < end })
+        try? context.delete(model: LocationSample.self, where: #Predicate { $0.timestamp >= start && $0.timestamp < end })
+        try? context.delete(model: PlaybackSnapshotRecord.self,
+                            where: #Predicate { $0.observedAt >= start && $0.observedAt < end })
+        try? context.save()
+        if Calendar.current.isDateInToday(start) { coordinator.reloadTodayTrail() }
+    }
+
     func setRailMatching(_ enabled: Bool) {
         isRailMatchingEnabled = enabled
         processingQueue.setRailMatching(enabled: enabled)

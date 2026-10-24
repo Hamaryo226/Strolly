@@ -298,6 +298,11 @@ final class RecordingCoordinator {
     /// 今の軌跡がどの日のものか
     private var trailDay: Date?
 
+    /// 今日の軌跡を読み直す（記録を消したとき）
+    func reloadTodayTrail() {
+        loadTodayTrail()
+    }
+
     private func loadTodayTrail() {
         let from = Calendar.current.startOfDay(for: Date())
         trailDay = from
@@ -328,6 +333,8 @@ final class RecordingCoordinator {
     }
 
     private var lastTrailAt: Date?
+    /// ウィジェットに最後に渡した今の曲
+    private var widgetSentNowPlaying: NowPlaying?
     /// 裏にいる間に軌跡が伸びて、地図に描く線がまだ追いついていない
     private var displayTrailIsStale = false
 
@@ -415,6 +422,12 @@ final class RecordingCoordinator {
         let events = tracker?.ingest(snapshot) ?? []
         apply(events)
         nowPlaying = tracker?.nowPlaying
+        // ウィジェットに今日の様子を渡す（曲・再生中かが変わったときと、曲を記録し終えたときだけ書く）
+        if nowPlaying?.track.id != widgetSentNowPlaying?.track.id || nowPlaying?.isPlaying != widgetSentNowPlaying?.isPlaying
+            || events.contains(where: { if case .completed = $0 { return true } else { return false } }) {
+            widgetSentNowPlaying = nowPlaying
+            WidgetBridge.update(context: context, nowPlaying: nowPlaying)
+        }
         scheduleCheckpoint(after: snapshot)
         save()
     }

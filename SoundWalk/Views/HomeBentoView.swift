@@ -6,7 +6,7 @@ import SwiftUI
 /// ホーム。アプリの今の様子を、大きさの違うタイルを組み合わせた並び（弁当グリッド）で手短に見せる:
 /// - 再生中の曲（タップでプレイヤー）
 /// - 今日の足跡の小さな地図（タップで地図のページ）・今日記録した曲数・歩いた距離
-/// - 最近記録した曲（タップで地図のページ）
+/// - 最近記録した曲（タップで記録の一覧）
 /// - 今週いちばん聴いたアーティスト（写真を背景に。タップでアーティストのページ）・
 ///   Apple Music（最近聴いた曲のジャケットを並べた背景。タップで Apple Music のページ）
 struct HomeBentoView: View {
@@ -175,7 +175,7 @@ struct HomeBentoView: View {
 
     /// 最近記録した曲（ジャケットを横に並べる）
     private var recentTile: some View {
-        Button { open(.map, from: "recent") } label: {
+        NavigationLink { RecordsView() } label: {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("最近記録した曲")
@@ -210,8 +210,7 @@ struct HomeBentoView: View {
             .tile()
         }
         .buttonStyle(TileButtonStyle())
-        .accessibilityHint("地図のページへ")
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { tileFrames.frames["recent"] = $0 }
+        .accessibilityHint("記録の一覧へ")
     }
 
     /// 今週いちばん聴いたアーティスト。ミュージックアプリの「あなたへのピックアップ」のアルバムのカードと同じく、
