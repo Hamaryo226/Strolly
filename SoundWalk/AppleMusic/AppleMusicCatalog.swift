@@ -463,7 +463,7 @@ final class AppleMusicCatalog {
     }
 
     /// まとめて曲を読む（一度読んだ曲は覚えておく）
-    private func songs(ids: [String]) async throws -> [String: Song] {
+    func songs(ids: [String]) async throws -> [String: Song] {
         let missing = ids.filter { songs[$0] == nil }
         if !missing.isEmpty {
             let request = MusicCatalogResourceRequest<Song>(matching: \.id, memberOf: missing.map { MusicItemID($0) })

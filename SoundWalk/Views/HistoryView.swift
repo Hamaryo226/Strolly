@@ -17,6 +17,7 @@ struct HistoryView: View {
     @AppStorage(LyricsSettings.transliterationKey) private var showsLyricsTransliteration = false
     @AppStorage(LyricsSettings.lrclibKey) private var usesLRCLIB = true
     @Query private var plays: [TrackPlayRecord]
+    @State private var notifiesPlaceMemories = PlaceMemories.Settings.isEnabled
     @Environment(\.dismiss) private var dismiss
     /// 開発者向けのページを出すか（デバッグビルドと TestFlight のビルド）
     @State private var showsDeveloperTools = BuildChannel.isDebug
@@ -25,6 +26,11 @@ struct HistoryView: View {
         List {
             // 再生履歴と、記録できる場面の説明（いちばん使うものを上に）
             Section {
+                NavigationLink {
+                    RecordsView()
+                } label: {
+                    SettingLabel("記録", symbol: "map", tint: .green)
+                }
                 NavigationLink {
                     PlayHistoryView()
                 } label: {
@@ -57,7 +63,7 @@ struct HistoryView: View {
             } header: {
                 Text("Apple Music")
             } footer: {
-                Text("アプリの中で再生した曲と、iPhoneの「ミュージック」アプリで聴いている曲を記録します。アプリの中で曲を再生するには、Apple Musicのメンバーシップが必要です。Apple Accountは、iPhoneでサインインしているものを使います。")
+                Text("アプリの中で再生した曲を記録します（「ミュージック」アプリで鳴らしている曲は記録しません）。アプリの中で曲を再生するには、Apple Musicのメンバーシップが必要です。Apple Accountは、iPhoneでサインインしているものを使います。")
             }
 
             Section {
@@ -115,6 +121,19 @@ struct HistoryView: View {
                 Text("ルートの補正")
             } footer: {
                 Text("GPSの揺れでずれたルートを道に、電車に乗っていた区間を線路に沿わせます。オフにするとGPSのままのルートに戻ります。歩数と動きで補正すると、iPhoneが記録している歩いた距離・止まっていた時間・乗り物に乗っていた時間から、通った道をより正確に選びます（このiPhoneの中だけで使います）。")
+            }
+
+            Section {
+                Toggle(isOn: Binding(get: { notifiesPlaceMemories }, set: { enabled in
+                    notifiesPlaceMemories = enabled
+                    Task { notifiesPlaceMemories = await PlaceMemories.shared.setEnabled(enabled) }
+                })) {
+                    SettingLabel("前に曲を聴いた場所で知らせる", symbol: "mappin.and.ellipse", tint: .orange)
+                }
+            } header: {
+                Text("思い出")
+            } footer: {
+                Text("前に曲を聴いた場所にまた来たら、そのとき聴いた曲を通知で知らせます。通知から、その曲をすぐ再生できます。最近（7日以内）聴いた場所と、よく通る場所は知らせません。場所の見張りは iOS がするので、電池はほとんど使いません。")
             }
 
             Section {

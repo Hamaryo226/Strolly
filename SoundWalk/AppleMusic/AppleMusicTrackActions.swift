@@ -101,6 +101,18 @@ extension AppleMusicCatalog {
         }
     }
 
+    /// 曲を並べたプレイリストをライブラリに作る（歩いた日の曲など）。作ったプレイリストを開くリンクを返す
+    func createPlaylist(name: String, description: String?, songIDs: [String]) async throws -> URL? {
+        guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
+        var seen = Set<String>()
+        let ids = songIDs.filter { MusicLinks.isCatalogID($0) && seen.insert($0).inserted }
+        let found = try await songs(ids: ids)
+        let items = ids.compactMap { found[$0] }
+        guard !items.isEmpty else { throw AppleMusicError.notInCatalog }
+        let playlist = try await MusicLibrary.shared.createPlaylist(name: name, description: description, items: items)
+        return playlist.url
+    }
+
     /// 曲から作ったステーションを鳴らす
     func playStation(forSong songID: String) async throws {
         guard let station = try await song(id: songID).with([.station]).station else {
