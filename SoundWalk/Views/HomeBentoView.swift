@@ -23,14 +23,21 @@ struct HomeBentoView: View {
     /// スクロールのたびに変わるので、画面の描き直しを起こさない入れ物に覚えておく（`@State` の値に入れると、
     /// 送っている間ずっとホーム全体を描き直し、地図の線や記録の集計も毎回作り直して重くなる）
     @State private var tileFrames = TileFrames()
-    @Query(filter: #Predicate<TrackPlayRecord> { $0.statusRaw == "processed" },
-           sort: \TrackPlayRecord.observedAt, order: .reverse)
-    private var plays: [TrackPlayRecord]
+    @Environment(\.modelContext) private var modelContext
+    /// 最近記録し終えた曲（新しい順。この1週間の曲と、新しい200曲の多い方）。
+    /// `@Query` だと歩いている間の保存のたびに全部を読み直して重いので、開いたときと記録が変わったとき（`RecordChanges`）だけ読む
+    @State private var loadedPlays: [TrackPlayRecord] = []
+    /// 読んだときの、記録を消した回数（`RecordChanges.deletions`）
+    @State private var loadedDeletions = 0
 
     private static let spacing: CGFloat = 12
     private static let corner: CGFloat = 22
 
     private var coordinator: RecordingCoordinator { model.coordinator }
+    /// 読んだ記録。ほかの画面で記録を消したあとは、読み直すまで空（消えた記録に触らない）
+    private var plays: [TrackPlayRecord] {
+        loadedDeletions == RecordChanges.shared.deletions ? loadedPlays : []
+    }
     private var today: [TrackPlayRecord] {
         let start = Calendar.current.startOfDay(for: Date())
         return plays.prefix { $0.observedAt >= start }.map { $0 }
@@ -75,6 +82,22 @@ struct HomeBentoView: View {
                 .accessibilityLabel("設定と再生履歴")
             }
         }
+        .task(id: RecordChanges.shared.version) { loadPlays() }
+    }
+
+    /// この1週間の曲と、新しい200曲を読み、多い方を使う（どちらも新しい順なので、多い方がもう一方を含む）
+    private func loadPlays() {
+        let processed = TrackPlayStatus.processed.rawValue
+        let weekAgo = Date().addingTimeInterval(-7 * 24 * 3600)
+        let week = (try? modelContext.fetch(FetchDescriptor<TrackPlayRecord>(
+            predicate: #Predicate { $0.statusRaw == processed && $0.observedAt >= weekAgo },
+            sortBy: [SortDescriptor(\.observedAt, order: .reverse)]))) ?? []
+        var recentDescriptor = FetchDescriptor<TrackPlayRecord>(predicate: #Predicate { $0.statusRaw == processed },
+                                                                sortBy: [SortDescriptor(\.observedAt, order: .reverse)])
+        recentDescriptor.fetchLimit = 200
+        let recent = (try? modelContext.fetch(recentDescriptor)) ?? []
+        loadedPlays = week.count >= recent.count ? week : recent
+        loadedDeletions = RecordChanges.shared.deletions
     }
 
     // MARK: - タイル

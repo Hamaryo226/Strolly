@@ -18,9 +18,14 @@ struct MapScreen: View {
     @Environment(\.showsNowPlayingBar) private var showsNowPlayingBar
     @Environment(\.openMusicRoute) private var openMusicRoute
 
-    @Query(filter: #Predicate<TrackPlayRecord> { $0.statusRaw == "processed" },
-           sort: \TrackPlayRecord.observedAt)
-    private var processedPlays: [TrackPlayRecord]
+    @Environment(\.modelContext) private var modelContext
+    /// 記録し終えた曲（古い順）。`@Query` だと歩いている間の保存のたびに全部を読み直して重いので、
+    /// 開いたときと、記録が変わったとき（`RecordChanges`）だけ読む
+    @State private var loadedPlays: [TrackPlayRecord] = []
+    /// 読んだときの、記録を消した回数（`RecordChanges.deletions`）
+    @State private var loadedDeletions = 0
+    /// 記録がある日と、その日の曲数（新しい順。読んだときに数えておく）
+    @State private var recordedDayCounts: [(day: Date, count: Int)] = []
 
     @State private var position: MapCameraPosition = .userLocation(fallback: .automatic)
     @State private var overlays: [PlayOverlay] = []
@@ -330,8 +335,11 @@ struct MapScreen: View {
                 rebuildOverlays()
             }
         }
-        // 全部の曲のルートを前もって作っておく（「すべて」に切り替えたときに、その場でデコードしない）
-        .task(id: processedPlays.count) { await routeCache.warm(processedPlays) }
+        .task(id: RecordChanges.shared.version) {
+            loadPlays()
+            // 全部の曲のルートを前もって作っておく（「すべて」に切り替えたときに、その場でデコードしない）
+            await routeCache.warm(loadedPlays)
+        }
         .onChange(of: selectedID) { _, newValue in
             scrubMs = 0
             guard let overlay = overlays.first(where: { $0.id == newValue }),
@@ -849,6 +857,11 @@ struct MapScreen: View {
         var showAll: Bool
     }
 
+    /// 読んだ記録。ほかの画面で記録を消したあとは、読み直すまで空（消えた記録に触らない）
+    private var processedPlays: [TrackPlayRecord] {
+        loadedDeletions == RecordChanges.shared.deletions ? loadedPlays : []
+    }
+
     private var visiblePlays: [TrackPlayRecord] {
         let calendar = Calendar.current
         func start(_ play: TrackPlayRecord) -> Date { play.startedAt ?? play.observedAt }
@@ -877,14 +890,19 @@ struct MapScreen: View {
     /// 記録がある日（新しい順）
     private var recordedDays: [Date] { recordedDayCounts.map(\.day) }
 
-    /// 記録がある日と、その日の曲数（新しい順）
-    private var recordedDayCounts: [(day: Date, count: Int)] {
+    /// 記録し終えた曲を読み、日ごとの曲数を数える
+    private func loadPlays() {
+        let processed = TrackPlayStatus.processed.rawValue
+        let descriptor = FetchDescriptor<TrackPlayRecord>(predicate: #Predicate { $0.statusRaw == processed },
+                                                          sortBy: [SortDescriptor(\.observedAt)])
+        loadedPlays = (try? modelContext.fetch(descriptor)) ?? []
+        loadedDeletions = RecordChanges.shared.deletions
         let calendar = Calendar.current
         var counts: [Date: Int] = [:]
-        for play in processedPlays {
+        for play in loadedPlays {
             counts[calendar.startOfDay(for: play.startedAt ?? play.observedAt), default: 0] += 1
         }
-        return counts.sorted { $0.key > $1.key }.map { (day: $0.key, count: $0.value) }
+        recordedDayCounts = counts.sorted { $0.key > $1.key }.map { (day: $0.key, count: $0.value) }
     }
 
     private static func dayLabel(_ day: Date) -> String {
