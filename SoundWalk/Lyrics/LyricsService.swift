@@ -15,10 +15,24 @@ struct LyricLine: Equatable, Sendable, Identifiable, Codable {
     var background = ""
     /// background の文字ごとの塗りの時刻
     var backgroundSpans: [LyricTiming.Span] = []
+    /// background の単語ごとの時刻（分かるときだけ）
+    var backgroundWords: [LyricWord] = []
     /// デュエットの2人目が歌う行（画面いっぱいの歌詞では右に寄せる。Apple Music の歌詞だけ）
     var isSecondVoice = false
+    /// 歌い終わる曲内位置（ミリ秒）。分からなければ nil（次の行まで）
+    var endMs: Int?
+    /// 文字ごとに、どの音節（words の番号）から来たか（text の文字と同じ数。音節の時刻がなければ空・合わない文字は -1）。
+    /// 長く伸ばして歌う単語を光らせるのに使う
+    var syllables: [Int] = []
+    /// 行全体を一度に明るくする（Apple Music の行ごとの時刻の歌詞。ミュージックアプリと同じく塗り進めない）
+    var highlightsWholeLine = false
+    /// 訳と、読み（ローマ字など。Apple Music の歌詞だけ）
+    var translation: String?
+    var transliteration: String?
 
     var isInterlude: Bool { text.isEmpty }
+    /// 音節ごとの時刻が分かる行（塗りに合わせて文字を浮かせ、長く伸ばす単語を光らせる）
+    var isSyllableTimed: Bool { syllables.count == text.count && syllables.contains { $0 >= 0 } }
 }
 
 /// 1文字（1単語）の歌っている時間
@@ -27,9 +41,14 @@ typealias LyricWord = LyricTiming.Word
 enum LyricsSettings {
     static let key = "lyricsEnabled"
     static let petitLyricsKey = "lyricsPetitLyricsEnabled"
+    /// LRCLIB でも探すか（オフなら Apple Music の歌詞だけ。開発用ならプチリリも）
+    static let lrclibKey = "lyricsLRCLIBEnabled"
     static let onMapKey = "lyricsOnMapEnabled"
     /// 今の行を1文字ずつ白く塗り進めるか（オフなら行全体を白で出す）
     static let sweepKey = "lyricsSweepEnabled"
+    /// 訳・読みを画面いっぱいの歌詞の行の下に出すか（訳の初期値はオン、読みはオフ）
+    static let translationKey = "lyricsTranslationEnabled"
+    static let transliterationKey = "lyricsTransliterationEnabled"
 
     /// 初期値はオン
     static var isEnabled: Bool {
@@ -43,6 +62,11 @@ enum LyricsSettings {
         #else
         false
         #endif
+    }
+
+    /// LRCLIB でも探すか（初期値はオン）
+    static var isLRCLIBEnabled: Bool {
+        UserDefaults.standard.object(forKey: lrclibKey) as? Bool ?? true
     }
 
     /// LRCLIB で見つからない曲をプチリリでも探すか（非公式。開発用の設定で切り替える。初期値はオン）
@@ -138,7 +162,8 @@ actor LyricsService {
             if case .ttml(let ttml) = result { return Self.parseTTML(ttml) }
             return nil
         } : nil
-        let lrclibTask = Task { await self.search(track) }
+        // LRCLIB を使わない設定なら、見つからなかったことにする（`.some(nil)`）
+        let lrclibTask = Task { LyricsSettings.isLRCLIBEnabled ? await self.search(track) : .some(nil) }
         // 見つからない曲と、行ごとの時刻しかない曲は、文字ごとの時刻が分かるプチリリでも探す（見つかればそちらを使う）
         let session = session
         let petitTask: Task<[LyricLine]??, Never>? = LyricsSettings.isPetitLyricsEnabled
@@ -300,20 +325,42 @@ actor LyricsService {
             }
         }
         items = withGaps
-        var result: [(ms: Int, text: String, words: [LyricWord])] = []
+        var result: [(ms: Int, text: String, words: [LyricWord], endMs: Int?)] = []
         for (index, item) in items.enumerated() {
             if item.text.isEmpty {
                 let next = items[(index + 1)...].first { !$0.text.isEmpty }?.ms ?? Int.max
                 guard next - item.ms >= minimumInterludeMs, result.last?.text.isEmpty != true else { continue }
             }
-            result.append((item.ms, item.text, item.words))
+            result.append((item.ms, item.text, item.words, item.text.isEmpty ? nil : item.endMs))
         }
-        let lines = result.enumerated().map { LyricLine(id: $0, ms: $1.ms, text: $1.text, words: $1.words) }
+        let lines = result.enumerated().map { index, item in
+            var line = LyricLine(id: index, ms: item.ms, text: item.text, words: item.words, endMs: item.endMs)
+            // 括弧の中は、後ろで重ねて歌う声として本文の下に小さく出す（ミュージックアプリと同じ）
+            if let split = LyricTiming.splitBackground(text: item.text, words: item.words) {
+                line = LyricLine(id: index, ms: item.ms, text: split.text, words: split.words, endMs: item.endMs)
+                line.background = split.background
+                line.backgroundWords = split.backgroundWords
+            }
+            return line
+        }
         return lines.map { line in
             var line = line
             line.spans = spans(for: line, in: lines)
+            if !line.words.isEmpty, let mapped = LyricTiming.syllables(text: line.text, words: line.words) {
+                line.syllables = mapped.syllables
+            }
+            if !line.background.isEmpty { line.backgroundSpans = backgroundSpans(for: line, in: lines) }
             return line
         }
+    }
+
+    /// 後ろで重ねて歌う声の文字ごとの塗りの時刻。単語の時刻が分かればそれに合わせ、分からなければ
+    /// 声の歌い始め（分からなければ行の始まり）から行の終わりまでを、読みの長さに合わせて割り振る
+    static func backgroundSpans(for line: LyricLine, in lines: [LyricLine]) -> [LyricTiming.Span] {
+        if let exact = LyricTiming.spans(text: line.background, words: line.backgroundWords) { return exact }
+        let start = line.backgroundWords.first?.startMs ?? line.ms
+        let end = line.endMs ?? LyricSweep.deadline(line, in: lines)
+        return LyricTiming.estimatedSpans(text: line.background, startMs: start, deadlineMs: max(end, start + 1))
     }
 
     /// 文字ごとの塗りの時刻。単語の時刻が分かればそれに合わせ（次の行に追い越されるときは、間に合うよう縮める）、
@@ -336,28 +383,41 @@ actor LyricsService {
         return spans
     }
 
-    /// Apple Music の歌詞（TTML）を読む。音節ごとの時刻があれば、それで塗る。
-    /// 後ろで重ねて歌う声と、デュエットの2人目の行も読む
+    /// Apple Music の歌詞（TTML）を読む（`TTMLLyrics`）。音節ごとの時刻があれば、それで塗る。
+    /// 行ごとの時刻しかない歌詞は、ミュージックアプリと同じく行全体を一度に明るくする。
+    /// 後ろで重ねて歌う声・デュエットの2人目の行・訳・読みも読む。時刻のない歌詞は nil（ほかの所で時刻付きを探す）
     static func parseTTML(_ ttml: String) -> [LyricLine]? {
-        guard let source = TTMLLyrics.parse(ttml),
-              var lines = timeline(source.map { ($0.startMs, $0.text, $0.words, $0.endMs) }) else { return nil }
-        // いちばん多く歌う人を1人目とする（v1000 は全員で歌う行）
-        let agents = source.compactMap(\.agent).filter { $0 != "v1000" }
+        guard let document = TTMLLyrics.parseDocument(ttml), !document.lines.isEmpty else { return nil }
+        let source = document.lines
+        guard var lines = timeline(source.map { ($0.startMs, $0.text, $0.words, $0.endMs) }) else { return nil }
+        // いちばん多く歌う人を1人目とする（全員で歌う人は数えない）
+        let agents = source.compactMap(\.agent).filter { !document.isGroup($0) }
         let primary = Dictionary(grouping: agents, by: { $0 }).max { $0.value.count < $1.value.count }?.key
         var used = Set<Int>()
         for index in lines.indices where !lines[index].isInterlude {
-            guard let match = source.indices.first(where: {
-                !used.contains($0) && source[$0].startMs == lines[index].ms && source[$0].text == lines[index].text
-            }) else { continue }
+            // 括弧の中を分けたあとの本文は TTML の本文と違うことがあるので、始まりの時刻で結ぶ
+            guard let match = source.indices.first(where: { !used.contains($0) && source[$0].startMs == lines[index].ms })
+            else { continue }
             used.insert(match)
             let item = source[match]
-            if let agent = item.agent, let primary, agent != primary, agent != "v1000" { lines[index].isSecondVoice = true }
-            guard !item.background.isEmpty else { continue }
-            lines[index].background = item.background
-            let start = item.backgroundWords.first?.startMs ?? lines[index].ms
-            lines[index].backgroundSpans = LyricTiming.spans(text: item.background, words: item.backgroundWords)
-                ?? LyricTiming.estimatedSpans(text: item.background, startMs: start,
-                                              deadlineMs: max(item.endMs ?? LyricSweep.deadline(lines[index], in: lines), start + 1))
+            if let agent = item.agent, let primary, agent != primary, !document.isGroup(agent) {
+                lines[index].isSecondVoice = true
+            }
+            lines[index].highlightsWholeLine = item.words.isEmpty
+            // Apple Music の音節の時刻はそのまま使う（デュエットでは次の行と重なって歌うので、次の行の前に縮めない）
+            if !item.words.isEmpty, let exact = LyricTiming.spans(text: lines[index].text, words: item.words) {
+                lines[index].spans = exact
+            }
+            lines[index].translation = item.translation?.text
+            lines[index].transliteration = item.transliteration?.text
+            // TTML に後ろの声（x-bg）があれば、そちらを使う（なければ、本文の括弧の中から分けたもの）
+            if !item.background.isEmpty {
+                lines[index].background = item.background
+                lines[index].backgroundWords = item.backgroundWords
+            }
+            if !lines[index].background.isEmpty {
+                lines[index].backgroundSpans = backgroundSpans(for: lines[index], in: lines)
+            }
         }
         return lines
     }
@@ -365,7 +425,7 @@ actor LyricsService {
     // MARK: - 端末に残す
 
     /// 残し方を変えたら上げる（古い形のものは読まない）
-    private static let diskVersion = 1
+    private static let diskVersion = 3
     /// 見つからなかった曲を覚えておく長さ（あとで歌詞が足されることもある）
     private static let notFoundLifetime: TimeInterval = 3 * 24 * 3600
 

@@ -35,6 +35,11 @@ targets:
         CURRENT_PROJECT_VERSION: "1"
         # アプリアイコン（仮。足跡の形の音符）。1024px の1枚から各サイズを作る
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    # SharePlay（一緒に聴く）
+    entitlements:
+      path: SoundWalk/SoundWalk.entitlements
+      properties:
+        com.apple.developer.group-session: true
     info:
       path: SoundWalk/Info.plist
       properties:

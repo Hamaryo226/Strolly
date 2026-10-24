@@ -28,6 +28,8 @@ struct MusicAlbum: Sendable, Equatable {
     let tracks: [Track]
     /// ミュージックでアルバムを開くリンク
     var webURL: URL? = nil
+    /// 対応している音の形式の印（Dolby Atmos・ロスレスなど）
+    var audioBadges: [AudioBadge] = []
 
     var year: String? { releaseDate.map { String($0.prefix(4)) } }
     var hasManyDiscs: Bool { Set(tracks.map(\.disc)).count > 1 }

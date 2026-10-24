@@ -1,0 +1,120 @@
+import Foundation
+import MusicKit
+import SoundWalkCore
+
+/// 曲のクレジット（「クレジットを表示」）
+struct SongCredits: Identifiable {
+    let id: String
+    let title: String
+    let artist: String
+    let album: String?
+    let composer: String?
+    let work: String?
+    let genres: [String]
+    let releaseDate: Date?
+    let isrc: String?
+    let durationMs: Int?
+}
+
+/// ライブラリのプレイリスト（「プレイリストに追加」の行き先）
+struct LibraryPlaylistRef: Identifiable, Hashable {
+    let id: String
+    let name: String
+}
+
+/// 曲の「…」のメニューの操作（ミュージックアプリと同じ: 追加・お気に入り・共有・プレイリストに追加・次に再生・あとに再生・
+/// ステーションを作成・クレジットを表示）
+extension AppleMusicCatalog {
+    /// 曲をライブラリに追加する
+    func addSongToLibrary(id: String) async throws {
+        try await MusicLibrary.shared.add(song(id: id))
+    }
+
+    /// お気に入りの曲（ids のうち）。Apple Music API の評価（1 がお気に入り。iOS 17.1 からはお気に入りの星と同じ）
+    func favoriteSongs(ids: [String]) async -> Set<String> {
+        let catalogIDs = ids.filter { MusicLinks.isCatalogID($0) }
+        guard Self.isAuthorized, !catalogIDs.isEmpty,
+              let url = URL(string: "https://api.music.apple.com/v1/me/ratings/songs?ids=\(catalogIDs.joined(separator: ","))"),
+              let response = try? await MusicDataRequest(urlRequest: URLRequest(url: url)).response(),
+              let json = try? JSONSerialization.jsonObject(with: response.data) as? [String: Any],
+              let data = json["data"] as? [[String: Any]] else { return [] }
+        return Set(data.compactMap { item in
+            let value = (item["attributes"] as? [String: Any])?["value"] as? Int
+            return value == 1 ? item["id"] as? String : nil
+        })
+    }
+
+    /// 曲をお気に入りにする・外す
+    func setFavorite(songID: String, _ favorite: Bool) async throws {
+        guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
+        guard MusicLinks.isCatalogID(songID),
+              let url = URL(string: "https://api.music.apple.com/v1/me/ratings/songs/\(songID)") else {
+            throw AppleMusicError.notInCatalog
+        }
+        var request = URLRequest(url: url)
+        if favorite {
+            request.httpMethod = "PUT"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: ["type": "rating", "attributes": ["value": 1]])
+        } else {
+            request.httpMethod = "DELETE"
+        }
+        _ = try await MusicDataRequest(urlRequest: request).response()
+    }
+
+    /// 曲を足せるライブラリのプレイリスト（自分で作ったもの）
+    func editableLibraryPlaylists() async -> [LibraryPlaylistRef] {
+        guard Self.isAuthorized else { return [] }
+        var request = MusicLibraryRequest<Playlist>()
+        request.limit = 100
+        guard let items = try? await request.response().items else { return [] }
+        return items.filter { $0.curatorName == nil || $0.kind == .userShared }
+            .map { LibraryPlaylistRef(id: $0.id.rawValue, name: $0.name) }
+    }
+
+    /// 曲をライブラリのプレイリストに足す
+    func addSong(id: String, toPlaylist playlistID: String) async throws {
+        var request = MusicLibraryRequest<Playlist>()
+        request.filter(matching: \.id, equalTo: MusicItemID(playlistID))
+        guard let playlist = try await request.response().items.first else { throw AppleMusicError.notInCatalog }
+        _ = try await MusicLibrary.shared.add(song(id: id), to: playlist)
+    }
+
+    /// 曲を「次に再生」（next）か「あとに再生」に入れる（何も鳴っていなければ、その曲を鳴らす）
+    func enqueue(songID: String, next: Bool) async throws {
+        let player = ApplicationMusicPlayer.shared
+        let position: ApplicationMusicPlayer.Queue.EntryInsertionPosition = next ? .afterCurrentEntry : .tail
+        // ライブラリだけの曲（プレイリストの中）は、読んだプレイリストの曲を使う
+        if !MusicLinks.isCatalogID(songID), let track = loadedPlaylistTrack(id: songID) {
+            if player.queue.currentEntry == nil {
+                try await playInApp(ApplicationMusicPlayer.Queue(for: [track]), shuffle: nil)
+            } else {
+                try await player.queue.insert(track, position: position)
+            }
+            return
+        }
+        let song = try await song(id: songID)
+        if player.queue.currentEntry == nil {
+            try await playInApp(ApplicationMusicPlayer.Queue(for: [song]), shuffle: nil)
+        } else {
+            try await player.queue.insert(song, position: position)
+        }
+    }
+
+    /// 曲から作ったステーションを鳴らす
+    func playStation(forSong songID: String) async throws {
+        guard let station = try await song(id: songID).with([.station]).station else {
+            throw AppleMusicError.notInCatalog
+        }
+        try await playInApp(ApplicationMusicPlayer.Queue(for: [station]), shuffle: nil)
+    }
+
+    /// 曲のクレジット
+    func credits(songID: String) async throws -> SongCredits {
+        let song = try await song(id: songID)
+        return SongCredits(id: songID, title: song.title, artist: song.artistName, album: song.albumTitle,
+                           composer: song.composerName, work: song.workName, genres: song.genreNames.filter { $0 != "ミュージック" },
+                           releaseDate: song.releaseDate, isrc: song.isrc,
+                           durationMs: song.duration.map { Int($0 * 1000) })
+    }
+}

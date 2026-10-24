@@ -1,6 +1,5 @@
 import AVFoundation
 import Foundation
-import MediaPlayer
 import MusicKit
 import SoundWalkCore
 import UIKit
@@ -49,14 +48,13 @@ enum AppleMusicError: LocalizedError {
     }
 }
 
-/// Apple Music のカタログ（MusicKit）と、iPhone の「ミュージック」アプリの再生の操作。
+/// Apple Music のカタログ（MusicKit）と、アプリの中のプレイヤーの操作。
 ///
 /// - 曲・アルバム・アーティストのページの中身は MusicKit のカタログから読む。
 ///   カタログを読むには、App ID の App Services で MusicKit を有効にしておく必要がある
 /// - アプリから曲を再生するときは、アプリの中のプレイヤー（`ApplicationMusicPlayer`）で鳴らす
-///   （Apple Music のメンバーシップが要る。ミュージックアプリの再生とは別で、「次に再生」の一覧も読める）
-/// - ミュージックアプリで鳴っている曲（`MPMusicPlayerController.systemMusicPlayer`）も、これまでどおり読んで操作する。
-///   どちらを読むかは、最後に鳴り始めた方（`isPlayingInApp`）
+///   （Apple Music のメンバーシップが要る。「次に再生」の一覧も読める）
+/// - ミュージックアプリの再生とは切り離す。ミュージックアプリで鳴っている曲は読まず、操作もしない
 @MainActor
 final class AppleMusicCatalog {
     static let shared = AppleMusicCatalog()
@@ -65,10 +63,12 @@ final class AppleMusicCatalog {
     private(set) var songs: [String: Song] = [:]
     private var albums: [String: MusicAlbum] = [:]
     private var artistPages: [String: ArtistPageContent] = [:]
-    private var player: MPMusicPlayerController { .systemMusicPlayer }
+    /// 読んでいる途中のアルバム・アーティストのページ（先読みと、開いたときの読み込みを1回にまとめる）
+    private var albumTasks: [String: Task<MusicAlbum, Error>] = [:]
+    private var artistTasks: [String: Task<ArtistPageContent, Error>] = [:]
+    /// 曲の入っているアルバムの ID
+    private var albumIDOfTrack: [String: String] = [:]
     private var appPlayer: ApplicationMusicPlayer { .shared }
-    /// 今の曲がアプリの中のプレイヤーで鳴っているか（false ならミュージックアプリの再生を読む・操作する）
-    private(set) var isPlayingInApp = false
     /// Apple Music のメンバーシップ（設定の画面に出す。読めるまでは nil）
     private(set) var subscription: MusicSubscription?
     /// ミュージックのタブで読んだプレイリスト・ステーション（`AppleMusicHome.swift`。開く・再生するときに使う）
@@ -82,54 +82,21 @@ final class AppleMusicCatalog {
 
     // MARK: - 鳴っている曲
 
-    /// 今鳴っている曲の再生状態。アプリの中のプレイヤーとミュージックアプリのうち、最後に鳴り始めた方を読む
+    /// アプリの中のプレイヤーで鳴っている曲の再生状態
     func snapshot() async -> PlaybackSnapshot {
         let observedAt = Date()
-        let appPlaying = appPlayer.state.playbackStatus == .playing
-        if appPlaying {
-            isPlayingInApp = true
-        } else if player.playbackState == .playing {
-            isPlayingInApp = false
-        }
-        if isPlayingInApp {
-            guard let entry = appPlayer.queue.currentEntry, case .song(let song)? = entry.item else {
-                return PlaybackSnapshot(observedAt: observedAt, content: nil)
-            }
-            let track = await inAppTrackInfo(song)
-            let position = appPlayer.playbackTime
-            return PlaybackSnapshot(observedAt: observedAt, content: .track(track),
-                                    progressMs: position.isFinite ? max(0, Int(position * 1000)) : 0,
-                                    isPlaying: appPlaying)
-        }
-        guard let item = player.nowPlayingItem else {
+        guard let entry = appPlayer.queue.currentEntry, case .song(let song)? = entry.item else {
+            // ライブラジオ（Apple Music 1 など）は曲ではないので記録しない。再生中のバーにだけ出す
+            LiveRadioState.shared.update(entry: appPlayer.queue.currentEntry,
+                                         isPlaying: appPlayer.state.playbackStatus == .playing)
             return PlaybackSnapshot(observedAt: observedAt, content: nil)
         }
-        let track = await trackInfo(for: item)
-        let state = player.playbackState
-        let position = player.currentPlaybackTime
+        LiveRadioState.shared.update(entry: nil, isPlaying: false)
+        let track = await inAppTrackInfo(song)
+        let position = appPlayer.playbackTime
         return PlaybackSnapshot(observedAt: observedAt, content: .track(track),
                                 progressMs: position.isFinite ? max(0, Int(position * 1000)) : 0,
-                                isPlaying: state == .playing || state == .seekingForward || state == .seekingBackward)
-    }
-
-    /// ミュージックアプリで鳴っている曲の情報。ジャケットはカタログの画像の URL（読めなければ書き出した画像）
-    func trackInfo(for item: MPMediaItem) async -> TrackInfo {
-        let storeID = item.playbackStoreID
-        let isCatalog = !storeID.isEmpty && storeID != "0" && storeID.allSatisfy(\.isNumber)
-        let id = isCatalog ? storeID : "library-\(item.persistentID)"
-        if let known = tracks[id] { return known }
-        var track = TrackInfo(id: id, title: item.title ?? "", artist: item.artist ?? "",
-                              album: item.albumTitle,
-                              durationMs: Int((item.playbackDuration.isFinite ? item.playbackDuration : 0) * 1000),
-                              artworkURL: nil, source: .appleMusic)
-        // カタログのジャケット（長く待たない。間に合わなければ、ミュージックアプリの画像を書き出して使う）
-        if isCatalog, let song = try? await withTimeout(seconds: 2, { try await self.song(id: storeID) }) {
-            track.artworkURL = song.artwork?.url(width: 600, height: 600)
-            if track.durationMs == 0, let duration = song.duration { track.durationMs = Int(duration * 1000) }
-        }
-        if track.artworkURL == nil { track.artworkURL = Self.exportArtwork(item.artwork, id: id) }
-        tracks[id] = track
-        return track
+                                isPlaying: appPlayer.state.playbackStatus == .playing)
     }
 
     /// アプリの中で鳴っている曲の情報。並びの中の曲のジャケットは musicKit:// の URL（MusicKit の部品でしか描けない）
@@ -166,24 +133,15 @@ final class AppleMusicCatalog {
         url?.scheme == "https" || url?.scheme == "http"
     }
 
-    /// ミュージックアプリの画像を書き出して、その場所（キャッシュの中）。画像がなければ nil
-    private static func exportArtwork(_ artwork: MPMediaItemArtwork?, id: String) -> URL? {
-        guard let artwork, let image = artwork.image(at: CGSize(width: 600, height: 600)),
-              let data = image.jpegData(compressionQuality: 0.85),
-              let folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
-                .appendingPathComponent("Artwork", isDirectory: true) else { return nil }
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let url = folder.appendingPathComponent("\(id).jpg")
-        guard (try? data.write(to: url)) != nil else { return nil }
-        return url
-    }
-
     // MARK: - カタログ
 
+    /// 曲を読む。アルバムとアーティストも同じ問い合わせで読んでおく（アルバム・アーティストのページへ移るとき、
+    /// 曲から読み直さなくてよいように）
     func song(id: String) async throws -> Song {
         guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
         if let cached = songs[id] { return cached }
-        let request = MusicCatalogResourceRequest<Song>(matching: \.id, equalTo: MusicItemID(id))
+        var request = MusicCatalogResourceRequest<Song>(matching: \.id, equalTo: MusicItemID(id))
+        request.properties = [.albums, .artists]
         guard let song = try await request.response().items.first else { throw AppleMusicError.notInCatalog }
         songs[id] = song
         return song
@@ -191,18 +149,34 @@ final class AppleMusicCatalog {
 
     /// 曲の入っているアルバムのページの中身
     func album(forTrack trackID: String) async throws -> MusicAlbum {
-        let song = try await song(id: trackID).with([.albums])
+        if let albumID = albumIDOfTrack[trackID] { return try await album(id: albumID) }
+        var song = try await song(id: trackID)
+        // チャートなどから覚えた曲は、アルバムを読んでいない
+        if song.albums == nil { song = try await song.with([.albums]) }
         guard let album = song.albums?.first else { throw AppleMusicError.notInCatalog }
+        albumIDOfTrack[trackID] = album.id.rawValue
         return try await self.album(id: album.id.rawValue)
     }
 
-    /// アルバムのページの中身
+    /// アルバムのページの中身。読んでいる途中なら（先読みしていた）、それを待つ
     func album(id: String) async throws -> MusicAlbum {
         guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
         if let cached = albums[id] { return cached }
-        let request = MusicCatalogResourceRequest<Album>(matching: \.id, equalTo: MusicItemID(id))
-        guard let found = try await request.response().items.first else { throw AppleMusicError.notInCatalog }
-        let album = try await found.with([.tracks, .artists])
+        if let running = albumTasks[id] { return try await running.value }
+        let task = Task { try await self.fetchAlbum(id: id) }
+        albumTasks[id] = task
+        defer { albumTasks[id] = nil }
+        let result = try await task.value
+        albums[id] = result
+        return result
+    }
+
+    /// アルバムを、曲とアーティストも含めて1回の問い合わせで読む
+    private func fetchAlbum(id: String) async throws -> MusicAlbum {
+        var request = MusicCatalogResourceRequest<Album>(matching: \.id, equalTo: MusicItemID(id))
+        request.properties = [.tracks, .artists, .audioVariants]
+        guard var album = try await request.response().items.first else { throw AppleMusicError.notInCatalog }
+        if album.tracks == nil { album = try await album.with([.tracks, .artists]) }
         let artists = (album.artists ?? []).map { ArtistRef(id: $0.id.rawValue, name: $0.name) }
         let items = (album.tracks ?? []).map { track in
             MusicAlbum.Track(id: track.id.rawValue, title: track.title, artist: track.artistName,
@@ -214,24 +188,60 @@ final class AppleMusicCatalog {
                                   artists: artists, kind: Self.kind(of: album),
                                   releaseDate: album.releaseDate.map(Self.dateString),
                                   artworkURL: album.artwork?.url(width: 1000, height: 1000), tracks: items,
-                                  webURL: album.url)
-        albums[id] = result
+                                  webURL: album.url, audioBadges: AudioBadge.badges(for: album.audioVariants))
         return result
     }
 
     /// 曲のアーティスト（名前と ID。共演なら複数）
     func artists(ofTrack trackID: String) async -> [ArtistRef] {
-        guard let song = try? await song(id: trackID).with([.artists]) else { return [] }
+        guard var song = try? await song(id: trackID) else { return [] }
+        if song.artists == nil, let detailed = try? await song.with([.artists]) { song = detailed }
         return (song.artists ?? []).map { ArtistRef(id: $0.id.rawValue, name: $0.name) }
     }
 
-    /// アーティストのページの中身（写真・人気の曲・作品）
+    /// アーティストのページの中身（写真・人気の曲・作品）。読んでいる途中なら（先読みしていた）、それを待つ
     func artistPage(id: String) async throws -> ArtistPageContent {
         guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
         if let cached = artistPages[id] { return cached }
-        let request = MusicCatalogResourceRequest<Artist>(matching: \.id, equalTo: MusicItemID(id))
-        guard let found = try await request.response().items.first else { throw AppleMusicError.notInCatalog }
-        let artist = try await found.with([.topSongs, .albums])
+        if let running = artistTasks[id] { return try await running.value }
+        let task = Task { try await self.fetchArtistPage(id: id) }
+        artistTasks[id] = task
+        defer { artistTasks[id] = nil }
+        let page = try await task.value
+        artistPages[id] = page
+        return page
+    }
+
+    // MARK: - 先読み（ページを開く前に読んでおく。開いたときは覚えたものをすぐ出す）
+
+    /// 曲のアルバムのページを先に読んでおく
+    func prefetchAlbum(forTrack trackID: String) {
+        guard Self.isAuthorized, MusicLinks.isCatalogID(trackID) else { return }
+        Task(priority: .utility) { _ = try? await album(forTrack: trackID) }
+    }
+
+    /// アルバムのページを先に読んでおく
+    func prefetchAlbums(_ ids: [String]) {
+        guard Self.isAuthorized else { return }
+        for id in ids where MusicLinks.isCatalogID(id) && albums[id] == nil && albumTasks[id] == nil {
+            Task(priority: .utility) { _ = try? await album(id: id) }
+        }
+    }
+
+    /// アーティストのページを先に読んでおく
+    func prefetchArtists(_ ids: [String]) {
+        guard Self.isAuthorized else { return }
+        for id in ids where MusicLinks.isCatalogID(id) && artistPages[id] == nil && artistTasks[id] == nil {
+            Task(priority: .utility) { _ = try? await artistPage(id: id) }
+        }
+    }
+
+    /// アーティストを、人気の曲と作品も含めて1回の問い合わせで読む
+    private func fetchArtistPage(id: String) async throws -> ArtistPageContent {
+        var request = MusicCatalogResourceRequest<Artist>(matching: \.id, equalTo: MusicItemID(id))
+        request.properties = [.topSongs, .albums]
+        guard var artist = try await request.response().items.first else { throw AppleMusicError.notInCatalog }
+        if artist.albums == nil { artist = try await artist.with([.topSongs, .albums]) }
         let topTracks = artist.topSongs.map { songs in
             songs.map { song in
                 TopTrack(track: Self.trackInfo(song), year: song.releaseDate.map { Self.dateString($0).prefix(4) }.map(String.init))
@@ -245,10 +255,8 @@ final class AppleMusicCatalog {
                                     totalTracks: album.trackCount)
             }
         }
-        let page = ArtistPageContent(id: id, name: artist.name, imageURL: artist.artwork?.url(width: 1500, height: 1500),
-                                     topTracks: topTracks, albums: albums)
-        artistPages[id] = page
-        return page
+        return ArtistPageContent(id: id, name: artist.name, imageURL: artist.artwork?.url(width: 1500, height: 1500),
+                                 topTracks: topTracks, albums: albums)
     }
 
     // MARK: - 歌詞・短い映像（Apple Music API を MusicKit の MusicDataRequest で直に読む）
@@ -280,34 +288,43 @@ final class AppleMusicCatalog {
             return .none
         }
         guard let storefront = try? await MusicDataRequest.currentCountryCode else { return .unavailable }
+        // 訳・読みの付いた版（ttmlLocalizations）を、アプリの言語で頼む。断られたら付けずに読み直す
+        let language = Locale.preferredLanguages.first.map { Locale(identifier: $0).language.languageCode?.identifier ?? $0 } ?? "ja"
+        let localized = "?l%5Blyrics%5D=\(language)&extend=ttmlLocalizations"
         for kind in ["syllable-lyrics", "lyrics"] {
-            guard let url = URL(string: "https://api.music.apple.com/v1/catalog/\(storefront)/songs/\(trackID)/\(kind)") else { continue }
-            do {
-                let response = try await MusicDataRequest(urlRequest: URLRequest(url: url)).response()
-                if let ttml = Self.ttml(in: response.data) {
-                    lastLyricsStatus = "読めました（\(kind)・\(song.title)）"
-                    return .ttml(ttml)
-                }
-            } catch let error as MusicDataRequest.Error {
-                lastLyricsStatus = "\(kind): \(error.status) \(error.code)"
-                if error.status == 401 || error.status == 403 {
-                    lyricsDenied = true
+            for query in [localized, ""] {
+                guard let url = URL(string: "https://api.music.apple.com/v1/catalog/\(storefront)/songs/\(trackID)/\(kind)\(query)") else { continue }
+                do {
+                    let response = try await MusicDataRequest(urlRequest: URLRequest(url: url)).response()
+                    if let ttml = Self.ttml(in: response.data) {
+                        lastLyricsStatus = "読めました（\(kind)\(query.isEmpty ? "" : "・訳付き")・\(song.title)）"
+                        return .ttml(ttml)
+                    }
+                    break
+                } catch let error as MusicDataRequest.Error {
+                    lastLyricsStatus = "\(kind): \(error.status) \(error.code)"
+                    if error.status == 401 || error.status == 403 {
+                        lyricsDenied = true
+                        return .unavailable
+                    }
+                    // 訳付きの頼み方を断られた（400）ときだけ、付けずに読み直す
+                    if error.status != 400 { break }
+                } catch {
+                    lastLyricsStatus = "\(kind): \(error.localizedDescription)"
                     return .unavailable
                 }
-            } catch {
-                lastLyricsStatus = "\(kind): \(error.localizedDescription)"
-                return .unavailable
             }
         }
         return .unavailable
     }
 
-    /// 歌詞の応答の中の TTML（data[0].attributes.ttml。訳付きの版は ttmlLocalizations）
+    /// 歌詞の応答の中の TTML（data[0].attributes。訳・読みの付いた ttmlLocalizations を先に、なければ ttml）
     private static func ttml(in data: Data) -> String? {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let first = (json["data"] as? [[String: Any]])?.first,
               let attributes = first["attributes"] as? [String: Any] else { return nil }
-        return (attributes["ttml"] as? String) ?? (attributes["ttmlLocalizations"] as? String)
+        let localized = (attributes["ttmlLocalizations"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        return localized ?? (attributes["ttml"] as? String)
     }
 
     /// アーティストのページの上で流す短い映像（ミュージックアプリと同じもの。HLS の URL）。なければ nil
@@ -373,21 +390,17 @@ final class AppleMusicCatalog {
             return last.ms + (last.playing ? Int(now.timeIntervalSince(last.at) * 1000) : 0)
         }
         let id: String?
-        let seconds: TimeInterval
-        let playing: Bool
-        if isPlayingInApp {
-            if case .song(let song)? = appPlayer.queue.currentEntry?.item { id = song.id.rawValue } else { id = nil }
-            seconds = appPlayer.playbackTime
-            playing = appPlayer.state.playbackStatus == .playing
-        } else {
-            let item = player.nowPlayingItem
-            id = item.map { $0.playbackStoreID.isEmpty || $0.playbackStoreID == "0" ? "library-\($0.persistentID)" : $0.playbackStoreID }
-            seconds = player.currentPlaybackTime
-            playing = player.playbackState == .playing
-        }
+        if case .song(let song)? = appPlayer.queue.currentEntry?.item { id = song.id.rawValue } else { id = nil }
+        let seconds = appPlayer.playbackTime
+        let playing = appPlayer.state.playbackStatus == .playing
         guard let id, seconds.isFinite else { livePosition = nil; return nil }
         livePosition = (id, max(0, Int(seconds * 1000)), now, playing)
         return id == trackID ? livePosition?.ms : nil
+    }
+
+    /// 今鳴っている音の形式の印（Dolby Atmos・ロスレスなど。ふつうのステレオなら nil）
+    var playingAudioBadge: AudioBadge? {
+        appPlayer.state.audioVariant.flatMap(AudioBadge.init)
     }
 
     /// 音が実際に聞こえるまでの遅れ（ミリ秒。Bluetooth のイヤホンなどで長くなる）
@@ -405,16 +418,6 @@ final class AppleMusicCatalog {
     // MARK: - 再生の操作
 
     func send(_ command: PlayerCommand) async throws {
-        guard isPlayingInApp else {
-            switch command {
-            case .next: player.skipToNextItem()
-            case .previous: player.skipToPreviousItem()
-            case .play: player.play()
-            case .pause: player.pause()
-            case .seek(let ms): player.currentPlaybackTime = Double(max(ms, 0)) / 1000
-            }
-            return
-        }
         switch command {
         case .next: try await appPlayer.skipToNextEntry()
         case .previous: try await appPlayer.skipToPreviousEntry()
@@ -445,7 +448,6 @@ final class AppleMusicCatalog {
         if let shuffle { appPlayer.state.shuffleMode = shuffle ? .songs : .off }
         try await appPlayer.prepareToPlay()
         try await appPlayer.play()
-        isPlayingInApp = true
     }
 
     /// 読んだ曲を覚えておく（あとで再生するとき読み直さない）
@@ -470,9 +472,8 @@ final class AppleMusicCatalog {
         return songs.filter { ids.contains($0.key) }
     }
 
-    /// アプリの中で再生しているときの「次に再生」の曲（ミュージックアプリの再生なら nil。読む仕組みがない）
-    func upNext() -> [TrackInfo]? {
-        guard isPlayingInApp else { return nil }
+    /// 「次に再生」の曲
+    func upNext() -> [TrackInfo] {
         let entries = Array(appPlayer.queue.entries)
         guard let current = appPlayer.queue.currentEntry,
               let index = entries.firstIndex(where: { $0.id == current.id }) else { return [] }
@@ -482,9 +483,8 @@ final class AppleMusicCatalog {
         }
     }
 
-    /// 「次に再生」の index 番目の曲へ送る（アプリの中で再生しているときだけ）
+    /// 「次に再生」の index 番目の曲へ送る
     func playQueueItem(at index: Int) async throws {
-        guard isPlayingInApp else { throw AppleMusicError.unsupported }
         for _ in 0...index { try await appPlayer.skipToNextEntry() }
     }
 
@@ -508,6 +508,99 @@ final class AppleMusicCatalog {
     /// いま音が出ている機器の名前（AirPlay のアイコンの下に出す）
     func outputDeviceName() -> String? {
         AVAudioSession.sharedInstance().currentRoute.outputs.first?.portName
+    }
+}
+
+/// アプリの中のプレイヤーで鳴らしている、曲ではないもの（Apple Music 1 などのライブラジオ）。
+/// 曲ではないので再生の記録には入れず、再生中のバーに番組の名前を出して、一時停止・再開だけできるようにする
+@MainActor
+@Observable
+final class LiveRadioState {
+    static let shared = LiveRadioState()
+
+    struct Info: Equatable {
+        let title: String
+        let subtitle: String?
+        let artworkURL: URL?
+    }
+
+    private(set) var info: Info?
+    private(set) var isPlaying = false
+
+    func update(entry: ApplicationMusicPlayer.Queue.Entry?, isPlaying: Bool) {
+        let next = entry.map { Info(title: $0.title, subtitle: $0.subtitle,
+                                    artworkURL: $0.artwork?.url(width: 120, height: 120)) }
+        if next != info { info = next }
+        if isPlaying != self.isPlaying { self.isPlaying = isPlaying }
+    }
+
+    func togglePlayback() {
+        let player = ApplicationMusicPlayer.shared
+        if player.state.playbackStatus == .playing {
+            player.pause()
+            isPlaying = false
+        } else {
+            Task { try? await player.play() }
+            isPlaying = true
+        }
+    }
+}
+
+/// このアプリ自身の音声の設定（アプリの中の Apple Music のプレイヤーとは別。このアプリ自身は音を出さない）。
+///
+/// 音量の表示・アーティストの映像のために音声を有効にするので、次の2つを両方守る設定にする:
+/// - ほかと一緒に鳴らす（`.mixWithOthers`）: 一緒に鳴らさない設定で有効にすると、アプリの中のプレイヤーもほかのアプリの再生も止まる
+/// - 「再生」の種類（`.playback`）: 以前は「周りの音」（`.ambient`）にしていたが、これは裏で鳴らせない種類で、
+///   裏で再生している間に低電力モードへ切り替えると、iOS がアプリの音を見直したときにアプリの中のプレイヤーまで止まっていた
+/// 音の仕組みがやり直されたとき・割り込みが終わったときも設定し直し、鳴っていた曲を続ける
+@MainActor
+enum PlaybackAudioSession {
+    private static var observers: [NSObjectProtocol] = []
+
+    /// 起動したときに呼ぶ
+    static func start() {
+        guard observers.isEmpty else { return }
+        configure()
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification,
+                                            object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated {
+                AppEventLog.record("audio", "reset")
+                configure(force: true)
+                resumeIfStopped()
+            }
+        })
+        observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification,
+                                            object: nil, queue: .main) { note in
+            let type = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt)
+                .flatMap(AVAudioSession.InterruptionType.init(rawValue:))
+            MainActor.assumeIsolated {
+                AppEventLog.record("audio", type == .began ? "interrupted" : "interruptionEnded")
+                if type == .ended { configure() }
+            }
+        })
+        // 低電力モードに切り替わったとき（裏にいても届く）。設定がそのままか確かめる
+        observers.append(center.addObserver(forName: .NSProcessInfoPowerStateDidChange,
+                                            object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated {
+                AppEventLog.record("lowPower", ProcessInfo.processInfo.isLowPowerModeEnabled ? "on" : "off")
+                configure()
+            }
+        })
+    }
+
+    /// 音声を有効にする前に呼ぶ（再生の種類で、ほかと一緒に鳴らす）
+    static func configure(force: Bool = false) {
+        let session = AVAudioSession.sharedInstance()
+        guard force || session.category != .playback || !session.categoryOptions.contains(.mixWithOthers) else { return }
+        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+    }
+
+    /// 音の仕組みがやり直されると、アプリの中のプレイヤーが止まることがある。鳴らしかけていた曲を続ける
+    private static func resumeIfStopped() {
+        let player = ApplicationMusicPlayer.shared
+        guard player.queue.currentEntry != nil, player.state.playbackStatus == .interrupted else { return }
+        Task { try? await player.play() }
     }
 }
 

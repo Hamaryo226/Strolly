@@ -758,7 +758,7 @@ struct MapScreen: View {
     @MapContentBuilder
     private var trailContent: some MapContent {
         if !showAllDays && !isBrowsing {
-            ForEach(Array(coordinator.trail.enumerated()), id: \.offset) { _, line in
+            ForEach(Array(coordinator.displayTrail.enumerated()), id: \.offset) { _, line in
                 if line.count >= 2 {
                     MapPolyline(coordinates: line)
                         .stroke(.gray.opacity(0.55),
@@ -1048,10 +1048,17 @@ struct MapScreen: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
                 if coordinator.isRecording && !showsNowPlayingBar {
-                    // 再生中のバーはタブバーの上に出る（`AppTabs`）。地図には今の1行の歌詞だけ右に寄せて出す
-                    MapLyricsPill(onTap: openPlayer)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .opacity(isSheetPresented ? 0 : 1)
+                    // 再生中のバーはタブバーの上に出る（`AppTabs`）。地図には今の1行の歌詞だけ右下に浮かべる。
+                    // 高さを取らない所に重ねる（バーの高さは地図の下の余白になるので、歌詞の出入りや折り返しで
+                    // 地図と左下の Maps の表記が動かないように）。Maps の表記と重ならないよう、幅は画面の半分ほどまで
+                    Color.clear
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 0)
+                        .overlay(alignment: .bottomTrailing) {
+                            MapLyricsPill(widthFraction: 0.55, onTap: openPlayer)
+                                .opacity(isSheetPresented ? 0 : 1)
+                                .allowsHitTesting(!isSheetPresented)
+                        }
                         .padding(.horizontal, 16)
                 } else if coordinator.isRecording {
                     NowPlayingBar(nowPlaying: coordinator.nowPlaying, compactness: compactness,
@@ -1207,6 +1214,8 @@ private struct ArtworkBalloon: View {
                     .offset(x: 8, y: -8)
             }
         }
+        // 影は吹き出し全体を1枚にまとめてから付ける（部品ごとに付けると、吹き出しが多いと描くのが重い）
+        .compositingGroup()
         .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
         // 出てくるときは小さい所からふわっと（まとめ直しで入れ替わるときもカクッとしない）
         .scaleEffect(appeared ? 1 : 0.4, anchor: .bottom)
@@ -1218,23 +1227,50 @@ private struct ArtworkBalloon: View {
     }
 }
 
-/// ジャケット画像（加工せず角丸だけ付ける。ガイドライン）
+/// ジャケット画像（加工せず角丸だけ付ける。ガイドライン）。
+/// 出す大きさに縮めた画像を覚えておく所（`ArtworkCache`）から出す。覚えていればその場で出し（地図の吹き出しを
+/// まとめ直して作り直しても、読み直さずちらつかない）、なければ読んでから薄く出す
 struct Artwork: View {
     let url: URL?
     var size: CGFloat
     var placeholderTint: Color = .secondary
     /// 小さい表示は4pt、大きい表示は8pt
     var cornerRadius: CGFloat = ArtworkStyle.cornerRadius
+    @State private var image: UIImage?
+
+    init(url: URL?, size: CGFloat, placeholderTint: Color = .secondary, cornerRadius: CGFloat = ArtworkStyle.cornerRadius) {
+        self.url = url
+        self.size = size
+        self.placeholderTint = placeholderTint
+        self.cornerRadius = cornerRadius
+        _image = State(initialValue: url.flatMap { ArtworkCache.shared.cached($0, pixels: ArtworkCache.bucket(forPoints: size)) })
+    }
 
     var body: some View {
-        AsyncImage(url: url) { image in
-            image.resizable().scaledToFill()
-        } placeholder: {
-            placeholderTint.opacity(0.25)
-                .overlay(Image(systemName: "music.note").foregroundStyle(placeholderTint))
+        ZStack {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .transition(.opacity)
+            } else {
+                placeholderTint.opacity(0.25)
+                    .overlay(Image(systemName: "music.note").foregroundStyle(placeholderTint))
+            }
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+        .task(id: url) {
+            let pixels = ArtworkCache.bucket(forPoints: size)
+            guard let url else { image = nil; return }
+            if let hit = ArtworkCache.shared.cached(url, pixels: pixels) {
+                image = hit
+                return
+            }
+            let loaded = await ArtworkCache.shared.image(url, pixels: pixels)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.2)) { image = loaded }
+        }
     }
 }
 
@@ -1275,15 +1311,6 @@ private extension View {
         overlay(alignment: .top) { TopEdgeBlur().ignoresSafeArea(edges: .horizontal) }
     }
 
-    /// ツールバーの背景を出さない。iOS 27 では古い指定（toolbarBackground）が効かず、不透明な帯が出る
-    @ViewBuilder
-    func hiddenNavigationBarBackground() -> some View {
-        if #available(iOS 18.0, *) {
-            toolbarBackgroundVisibility(.hidden, for: .navigationBar)
-        } else {
-            toolbarBackground(.hidden, for: .navigationBar)
-        }
-    }
 }
 
 /// 地図のカメラの高さの入れ物（見張られないので、変えても画面を描き直さない）
@@ -1337,11 +1364,14 @@ private final class RouteCache {
         /// 地図に描く線（座標の変換済み）
         let lines: [[CLLocationCoordinate2D]]
         let hasMovement: Bool
+        /// 線の点を省くときの誤差（メートル）。地図を近づけても分からない程度
+        static let simplifyMeters: Double = 1.5
 
         init(version: Date?, route: PlayRoute?) {
             self.version = version
             self.route = route
-            lines = route?.polylines.map { $0.map(\.clCoordinate) } ?? []
+            // 見た目が変わらない程度に点を減らして描く（地図の描き直しを軽くする）
+            lines = route?.polylines.map { LineSimplifier.simplify($0, toleranceMeters: Self.simplifyMeters).map(\.clCoordinate) } ?? []
             hasMovement = (route?.distanceMeters ?? 0) >= 1
         }
     }
@@ -1383,6 +1413,19 @@ private enum HalfDay: CaseIterable {
         case .allDay: return "終日"
         case .morning: return "午前"
         case .afternoon: return "午後"
+        }
+    }
+}
+
+extension View {
+    /// ツールバーの背景を出さない。iOS 27 では古い指定（toolbarBackground）が効かず、不透明な帯が出る
+    /// （地図の画面・プレイリストのページ）
+    @ViewBuilder
+    func hiddenNavigationBarBackground() -> some View {
+        if #available(iOS 18.0, *) {
+            toolbarBackgroundVisibility(.hidden, for: .navigationBar)
+        } else {
+            toolbarBackground(.hidden, for: .navigationBar)
         }
     }
 }

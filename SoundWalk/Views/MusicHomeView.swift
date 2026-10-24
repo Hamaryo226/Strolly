@@ -127,6 +127,7 @@ struct MusicHomeView: View {
                     : try await AppleMusicCatalog.shared.search(submitted)
                 guard !Task.isCancelled else { return }
                 results = found
+                MusicItemAction.prefetch(found.top)
                 category = SearchCategory.allCases.first { !found.items(in: $0).isEmpty } ?? .top
             } catch {
                 if !Task.isCancelled { errorText = PlayerSheet.message(for: error) }
@@ -328,6 +329,7 @@ struct MusicHomeView: View {
         loadError = nil
         do {
             sections = try await AppleMusicCatalog.shared.homeSections()
+            sections.map { MusicItemAction.prefetch($0.flatMap { $0.items.prefix(3) }) }
         } catch {
             loadError = PlayerSheet.message(for: error)
         }
@@ -366,6 +368,15 @@ extension MusicSearchResults {
 /// 項目を開く・再生する（ホーム・すべて表示・ジャンルのページで共通）
 @MainActor
 enum MusicItemAction {
+    /// 並びの初めの方のアルバム・アーティストのページを先に読んでおく（タップしたとき、すぐ出せるように）。
+    /// 呼ぶ側で段ごとに3つまでに絞る。読むのは全部でアルバム12・アーティスト6まで
+    static func prefetch(_ items: [MusicShelfItem]) {
+        let albums = items.filter { $0.kind == .album }.prefix(12).map(\.id)
+        let artists = items.filter { $0.kind == .artist }.prefix(6).map(\.id)
+        AppleMusicCatalog.shared.prefetchAlbums(Array(albums))
+        AppleMusicCatalog.shared.prefetchArtists(Array(artists))
+    }
+
     /// 移るページ（アルバム・プレイリスト・アーティスト）。曲・ステーションは nil（その場で再生する）
     static func route(for item: MusicShelfItem) -> MusicRoute? {
         switch item.kind {
@@ -407,8 +418,11 @@ struct MusicShelfView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            header
+            // いちばん上の横長のカードは、見出しを出さない（カードの上に種類と名前が付く。ミュージックアプリと同じ）
+            if section.style != .hero { header }
             switch section.style {
+            case .hero:
+                hero
             case .chart:
                 chart
             case .large, .shelf:
@@ -456,6 +470,23 @@ struct MusicShelfView: View {
         }
     }
 
+    /// 画面の幅いっぱいの横長のカードを横に送る。次のカードの端が右に少し見える
+    private var hero: some View {
+        ScrollView(.horizontal) {
+            LazyHStack(alignment: .top, spacing: 12) {
+                ForEach(section.items) { item in
+                    Button { onOpen(item) } label: { MusicHeroCard(item: item, isLoading: playingID == item.id) }
+                        .buttonStyle(.plain)
+                        .containerRelativeFrame(.horizontal) { width, _ in width - 52 }
+                }
+            }
+            .scrollTargetLayout()
+            .padding(.horizontal, 20)
+        }
+        .scrollIndicators(.hidden)
+        .scrollTargetBehavior(.viewAligned)
+    }
+
     /// 順位付きの曲の一覧（4曲ずつの列を横に送る。ミュージックアプリのチャートと同じ）
     private var chart: some View {
         let ranked = Array(section.items.enumerated())
@@ -465,6 +496,7 @@ struct MusicShelfView: View {
                 ForEach(columns.indices, id: \.self) { column in
                     VStack(spacing: 0) {
                         ForEach(columns[column], id: \.element.id) { index, item in
+                            let isLastInColumn = item.id == columns[column].last?.element.id
                             Button { onOpen(item) } label: {
                                 HStack(spacing: 12) {
                                     MusicArtwork(artwork: item.artwork, size: 48)
@@ -482,6 +514,12 @@ struct MusicShelfView: View {
                                     if playingID == item.id { ProgressView().controlSize(.small) }
                                 }
                                 .frame(height: 60)
+                                // 区切りの線は順位の左から（ミュージックアプリと同じ）
+                                .overlay(alignment: .bottom) {
+                                    if !isLastInColumn {
+                                        Divider().padding(.leading, 60)
+                                    }
+                                }
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -495,6 +533,50 @@ struct MusicShelfView: View {
         }
         .scrollIndicators(.hidden)
         .scrollTargetBehavior(.viewAligned)
+    }
+}
+
+/// 「新着」のいちばん上の横長のカード（ミュージックアプリと同じく、上に種類・名前・作った人、その下に角の丸い大きな絵）。
+/// 絵は正方形のジャケットを横長に切り抜く
+struct MusicHeroCard: View {
+    let item: MusicShelfItem
+    var isLoading = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(item.kindLabel)
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text(item.title)
+                .font(.title3)
+                .lineLimit(1)
+            Text(item.subtitle ?? " ")
+                .font(.title3)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .padding(.bottom, 8)
+            Color.clear
+                .aspectRatio(1.5, contentMode: .fit)
+                .overlay {
+                    GeometryReader { proxy in
+                        if let artwork = item.artwork {
+                            ArtworkImage(artwork, width: proxy.size.width, height: proxy.size.width)
+                                .frame(width: proxy.size.width, height: proxy.size.height)
+                        } else {
+                            Color.secondary.opacity(0.2)
+                        }
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(.primary.opacity(0.1), lineWidth: 0.5)
+                }
+                .overlay {
+                    if isLoading { ProgressView().padding(10).background(.ultraThinMaterial, in: Circle()) }
+                }
+        }
+        .contentShape(Rectangle())
     }
 }
 
@@ -894,14 +976,19 @@ struct MusicGenrePage: View {
         loadError = nil
         do {
             sections = try await source.load()
+            sections.map { MusicItemAction.prefetch($0.flatMap { $0.items.prefix(3) }) }
         } catch {
             loadError = PlayerSheet.message(for: error)
         }
     }
 }
 
-/// プレイリストのページ。見た目はアルバムのページに合わせる（大きなジャケット・名前・作った人・
-/// シャッフルと再生のボタン・曲の一覧）。背景はジャケットの色を暗くしたもの
+/// プレイリストのページ。見た目はミュージックアプリのプレイリストの画面に合わせる:
+/// - ジャケットを画面の幅いっぱいに、状態バーの裏まで敷き、下の方はジャケットの色を暗くした背景へ溶かす
+/// - 溶けた所に、真ん中揃えで名前（太字）・作った人・更新した日
+/// - シャッフル（丸）・白い大きな「再生」・ライブラリに追加（丸）のボタン
+/// - 説明（3行まで。「さらに表示」で全部）
+/// - 曲の一覧（ジャケット・曲名・アーティスト・「…」。区切りの線は曲名の左から）。下に曲数と長さ
 struct PlaylistPage: View {
     let playlistID: String
     var onOpenPlayer: () -> Void = {}
@@ -913,11 +1000,16 @@ struct PlaylistPage: View {
     @State private var playingID: String?
     @State private var errorText: String?
     @State private var showsTitle = false
+    @State private var expandsDescription = false
+    @State private var added = false
+    /// 曲の「…」のメニューの操作
+    @State private var trackActions = TrackActions()
 
     private var nowPlaying: NowPlaying? { model.coordinator.nowPlaying }
 
+    /// 背景（ジャケットの色を、白い文字が読めるよう暗くしたもの）
     private var background: Color {
-        page?.artwork?.backgroundColor.map { Color(cgColor: $0) } ?? Color(white: 0.12)
+        Self.darkened(page?.artwork?.backgroundColor)
     }
 
     var body: some View {
@@ -938,12 +1030,12 @@ struct PlaylistPage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // ジャケットの色は明るいこともあるので、少し暗くして白い文字を読めるようにする
-        .background(ZStack { background; Color.black.opacity(0.4) }.ignoresSafeArea())
+        .background(background.ignoresSafeArea())
         .environment(\.colorScheme, .dark)
         .preferredColorScheme(.dark)
         .navigationTitle(showsTitle ? (page?.name ?? "") : "")
         .navigationBarTitleDisplayMode(.inline)
+        .hiddenNavigationBarBackground()
         .safeAreaInset(edge: .bottom) {
             if model.coordinator.isRecording && showsNowPlayingBar {
                 NowPlayingBar(nowPlaying: nowPlaying, compactness: 0, onTap: onOpenPlayer)
@@ -951,87 +1043,168 @@ struct PlaylistPage: View {
                     .padding(.bottom, 8)
             }
         }
-        .task(id: playlistID) { await load() }
+        .task(id: playlistID) {
+            await load()
+            // 曲の「…」のメニューに出す、お気に入りとライブラリのプレイリストを読んでおく
+            if let page { await trackActions.load(trackIDs: page.tracks.map(\.id)) }
+        }
+        .trackActionsPresentation(trackActions)
     }
 
     private func content(_ page: MusicPlaylistPage) -> some View {
-        List {
-            header(page)
-                .onGeometryChange(for: Bool.self) { $0.frame(in: .global).maxY < 260 } action: { hidden in
-                    withAnimation(.easeInOut(duration: 0.2)) { showsTitle = hidden }
+        ScrollView {
+            VStack(spacing: 0) {
+                header(page)
+                    // 名前が上へ隠れたら、上のバーに名前を出す
+                    .onGeometryChange(for: Bool.self) { $0.frame(in: .global).maxY < 160 } action: { hidden in
+                        withAnimation(.easeInOut(duration: 0.2)) { showsTitle = hidden }
+                    }
+                if let description = page.description {
+                    descriptionView(description)
                 }
-                .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
-            if let errorText {
-                Text(errorText)
+                if let errorText {
+                    Text(errorText)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 8)
+                }
+                Rectangle().fill(.white.opacity(0.15)).frame(height: 0.5)
+                    .padding(.leading, 20)
+                    .padding(.top, 14)
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(page.tracks.enumerated()), id: \.offset) { index, track in
+                        row(track, index: index, isLast: index == page.tracks.count - 1)
+                    }
+                }
+                Text("\(page.tracks.count)曲、\(page.durationMs / 60_000)分")
                     .font(.footnote)
-                    .foregroundStyle(.red)
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
+                    .foregroundStyle(.white.opacity(0.6))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 18)
             }
-            ForEach(Array(page.tracks.enumerated()), id: \.offset) { index, track in
-                row(track, index: index)
-                    .listRowBackground(Color.clear)
-                    .listRowSeparatorTint(.white.opacity(0.15))
-            }
-            Text("\(page.tracks.count)曲、\(page.durationMs / 60_000)分")
-                .font(.footnote)
-                .foregroundStyle(.white.opacity(0.6))
-                .padding(.vertical, 16)
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
         }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
+        // ジャケットを状態バーの裏まで敷く
+        .ignoresSafeArea(edges: .top)
     }
 
+    /// 上の部分。ジャケットを幅いっぱいに敷き、下の方を背景の色へ溶かして、その上に名前などを置く
     private func header(_ page: MusicPlaylistPage) -> some View {
-        VStack(spacing: 4) {
-            MusicArtwork(artwork: page.artwork, size: 260)
-                .shadow(color: .black.opacity(0.35), radius: 18, y: 10)
-                .padding(.top, 8)
-                .padding(.bottom, 18)
-            Text(page.name)
-                .font(.title2.bold())
-                .multilineTextAlignment(.center)
-            if let curator = page.curator {
-                Text(curator)
-                    .font(.title3)
-                    .foregroundStyle(.white.opacity(0.7))
+        VStack(spacing: 0) {
+            Color.clear
+                .aspectRatio(1, contentMode: .fit)
+                .overlay {
+                    GeometryReader { proxy in
+                        if let artwork = page.artwork {
+                            ArtworkImage(artwork, width: proxy.size.width, height: proxy.size.width)
+                        } else {
+                            LinearGradient(colors: [AppleMusicBrandColor.pink, background], startPoint: .top, endPoint: .bottom)
+                        }
+                    }
+                }
+                .clipped()
+                .overlay {
+                    LinearGradient(stops: [.init(color: background.opacity(0), location: 0.5),
+                                           .init(color: background.opacity(0.75), location: 0.82),
+                                           .init(color: background, location: 1)],
+                                   startPoint: .top, endPoint: .bottom)
+                }
+                .overlay(alignment: .bottom) {
+                    VStack(spacing: 3) {
+                        Text(page.name)
+                            .font(.title2.bold())
+                        if let curator = page.curator {
+                            Text(curator)
+                                .font(.title3)
+                                .foregroundStyle(.white.opacity(0.9))
+                        }
+                        if let updated = page.updatedAt {
+                            Text("アップデート: \(Self.relative(updated))")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.65))
+                                .padding(.top, 2)
+                        }
+                    }
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 4)
+                }
+            buttons(page)
+                .padding(.top, 18)
+        }
+        .foregroundStyle(.white)
+    }
+
+    private func buttons(_ page: MusicPlaylistPage) -> some View {
+        HStack(spacing: 18) {
+            Button { play(page, from: 0, shuffle: true) } label: {
+                Image(systemName: "shuffle")
+                    .font(.title3.weight(.semibold))
+                    .frame(width: 54, height: 54)
+                    .background(.white.opacity(0.14), in: Circle())
             }
-            HStack(spacing: 18) {
-                Button { play(page, from: 0, shuffle: true) } label: {
-                    Image(systemName: "shuffle")
+            .accessibilityLabel("シャッフル再生")
+            Button { play(page, from: 0, shuffle: false) } label: {
+                Label("再生", systemImage: "play.fill")
+                    .labelStyle(.titleAndIcon)
+                    .font(.headline)
+                    .foregroundStyle(.black)
+                    .frame(width: 180, height: 54)
+                    .background(.white, in: Capsule())
+            }
+            if page.canAddToLibrary {
+                Button { add(page) } label: {
+                    Image(systemName: added ? "checkmark" : "plus")
                         .font(.title3.weight(.semibold))
+                        .contentTransition(.symbolEffect(.replace))
                         .frame(width: 54, height: 54)
                         .background(.white.opacity(0.14), in: Circle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("シャッフル再生")
-                Button { play(page, from: 0, shuffle: false) } label: {
-                    Label("再生", systemImage: "play.fill")
-                        .labelStyle(.titleAndIcon)
-                        .font(.headline)
-                        .foregroundStyle(.black)
-                        .frame(width: 180, height: 54)
-                        .background(.white, in: Capsule())
-                }
-                .buttonStyle(.plain)
+                .disabled(added)
+                .accessibilityLabel(added ? "ライブラリに追加済み" : "ライブラリに追加")
+            } else {
                 Color.clear.frame(width: 54, height: 54)
             }
-            .disabled(page.tracks.isEmpty || playingID != nil)
-            .padding(.top, 18)
-            .padding(.bottom, 10)
         }
-        .foregroundStyle(.white)
-        .frame(maxWidth: .infinity)
+        .buttonStyle(.plain)
+        // 曲をタップして鳴らし始めている間も、ボタンは薄くしない（その曲の行にだけ読み込み中を出す）
+        .disabled(page.tracks.isEmpty)
     }
 
-    private func row(_ track: MusicShelfItem, index: Int) -> some View {
+    /// 説明（3行まで。「さらに表示」で全部）
+    private func descriptionView(_ text: String) -> some View {
+        Button {
+            withAnimation(.snappy(duration: 0.3)) { expandsDescription.toggle() }
+        } label: {
+            Text(text)
+                .font(.subheadline)
+                .foregroundStyle(.white.opacity(0.65))
+                .lineLimit(expandsDescription ? nil : 2)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .overlay(alignment: .bottomTrailing) {
+                    if !expandsDescription, text.count > 60 {
+                        Text("さらに表示")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.leading, 48)
+                            .background(LinearGradient(colors: [background.opacity(0), background, background, background],
+                                                       startPoint: .leading, endPoint: .trailing))
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 20)
+        .padding(.top, 16)
+    }
+
+    private func row(_ track: MusicShelfItem, index: Int, isLast: Bool) -> some View {
         let isCurrent = nowPlaying?.track.id == track.id
-        return HStack(spacing: 12) {
-            MusicArtwork(artwork: track.artwork, size: 44)
+        return HStack(spacing: 14) {
+            MusicArtwork(artwork: track.artwork, size: 48)
                 .overlay {
                     if playingID == track.id {
                         ProgressView().controlSize(.mini)
@@ -1041,24 +1214,47 @@ struct PlaylistPage: View {
                     }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(track.title)
-                    .font(.body.weight(.medium))
-                    .lineLimit(1)
-                if let artist = track.subtitle {
-                    Text(artist).font(.footnote).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(track.title)
+                        .font(.body)
+                        .lineLimit(1)
+                    if let artist = track.subtitle {
+                        Text(artist).font(.subheadline).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                    }
                 }
+                Spacer(minLength: 0)
+                Menu {
+                    // ミュージックアプリと同じ中身。いちばん下に、この曲から再生
+                    TrackMenuItems(trackID: track.id, shareURL: MusicLinks.trackURL(track.id), actions: trackActions) {
+                        Button("この曲から再生", systemImage: "play") { if let page { play(page, from: index, shuffle: false) } }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.8))
+                        .frame(width: 36, height: 44)
+                        .contentShape(Rectangle())
+                }
+                // メニューの記号は白（ミュージックアプリと同じ。ページの色にしない）
+                .tint(.white)
+                .accessibilityLabel("その他")
             }
-            .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
-            Spacer(minLength: 8)
+            .frame(maxHeight: .infinity)
+            // 区切りの線は曲名の左から（ミュージックアプリと同じ）
+            .overlay(alignment: .bottom) {
+                if !isLast { Rectangle().fill(.white.opacity(0.15)).frame(height: 0.5) }
+            }
         }
         .foregroundStyle(.white)
-        .frame(minHeight: 56)
+        .frame(height: 64)
+        .padding(.leading, 20)
+        .padding(.trailing, 8)
         .contentShape(Rectangle())
         .onTapGesture { if let page { play(page, from: index, shuffle: false) } }
+        .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
         .accessibilityHint("プレイリストのこの曲から再生")
-        .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 16))
     }
 
     private func play(_ page: MusicPlaylistPage, from index: Int, shuffle: Bool) {
@@ -1075,6 +1271,18 @@ struct PlaylistPage: View {
         }
     }
 
+    private func add(_ page: MusicPlaylistPage) {
+        errorText = nil
+        Task {
+            do {
+                try await AppleMusicCatalog.shared.addPlaylistToLibrary(id: page.id)
+                withAnimation { added = true }
+            } catch {
+                errorText = PlayerSheet.message(for: error)
+            }
+        }
+    }
+
     private func load() async {
         loadError = nil
         do {
@@ -1082,6 +1290,22 @@ struct PlaylistPage: View {
         } catch {
             loadError = PlayerSheet.message(for: error)
         }
+    }
+
+    /// ジャケットの色を、白い文字が読めるよう暗くする（色味は残す）
+    static func darkened(_ color: CGColor?) -> Color {
+        guard let color else { return Color(white: 0.12) }
+        var hue: CGFloat = 0, saturation: CGFloat = 0, brightness: CGFloat = 0, alpha: CGFloat = 0
+        UIColor(cgColor: color).getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
+        return Color(hue: hue, saturation: min(saturation * 1.05, 0.85), brightness: min(max(brightness * 0.4, 0.12), 0.32))
+    }
+
+    /// 「1週間前」のような書き方
+    static func relative(_ date: Date) -> String {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = Locale(identifier: "ja_JP")
+        formatter.unitsStyle = .full
+        return formatter.localizedString(for: date, relativeTo: Date())
     }
 }
 

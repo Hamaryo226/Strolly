@@ -430,6 +430,8 @@ struct ArtistPage: View {
         loadError = nil
         do {
             page = try await model.artistPage(id: artist.id)
+            // 開きそうな作品（最新と、並びの初めの方）を先に読んでおく
+            AppleMusicCatalog.shared.prefetchAlbums((page?.albums ?? []).prefix(6).map(\.id))
         } catch {
             loadError = PlayerSheet.message(for: error)
         }
@@ -553,9 +555,8 @@ private struct LoopingVideo: UIViewRepresentable {
             guard url != current else { return }
             stop()
             current = url
-            // このアプリは音を出さない。ほかのアプリ（ミュージックなど）の再生を止めないよう、一緒に鳴らす設定にしておく
-            // （アプリの中の Apple Music のプレイヤーも、この設定なら止まらない）
-            try? AVAudioSession.sharedInstance().setCategory(.ambient, mode: .default, options: [.mixWithOthers])
+            // 映像は音を出さない。アプリの中のプレイヤーやほかのアプリの再生を止めない設定にしておく（`PlaybackAudioSession`）
+            PlaybackAudioSession.configure()
             let player = AVQueuePlayer()
             player.isMuted = true
             player.preventsDisplaySleepDuringVideoPlayback = false

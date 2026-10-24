@@ -85,6 +85,37 @@ struct NowPlayingBar: View {
                 .foregroundStyle(.secondary)
                 .fixedSize()
                 .opacity(textOpacity)
+            } else if let radio = LiveRadioState.shared.info {
+                // ライブラジオ（曲ではないので記録しない。名前と一時停止だけ）
+                Artwork(url: radio.artworkURL, size: Self.artworkSize)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(radio.title)
+                        .font(.subheadline.weight(.semibold))
+                    HStack(spacing: 4) {
+                        Text("ライブ")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 4)
+                            .background(.red, in: RoundedRectangle(cornerRadius: 3))
+                        if let subtitle = radio.subtitle { Text(subtitle) }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                .lineLimit(1)
+                .opacity(textOpacity)
+                Spacer(minLength: 8)
+                Button {
+                    LiveRadioState.shared.togglePlayback()
+                } label: {
+                    Image(systemName: LiveRadioState.shared.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.title3)
+                        .contentTransition(.symbolEffect(.replace))
+                        .frame(width: 36, height: 36)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(LiveRadioState.shared.isPlaying ? "一時停止" : "再生")
+                .opacity(textOpacity)
             } else {
                 Image(systemName: "music.note")
                     .font(.title3)
@@ -118,8 +149,10 @@ private struct BarGlass: ViewModifier {
 /// 地図に浮かべる、今歌っている1行の歌詞（再生中のバーの右上）。プレイヤーと同じく暗いガラスに載せる。
 /// 時刻付きの歌詞がある曲を再生している間だけ出す（設定の「地図にも歌詞を表示」でオフにできる）。タップするとプレイヤーを開く
 struct MapLyricsPill: View {
-    /// 横幅の上限。指定がなければ画面の6割ほど
+    /// 横幅の上限。指定がなければ画面の widthFraction まで
     var maxWidth: CGFloat?
+    /// 画面の幅に対する横幅の上限
+    var widthFraction: CGFloat = 0.62
     var onTap: () -> Void = {}
 
     @Environment(AppModel.self) private var model
@@ -140,7 +173,8 @@ struct MapLyricsPill: View {
             if visible, let now, let lyrics {
                 LyricsLine(lines: lyrics, isPlaying: now.isPlaying,
                            positionMs: { positionMs(duration: max(now.track.durationMs, 1)) },
-                           font: .system(.subheadline, design: .rounded).weight(.bold), lineLimit: nil)
+                           font: .system(.subheadline, design: .default).weight(.bold),
+                           backgroundFont: .system(.caption, design: .default).weight(.bold), lineLimit: nil)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
                     // 文字はガラスの形の内側だけに描く（長い行から短い行へ変わる間、消えかけの長い行がはみ出さない）
@@ -155,7 +189,7 @@ struct MapLyricsPill: View {
             }
         }
         // 長い行は「…」で切らずに、全部折り返して出す（地図を広く覆わないよう、幅は画面の6割ほどまで）
-        .containerRelativeFrame(.horizontal, alignment: .trailing) { width, _ in min(width * 0.62, maxWidth ?? .infinity) }
+        .containerRelativeFrame(.horizontal, alignment: .trailing) { width, _ in min(width * widthFraction, maxWidth ?? .infinity) }
         .fixedSize(horizontal: false, vertical: true)
         .animation(.spring(duration: 0.45, bounce: 0), value: visible)
         .animation(.spring(duration: 0.45, bounce: 0), value: now?.track.id)

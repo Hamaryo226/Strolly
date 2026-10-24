@@ -146,16 +146,33 @@ enum DemoTracks {
     }
 }
 
-/// 疑似再生の曲（30秒）に付ける見本の歌詞。前奏と途中の間奏で「…」が出る（歌詞の表示の確かめ用）
+/// 疑似再生の曲（30秒）に付ける見本の歌詞。Apple Music と同じ形の TTML で、音節ごとの時刻・後ろで重ねて歌う声・
+/// デュエットの2人目・長く伸ばす単語・訳・行ごとの時刻の行・括弧で書いた後ろの声・前奏と間奏の「…」を一通り出す
+/// （歌詞の表示の確かめ用）
 enum DemoLyrics {
-    static let lines: [LyricLine] = LyricsService.parse("""
-    [00:05.00] ここに歌詞が流れます
-    [00:08.00] 今の行を白く塗り進める
-    [00:11.00] 入りきらない長さの歌詞は中央に揃えたまま折り返して表示されます
-    [00:15.00]
-    [00:21.00] 間奏のあとの歌い出し
-    [00:25.00] 一時停止すると止まる
-    """) ?? []
+    static let ttml = """
+    <tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" \
+    xmlns:ttm="http://www.w3.org/ns/ttml#metadata" itunes:timing="Word" xml:lang="ja"><head><metadata>\
+    <ttm:agent type="person" xml:id="v1"/><ttm:agent type="person" xml:id="v2"/>\
+    <iTunesMetadata xmlns="http://music.apple.com/lyric-ttml-internal"><translations>\
+    <translation type="replacement" xml:lang="en"><text for="L1">Lyrics flow here</text><text for="L3">Walk on, keep on walking</text>\
+    </translation></translations></iTunesMetadata></metadata></head><body dur="30.000">\
+    <div begin="5.000" end="14.000" itunes:songPart="Verse">\
+    <p begin="5.000" end="7.600" itunes:key="L1" ttm:agent="v1"><span begin="5.000" end="5.500">ここ</span><span begin="5.500" end="5.800">に</span>\
+    <span begin="5.800" end="6.400">歌詞</span><span begin="6.400" end="6.700">が</span><span begin="6.700" end="7.600">流れます</span></p>\
+    <p begin="8.000" end="10.600" itunes:key="L2" ttm:agent="v1"><span begin="8.000" end="8.300">Hel</span><span begin="8.300" end="8.600">lo</span> \
+    <span begin="8.700" end="9.000">my</span> <span begin="9.000" end="10.600">love</span>\
+    <span ttm:role="x-bg"><span begin="9.400" end="9.900">(oh</span> <span begin="9.900" end="10.500">yeah)</span></span></p>\
+    <p begin="11.000" end="14.000" itunes:key="L3" ttm:agent="v2"><span begin="11.000" end="11.500">歩い</span><span begin="11.500" end="11.800">て</span>\
+    <span begin="11.800" end="13.600">ゆ</span><span begin="13.600" end="14.000">く</span></p></div>\
+    <div begin="20.000" end="28.000" itunes:songPart="Chorus">\
+    <p begin="20.000" end="22.800" itunes:key="L4" ttm:agent="v1"><span begin="20.000" end="20.400">間奏</span><span begin="20.400" end="20.600">の</span>\
+    <span begin="20.600" end="21.000">あと</span><span begin="21.000" end="21.200">の</span><span begin="21.200" end="22.800">歌い出し</span></p>\
+    <p begin="22.400" end="25.000" itunes:key="L5" ttm:agent="v2"><span begin="22.400" end="23.000">重ねて</span><span begin="23.000" end="25.000">歌う</span></p>\
+    <p begin="25.500" end="28.000" itunes:key="L6" ttm:agent="v1">一時停止すると止まる（止まる）</p></div></body></tt>
+    """
+
+    static let lines: [LyricLine] = LyricsService.parseTTML(ttml) ?? []
 }
 
 // MARK: - デモの記録

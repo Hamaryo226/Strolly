@@ -13,6 +13,9 @@ struct HistoryView: View {
     @AppStorage(LyricsSettings.key) private var showsLyrics = true
     @AppStorage(LyricsSettings.onMapKey) private var showsLyricsOnMap = true
     @AppStorage(LyricsSettings.sweepKey) private var sweepsLyrics = true
+    @AppStorage(LyricsSettings.translationKey) private var showsLyricsTranslation = true
+    @AppStorage(LyricsSettings.transliterationKey) private var showsLyricsTransliteration = false
+    @AppStorage(LyricsSettings.lrclibKey) private var usesLRCLIB = true
     @Query private var plays: [TrackPlayRecord]
     @Environment(\.dismiss) private var dismiss
     /// 開発者向けのページを出すか（デバッグビルドと TestFlight のビルド）
@@ -126,10 +129,24 @@ struct HistoryView: View {
                     SettingLabel("歌詞を塗り進める", symbol: "text.word.spacing", tint: .purple)
                 }
                 .disabled(!showsLyrics)
+                Toggle(isOn: $showsLyricsTranslation) {
+                    SettingLabel("歌詞の訳を表示", symbol: "translate", tint: .purple)
+                }
+                .disabled(!showsLyrics)
+                Toggle(isOn: $showsLyricsTransliteration) {
+                    SettingLabel("歌詞の読みを表示", symbol: "character.phonetic", tint: .purple)
+                }
+                .disabled(!showsLyrics)
+                Toggle(isOn: $usesLRCLIB) {
+                    SettingLabel("LRCLIBでも歌詞を探す", symbol: "magnifyingglass", tint: .purple)
+                }
+                .disabled(!showsLyrics)
+                // 覚えている歌詞（LRCLIB で見つけたもの・見つからなかった曲）を忘れ、次から新しい設定で探す
+                .onChange(of: usesLRCLIB) { Task { await LyricsService.shared.clearCache() } }
             } header: {
                 Text("歌詞")
             } footer: {
-                Text("時刻付きの歌詞が見つかった曲だけ、再生位置に合わせて歌詞を出します。「歌詞を塗り進める」をオフにすると、歌っている行を1文字ずつ白くせず、行全体を白で出します。")
+                Text("時刻付きの歌詞が見つかった曲だけ、再生位置に合わせて歌詞を出します。「歌詞を塗り進める」をオフにすると、歌っている行を1文字ずつ白くせず、行全体を白で出します。訳と読み（ローマ字など）は、Apple Musicに用意がある曲だけ、画面いっぱいの歌詞の行の下に出します。「LRCLIBでも歌詞を探す」をオフにすると、Apple Musicの歌詞だけを使います（切り替えると、次の曲から反映されます）。")
             }
 
             Section {
@@ -304,3 +321,4 @@ private struct AppleMusicMembershipRow: View {
         }
     }
 }
+

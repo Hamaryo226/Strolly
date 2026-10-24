@@ -136,40 +136,60 @@ struct AppPager: View {
 /// 3. 写したページを、タイルの枠・角の丸みから画面いっぱいへばねで広げる。初めはタイルの絵が乗っていて、
 ///    広がりながらページの絵に入れ替わる。後ろのホームは少し大きくなりながらぼけて暗くなる（アイコンが奥へ流れる感じ）
 /// 4. 広がりきったらウインドウを外す（下には本物のページが同じ見た目である）
+///
+/// 下のタブバー（iOS 26。再生中の曲も）はページをまたいで1つなので、写しには入れず、重ねる面もタブバーのすぐ下に入れる
+/// （タブバーごと写して広げると、タブバーもタイルから広がって、新しいタブバーが出てくるように見える）。
+/// 写すときだけタブバー（とページを写すときは重ねた面も）を隠して画面全体を写す。部品ごとに写すと、
+/// タブの切り替えの途中でまだ透明な新しいページが写らず、ホームが写ってしまう
 /// ページそのものを縮めないのは、地図・ナビゲーションバーなど UIKit の部品が縮めると崩れることがあるため
 @MainActor
 enum LaunchZoom {
-    /// 動いている間の重ねたウインドウ
-    private static var overlay: UIWindow?
+    /// 動いている間の重ねた面（タブバーの下に入れた面か、上に重ねたウインドウ）
+    private static var overlay: UIView?
 
     static func run(from source: CGRect, jump: @escaping () -> Void, completion: @escaping () -> Void) {
-        guard overlay == nil, let window = keyWindow, let scene = window.windowScene,
-              let home = snapshot(window, afterScreenUpdates: false) else {
+        guard overlay == nil, let window = keyWindow, let scene = window.windowScene else {
+            jump()
+            completion()
+            return
+        }
+        let chrome = tabBarChrome(in: window)
+        guard let home = snapshot(window, hiding: [chrome]) else {
             jump()
             completion()
             return
         }
         let screen = window.bounds
         let state = State()
-        let overlay = UIWindow(windowScene: scene)
-        overlay.frame = screen
-        overlay.windowLevel = window.windowLevel + 1
         let host = UIHostingController(rootView: LaunchZoomView(home: home, tile: crop(home, to: source, in: screen),
                                                                 source: source, screen: screen, state: state))
         host.view.backgroundColor = .clear
-        overlay.rootViewController = host
-        overlay.isHidden = false
-        Self.overlay = overlay
+        let finish: () -> Void
+        if let chrome, let root = chrome.superview {
+            // タブバーのすぐ下に入れる（タブバーは本物がそのまま上に残る）
+            host.view.frame = window.convert(screen, to: root)
+            root.insertSubview(host.view, belowSubview: chrome)
+            overlay = host.view
+            finish = { host.view.removeFromSuperview() }
+        } else {
+            let cover = UIWindow(windowScene: scene)
+            cover.frame = screen
+            cover.windowLevel = window.windowLevel + 1
+            cover.rootViewController = host
+            cover.isHidden = false
+            overlay = cover
+            finish = { cover.isHidden = true }
+        }
 
         jump()
-        // 移ったページが描かれるのを待って写す
+        // 移ったページが描かれるのを待って写す（同じウインドウに入れた面とタブバーは隠して写す）
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
-            state.page = snapshot(window, afterScreenUpdates: true)
+            state.page = snapshot(window, hiding: chrome == nil ? [] : [chrome, host.view])
             DispatchQueue.main.async {
                 withAnimation(.spring(response: 0.36, dampingFraction: 0.9)) {
                     state.expanded = true
                 } completion: {
-                    overlay.isHidden = true
+                    finish()
                     Self.overlay = nil
                     completion()
                 }
@@ -189,9 +209,30 @@ enum LaunchZoom {
         UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
     }
 
-    private static func snapshot(_ window: UIWindow, afterScreenUpdates: Bool) -> UIImage? {
-        UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
-            window.drawHierarchy(in: window.bounds, afterScreenUpdates: afterScreenUpdates)
+    /// 下のタブバーと、その上の再生中の曲をまとめた部品（iOS 26 の TabView）。なければ nil
+    private static func tabBarChrome(in window: UIWindow) -> UIView? {
+        func find(_ view: UIView) -> UIView? {
+            if view is UITabBar { return view }
+            for subview in view.subviews { if let found = find(subview) { return found } }
+            return nil
+        }
+        guard let tabBar = find(window), !tabBar.isHidden else { return nil }
+        // タブバーと再生中の曲をまとめた入れ物（なければタブバーの入れ物）
+        var candidate: UIView? = tabBar
+        while let view = candidate, view !== window {
+            if String(describing: type(of: view)).contains("TabBarContainerWrapper") { return view }
+            candidate = view.superview
+        }
+        return tabBar.superview
+    }
+
+    /// 画面全体を写す。hiding の部品は、写す間だけ隠す（隠したら、それを反映してから写す）
+    private static func snapshot(_ window: UIWindow, hiding views: [UIView?]) -> UIImage? {
+        let hidden = views.compactMap { $0 }.filter { !$0.isHidden }
+        hidden.forEach { $0.isHidden = true }
+        defer { hidden.forEach { $0.isHidden = false } }
+        return UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
         }
     }
 

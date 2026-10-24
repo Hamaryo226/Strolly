@@ -42,6 +42,9 @@ struct MusicHomeSection: Identifiable, Hashable {
         case large
         /// 順位付きの曲の一覧（ジャンルのページの人気の曲）
         case chart
+        /// 画面の幅いっぱいの横長のカードを横に送る（ミュージックアプリの「新着」のいちばん上。
+        /// 上に種類・名前・作った人、その下に大きな絵）
+        case hero
     }
 
     let id: String
@@ -93,6 +96,12 @@ struct MusicPlaylistPage {
     let tracks: [MusicShelfItem]
     /// 曲の長さの合計（ミリ秒）
     let durationMs: Int
+    /// 説明（Apple Music が書いたもの。なければ nil）
+    var description: String?
+    /// 最後に更新した日
+    var updatedAt: Date?
+    /// ライブラリに足せるか（カタログのプレイリストで、まだライブラリにないもの）
+    var canAddToLibrary = false
 }
 
 /// ミュージックのタブの中身を MusicKit から読む（Apple Music のホームと同じもの）
@@ -106,6 +115,7 @@ extension AppleMusicCatalog {
         var libraryRequest = MusicLibraryRequest<Playlist>()
         libraryRequest.limit = 30
         async let library = try? libraryRequest.response()
+        async let cityCharts = cityChartSection()
 
         var sections: [MusicHomeSection] = []
         if let items = await recent?.items, !items.isEmpty {
@@ -138,6 +148,11 @@ extension AppleMusicCatalog {
                                            items: shelf, style: isFirst ? .large : .shelf)
             if isFirst { sections.insert(section, at: 0) } else { sections.append(section) }
         }
+        // 街のチャート（Apple Music だけのもの）。いちばん上の大きなカードのすぐ下に
+        if let city = await cityCharts {
+            let index = sections.first?.style == .large ? 1 : 0
+            sections.insert(city, at: min(index, sections.count))
+        }
         if let playlists = await library?.items, !playlists.isEmpty {
             sections.append(MusicHomeSection(id: "library-playlists", title: "ライブラリのプレイリスト",
                                              items: playlists.map { remember($0) }))
@@ -156,19 +171,21 @@ extension AppleMusicCatalog {
         var newSearch = MusicCatalogSearchRequest(term: "New Music", types: [Playlist.self])
         newSearch.limit = 25
         async let newResponse = try? newSearch.response()
+        async let cityCharts = cityChartSection()
 
         var sections: [MusicHomeSection] = []
         // Apple Music が作った新曲のプレイリスト（New Music Daily など）
         let editorial = (await newResponse?.playlists ?? []).filter { $0.curatorName?.hasPrefix("Apple Music") == true }
         if !editorial.isEmpty {
             sections.append(MusicHomeSection(id: "new-editorial", title: "最新ミュージック",
-                                             items: editorial.map { remember($0) }, style: .large))
+                                             items: editorial.map { remember($0) }, style: .hero))
         }
         let response = await chartResponse
         if let songs = response?.songCharts.first, !songs.items.isEmpty {
             sections.append(MusicHomeSection(id: "new-songs", title: "トップソング",
                                              items: songs.items.map { remember($0) }, style: .chart))
         }
+        if let city = await cityCharts { sections.append(city) }
         if let albums = response?.albumCharts.first, !albums.items.isEmpty {
             sections.append(MusicHomeSection(id: "new-albums", title: "人気のアルバム", items: albums.items.map { remember($0) }))
         }
@@ -361,9 +378,29 @@ extension AppleMusicCatalog {
         guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
         let playlist = try await loadedPlaylist(id: id)
         let tracks = playlistTracks[id] ?? []
+        let description = (playlist.standardDescription ?? playlist.shortDescription)?
+            .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
         return MusicPlaylistPage(id: id, name: playlist.name, curator: playlist.curatorName, artwork: playlist.artwork,
                                  tracks: tracks.map(Self.shelfItem),
-                                 durationMs: tracks.reduce(0) { $0 + Int(($1.duration ?? 0) * 1000) })
+                                 durationMs: tracks.reduce(0) { $0 + Int(($1.duration ?? 0) * 1000) },
+                                 description: description?.isEmpty == false ? description : nil,
+                                 updatedAt: playlist.lastModifiedDate,
+                                 canAddToLibrary: !id.hasPrefix("p.") && playlist.libraryAddedDate == nil)
+    }
+
+    /// カタログのプレイリストをライブラリに足す
+    func addPlaylistToLibrary(id: String) async throws {
+        guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
+        let playlist = try await loadedPlaylist(id: id)
+        try await MusicLibrary.shared.add(playlist)
+    }
+
+    /// 読んだプレイリストの中の曲（ライブラリだけの曲は、カタログの ID で読めないので、ここから探す）
+    func loadedPlaylistTrack(id: String) -> Track? {
+        for tracks in playlistTracks.values {
+            if let track = tracks.first(where: { $0.id.rawValue == id }) { return track }
+        }
+        return nil
     }
 
     /// プレイリストを、その曲から（シャッフルならばらばらに）アプリの中で再生する

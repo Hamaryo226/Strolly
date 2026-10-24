@@ -111,9 +111,12 @@ struct PlayerSheet: View {
         .task(id: now?.track.id) {
             artists = []
             guard let id = now?.track.id else { return }
+            // アルバムのページも先に読んでおく（曲名・アーティスト名のメニューから移ったとき、すぐ出せるように）
+            AppleMusicCatalog.shared.prefetchAlbum(forTrack: id)
             let links = await model.artists(ofTrack: id)
             guard !Task.isCancelled, id == now?.track.id else { return }
             artists = links
+            AppleMusicCatalog.shared.prefetchArtists(links.map(\.id))
         }
         // 開いている間は、鳴らしている機器を時々取り直す（曲が変わったときもすぐ取り直す）
         .task(id: now?.track.id) {
@@ -508,9 +511,18 @@ struct PlayerSheet: View {
     /// 開いている間にメニューを描き直すと、中の並びがちらつく
     private func moreMenu(_ now: NowPlaying) -> some View {
         PlayerMoreMenu(trackID: now.track.id, title: now.track.title, artist: now.track.artist,
-                       canControl: canControl, artists: artists,
+                       canControl: canControl, artists: artists, isSharing: ListenTogether.shared.isActive,
                        onShowArtist: { onShow(.artist($0)) },
-                       onOpenInMusic: { openInMusic(now.track.id) })
+                       onOpenInMusic: { openInMusic(now.track.id) },
+                       onSharePlay: {
+                           Task {
+                               if ListenTogether.shared.isActive {
+                                   ListenTogether.shared.end()
+                               } else if let message = await ListenTogether.shared.start() {
+                                   errorText = message
+                               }
+                           }
+                       })
             .equatable()
     }
 
@@ -591,6 +603,12 @@ struct PlayerSheet: View {
                     Text(TimeText.songPosition(ms))
                     Spacer()
                     Text("-" + TimeText.songPosition(duration - ms))
+                }
+                // 今鳴っている音の形式（ミュージックアプリと同じく、時間の真ん中に Dolby Atmos・ロスレス）
+                .overlay {
+                    if MusicLinks.isCatalogID(now.track.id), let badge = AppleMusicCatalog.shared.playingAudioBadge {
+                        AudioBadgeLabel(badge: badge, opacity: 0.55)
+                    }
                 }
                 .font(.caption.weight(.medium).monospacedDigit())
                 .foregroundStyle(.white.opacity(0.55))
@@ -728,7 +746,7 @@ struct PlayerSheet: View {
                     LyricsLoadingLabel()
                 } else {
                     Text("この曲の歌詞はありません")
-                        .font(.system(.headline, design: .rounded).weight(.bold))
+                        .font(.system(.headline, design: .default).weight(.bold))
                         .foregroundStyle(.white.opacity(0.5))
                 }
                 Spacer()
@@ -910,12 +928,15 @@ private struct PlayerMoreMenu: View, Equatable {
     let artist: String
     let canControl: Bool
     let artists: [ArtistRef]
+    /// SharePlay の最中か
+    var isSharing = false
     let onShowArtist: (ArtistRef) -> Void
     let onOpenInMusic: () -> Void
+    var onSharePlay: () -> Void = {}
 
     static func == (a: Self, b: Self) -> Bool {
         a.trackID == b.trackID && a.title == b.title && a.artist == b.artist
-            && a.canControl == b.canControl && a.artists == b.artists
+            && a.canControl == b.canControl && a.artists == b.artists && a.isSharing == b.isSharing
     }
 
     var body: some View {
@@ -941,6 +962,14 @@ private struct PlayerMoreMenu: View, Equatable {
                         // メニューは記号を元の大きさで描いて縮めるので、大きな PDF のままだと縁がぎざぎざになる。
                         // メニューの記号の大きさに描き直したものを使う
                         Label { Text(MusicLinks.openLabel(trackID)) } icon: { Image(uiImage: MusicLinks.menuIcon(trackID)) }
+                    }
+                }
+                // FaceTime の相手と一緒に聴く
+                if canControl {
+                    Section {
+                        Button(action: onSharePlay) {
+                            Label(isSharing ? "SharePlay を終える" : "SharePlay で一緒に聴く", systemImage: "shareplay")
+                        }
                     }
                 }
             }
@@ -1073,11 +1102,10 @@ private struct VolumeSlider: View {
         }
         .onAppear {
             // 音量の変化を受け取るには音声を有効にする必要がある。既定の設定（soloAmbient）のまま有効にすると、
-            // ほかのアプリの再生が止まるので、ほかのアプリと一緒に鳴らす設定にしてから有効にする。
-            // このアプリ自身は音を出さない
-            // アプリの中の Apple Music のプレイヤーも、この設定なら止まらない（既定の設定のまま有効にすると止まる）
+            // アプリの中の Apple Music のプレイヤーもほかのアプリの再生も止まるので、一緒に鳴らす設定にしてから有効にする
+            // （裏で鳴らせる種類にしておく。`PlaybackAudioSession`）。このアプリ自身は音を出さない
+            PlaybackAudioSession.configure()
             let session = AVAudioSession.sharedInstance()
-            try? session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
             try? session.setActive(true, options: [])
             volume = Double(AVAudioSession.sharedInstance().outputVolume)
             observation = AVAudioSession.sharedInstance().observe(\.outputVolume) { session, _ in
