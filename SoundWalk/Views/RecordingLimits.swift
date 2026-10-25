@@ -95,8 +95,6 @@ struct ExternalServicesView: View {
                 purpose: "曲の情報・ジャケット・歌詞を読む。アプリの中で曲を再生する"),
         Service(name: "Appleの地図サービス", sends: "ルートの区切りの地点の座標",
                 purpose: "ルートを道に沿うように補正する"),
-        Service(name: "OpenStreetMap（Overpass API）", sends: "電車らしい区間を囲む範囲の座標",
-                purpose: "線路を調べて、電車の区間を線路に合わせる。線路のデータは © OpenStreetMap contributors"),
         Service(name: "LRCLIB（lrclib.net）", sends: "曲名・アーティスト名・曲の長さ",
                 purpose: "時刻付きの歌詞を探す"),
         Service(name: petitLyricsName, sends: "曲名・アーティスト名",
@@ -118,7 +116,7 @@ struct ExternalServicesView: View {
                     .padding(.vertical, 2)
                 }
             } footer: {
-                Text("歩いたルートと再生の記録は、このiPhoneの中だけに保存します。設定で補正や歌詞をオフにすると、その送信もしません。")
+                Text("歩いたルートと再生の記録は、このiPhoneの中だけに保存します。電車の区間を線路に合わせるときは、アプリに入れた線路のデータを使い、どこにも送りません。設定で補正や歌詞をオフにすると、その送信もしません。")
             }
         }
         .navigationTitle("外部に送る情報")

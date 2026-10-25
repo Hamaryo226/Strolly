@@ -9,7 +9,7 @@ import SoundWalkCore
 ///   再生中に位置が取れていない・位置が飛んだ・道沿いに補正できなかった・記録できなかった曲）
 /// - `rides`: 電車かもしれない範囲ごとの見分けの結果と理由（線路からの離れ方など）
 ///
-/// 場所の名前は、近くの駅（OpenStreetMap）か、住所（iPhone の逆ジオコーディング）。線路の網も読み直すので、
+/// 場所の名前は、近くの駅（アプリに入れた鉄道データ）か、住所（iPhone の逆ジオコーディング）。線路の網も読み直すので、
 /// 書き出すときに通信する
 enum MovementLogAnalysis {
     struct Analysis: Encodable {
@@ -95,7 +95,7 @@ enum MovementLogAnalysis {
                         events: [AppEventLog.Event], motion: MotionTimeline?) async -> Analysis {
         let places = PlaceNamer()
         let matcher = TransitMatcher(motion: motion)
-        let rails = OverpassRailProvider.shared
+        let rails = BundledRailProvider.shared
 
         // 電車かもしれない範囲ごとに、その辺りの線路の網を読んで見分け直す
         var rides: [(RideDiagnosis, RailNetwork?)] = []
@@ -391,7 +391,7 @@ enum MovementLogAnalysis {
 
     // MARK: - 線路・場所
 
-    private static func railNetwork(around points: [GeoPoint], rails: OverpassRailProvider) async -> RailNetwork? {
+    private static func railNetwork(around points: [GeoPoint], rails: BundledRailProvider) async -> RailNetwork? {
         guard let first = points.first else { return nil }
         var south = first.latitude, north = first.latitude, west = first.longitude, east = first.longitude
         for p in points {

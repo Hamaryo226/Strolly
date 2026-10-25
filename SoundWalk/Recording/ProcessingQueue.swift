@@ -37,7 +37,7 @@ final class ProcessingQueue {
 
     init(context: ModelContext, slicer: RouteSlicer = RouteSlicer(),
          roadMatcher: RoadMatcher = RoadMatcher(), legRouter: any LegRouter = MapKitLegRouter(),
-         railProvider: any RailNetworkProvider = OverpassRailProvider.shared,
+         railProvider: any RailNetworkProvider = BundledRailProvider.shared,
          motionHistory: MotionHistory = MotionHistory()) {
         self.context = context
         self.motionHistory = motionHistory
