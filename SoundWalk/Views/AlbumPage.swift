@@ -28,7 +28,6 @@ struct AlbumPage: View {
     @State private var album: MusicAlbum?
     @State private var loadError: String?
     @State private var playingID: String?
-    @State private var errorText: String?
     /// ジャケットの色（背景に使う）
     @State private var tint: Color?
     /// 再生中の印の色（ジャケットの色を明るくしたもの）
@@ -159,13 +158,6 @@ struct AlbumPage: View {
                     .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
                     .listRowSeparator(.hidden)
                     .listRowBackground(Color.clear)
-                if let errorText {
-                    Text(errorText)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                }
             }
             ForEach(discs(album), id: \.disc) { group in
                 Section {
@@ -535,27 +527,25 @@ struct AlbumPage: View {
     private func play(_ track: MusicAlbum.Track, in album: MusicAlbum, shuffle: Bool? = nil) {
         guard playingID == nil else { return }
         playingID = track.id
-        errorText = nil
         Task {
             defer { playingID = nil }
             do {
                 try await model.play(album: album, fromTrack: track.id, shuffle: shuffle)
             } catch {
-                errorText = PlayerSheet.message(for: error)
+                TopBanner.shared.error(PlayerSheet.message(for: error))
             }
         }
     }
 
     private func addToLibrary(_ album: MusicAlbum) {
         isAddingToLibrary = true
-        errorText = nil
         Task {
             defer { isAddingToLibrary = false }
             do {
                 try await AppleMusicCatalog.shared.addAlbumToLibrary(id: album.id)
                 withAnimation { addedToLibrary = true }
             } catch {
-                errorText = PlayerSheet.message(for: error)
+                TopBanner.shared.error(PlayerSheet.message(for: error))
             }
         }
     }

@@ -361,7 +361,7 @@ struct DayRecordView: View {
                 message = "「\(name)」を保存しました"
             } catch {
                 createdPlaylistURL = nil
-                message = PlayerSheet.message(for: error)
+                TopBanner.shared.error(PlayerSheet.message(for: error))
             }
         }
     }

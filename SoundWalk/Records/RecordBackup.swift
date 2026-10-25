@@ -312,7 +312,6 @@ struct RecordBackupView: View {
     @State private var exported: (url: URL, summary: RecordBackup.Summary)?
     @State private var showsImporter = false
     @State private var resultText: String?
-    @State private var errorText: String?
 
     var body: some View {
         List {
@@ -352,12 +351,6 @@ struct RecordBackupView: View {
             } footer: {
                 Text("ファイルの記録を足します。今ある記録は消したり書き換えたりしません。同じ曲の記録はすでにあれば飛ばします。")
             }
-
-            if let errorText {
-                Section {
-                    Text(errorText).foregroundStyle(.red)
-                }
-            }
         }
         .overlay {
             if isWorking { ProgressView().controlSize(.large) }
@@ -372,18 +365,16 @@ struct RecordBackupView: View {
 
     private func export() async {
         isWorking = true
-        errorText = nil
         defer { isWorking = false }
         do {
             exported = try await RecordBackup.export(container: modelContext.container)
         } catch {
-            errorText = "書き出せませんでした: \(error.localizedDescription)"
+            TopBanner.shared.error("書き出せませんでした: \(error.localizedDescription)")
         }
     }
 
     private func restore(_ url: URL) async {
         isWorking = true
-        errorText = nil
         resultText = nil
         defer { isWorking = false }
         do {
@@ -395,7 +386,7 @@ struct RecordBackupView: View {
             SpotlightIndexer.reindex()
             model.coordinator.reloadTodayTrail()
         } catch {
-            errorText = "読み戻せませんでした: \(error.localizedDescription)"
+            TopBanner.shared.error("読み戻せませんでした: \(error.localizedDescription)")
         }
     }
 }

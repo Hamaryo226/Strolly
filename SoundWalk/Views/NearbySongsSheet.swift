@@ -72,7 +72,6 @@ extension View {
 struct NearbySongsSheet: View {
     let nearby: NearbySongs
     @Environment(\.dismiss) private var dismiss
-    @State private var errorText: String?
 
     private var playable: [NearbySongs.Song] { nearby.songs.filter { MusicLinks.isCatalogID($0.trackID) } }
 
@@ -90,8 +89,6 @@ struct NearbySongsSheet: View {
                             Label("まとめて再生（よく聴いた順）", systemImage: "play.fill")
                         }
                         .disabled(playable.isEmpty)
-                    } footer: {
-                        if let errorText { Text(errorText).foregroundStyle(.red) }
                     }
                     Section {
                         ForEach(nearby.songs) { song in
@@ -133,13 +130,12 @@ struct NearbySongsSheet: View {
 
     private func play(_ trackIDs: [String]) {
         guard !trackIDs.isEmpty else { return }
-        errorText = nil
         Task {
             do {
                 try await AppleMusicCatalog.shared.play(trackIDs: trackIDs, from: 0)
                 dismiss()
             } catch {
-                errorText = PlayerSheet.message(for: error)
+                TopBanner.shared.error(PlayerSheet.message(for: error))
             }
         }
     }

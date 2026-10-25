@@ -228,9 +228,7 @@ struct MapScreen: View {
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { browseBarHeight = $0 }
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
-                errorBanner
             }
-            .animation(.snappy(duration: 0.3), value: coordinator.lastError)
         }
         // 記録閲覧モードで日付・時間帯を変えたら、見えている曲が収まるように地図を動かす
         .onChange(of: halfDay) { if isBrowsing { fitVisibleRoutes() } }
@@ -1108,18 +1106,6 @@ struct MapScreen: View {
     }
 
     // MARK: - オーバーレイUI
-
-    @ViewBuilder
-    private var errorBanner: some View {
-        if let error = coordinator.lastError {
-            Text(error)
-                .font(.footnote)
-                .padding(10)
-                .glassCard(cornerRadius: 14, tint: .red)
-                .padding(.horizontal, 16)
-                .transition(.move(edge: .top).combined(with: .opacity))
-        }
-    }
 
     /// 下に浮かべる案内カードと再生中のバー。シートが出ている間、バーはジャケットだけの丸に縮んでシートの上に乗る。
     /// 縦の位置と縮み具合はシートの上端に毎フレーム合わせる（アニメーションを重ねると、はねたりガクンとずれたりする）。
