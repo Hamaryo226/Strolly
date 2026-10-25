@@ -30,6 +30,30 @@ struct DeveloperSettingsView: View {
                 Text("LRCLIBで見つからない曲・行ごとの時刻しかない曲を、プチリリでも探します（文字ごとの時刻まで分かる）。公式アプリが使う窓口を使う非公式の利用で、規約上は認められていない使い方なので、一般に配るビルドでは使いません。一度探した歌詞は端末に残すので、設定を変えたあとは消すと探し直します。")
             }
 
+            Section {
+                Button {
+                    TopBanner.shared.error("Apple Musicに接続できませんでした。通信の状態を確かめてください")
+                } label: {
+                    SettingLabel("失敗の知らせを出す", symbol: "exclamationmark.triangle.fill", tint: .red)
+                }
+                Button {
+                    Task {
+                        try? await Task.sleep(for: .seconds(3))
+                        TopBanner.shared.error("曲を再生できませんでした")
+                    }
+                } label: {
+                    SettingLabel("3秒後に失敗の知らせを出す", symbol: "timer", tint: .orange)
+                }
+                Button {
+                    TopBanner.shared.done("ライブラリに追加しました")
+                } label: {
+                    SettingLabel("済んだ知らせを出す", symbol: "checkmark.circle.fill", tint: .green)
+                }
+            } header: {
+                Text("上から出る知らせ")
+            } footer: {
+                Text("3秒後に出すほうは、そのあいだにプレイヤーなどのシートを開いて、シートの上にも出るかを確かめる")
+            }
             #endif
 
             Section {

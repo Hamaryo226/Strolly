@@ -91,7 +91,7 @@ struct PlayDetailSheet: View {
     private var roadMatchBadge: some View {
         if overlay.hasRail {
             Label("電車・線路沿い", systemImage: "tram.fill")
-                .help("電車に乗っていた区間を線路に合わせました。線路のデータは © OpenStreetMap contributors")
+                .help("電車に乗っていた区間を線路に合わせました。線路のデータは国土数値情報（鉄道データ）（国土交通省）を加工して作成")
         } else {
             roadOnlyBadge
         }

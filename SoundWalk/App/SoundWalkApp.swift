@@ -20,6 +20,7 @@ struct SoundWalkApp: App {
             EnergyMetrics.shared.start()
             ListenTogether.shared.startListening()
             PlaceMemories.shared.start(container: container)
+            WalkActivity.resume()
             // Siri・Spotlight から記録を読めるように
             RecordStore.container = container
             RecordStore.model = model

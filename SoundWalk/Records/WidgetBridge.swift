@@ -33,6 +33,7 @@ enum WidgetBridge {
         let toggledPlayback = data.isPlaying != last?.isPlaying
         last = data
         data.save()
+        WalkActivity.update(data)
         guard toggledPlayback || Date().timeIntervalSince(lastReloadAt) > 600 else { return }
         lastReloadAt = Date()
         WidgetCenter.shared.reloadTimelines(ofKind: WidgetData.kind)
@@ -55,6 +56,7 @@ enum WidgetBridge {
         guard data.withoutTime != last.withoutTime else { return }
         self.last = data
         data.save()
+        WalkActivity.update(data)
         guard Date().timeIntervalSince(lastReloadAt) > 600 else { return }
         lastReloadAt = Date()
         WidgetCenter.shared.reloadTimelines(ofKind: WidgetData.kind)
@@ -68,6 +70,7 @@ enum WidgetBridge {
                   let file = WidgetData.folder?.appendingPathComponent("artwork.jpg") else { return }
             try? jpeg.write(to: file, options: .atomic)
             WidgetCenter.shared.reloadTimelines(ofKind: WidgetData.kind)
+            WalkActivity.artworkChanged()
         }
     }
 }

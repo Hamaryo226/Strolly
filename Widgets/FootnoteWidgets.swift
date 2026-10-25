@@ -7,6 +7,7 @@ import WidgetKit
 struct FootnoteWidgetBundle: WidgetBundle {
     var body: some Widget {
         TodayWidget()
+        WalkLiveActivity()
     }
 }
 

@@ -20,9 +20,6 @@ final class TrackActions {
     private(set) var playlists: [LibraryPlaylistRef] = []
     /// 「クレジットを表示」で出すもの
     var credits: SongCredits?
-    /// 操作のあとに少しだけ出す知らせ（「ライブラリに追加しました」など）
-    private(set) var message: String?
-    private var messageTask: Task<Void, Never>?
 
     private var catalog: AppleMusicCatalog { .shared }
 
@@ -68,19 +65,14 @@ final class TrackActions {
                     credits = try await catalog.credits(songID: trackID)
                 }
             } catch {
-                show(PlayerSheet.message(for: error))
+                TopBanner.shared.error(PlayerSheet.message(for: error))
             }
         }
     }
 
+    /// 操作のあとに少しだけ出す知らせ（「ライブラリに追加しました」など。画面の上から出す）
     private func show(_ text: String) {
-        messageTask?.cancel()
-        withAnimation(.snappy(duration: 0.3)) { message = text }
-        messageTask = Task {
-            try? await Task.sleep(for: .seconds(1.8))
-            guard !Task.isCancelled else { return }
-            withAnimation(.snappy(duration: 0.3)) { message = nil }
-        }
+        TopBanner.shared.done(text)
     }
 }
 
@@ -147,18 +139,6 @@ private struct TrackActionsPresentation: ViewModifier {
     func body(content: Content) -> some View {
         content
             .sheet(item: $actions.credits) { SongCreditsSheet(credits: $0) }
-            .overlay(alignment: .top) {
-                if let message = actions.message {
-                    Text(message)
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .glassCard(cornerRadius: 22)
-                        .padding(.top, 8)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                        .accessibilityAddTraits(.isStaticText)
-                }
-            }
     }
 }
 

@@ -39,6 +39,9 @@ struct MapScreen: View {
     /// 地図の中身の作り直しの予約
     @State private var overlayRebuildTask: Task<Void, Never>?
     @State private var showAllDays = false
+    /// 「すべて」で、曲を聴いた所の濃淡を出す（`ListeningHeatmap`）。出している間は曲のルートと吹き出しを隠す
+    @State private var showsHeatmap = false
+    @State private var heatCells: [HeatCell] = []
     /// 記録閲覧モード（日付と時間帯を選んで、その間の記録だけを見る）
     @State private var isBrowsing = false
     /// 記録閲覧モードで見る日と時間帯
@@ -79,6 +82,8 @@ struct MapScreen: View {
     @State private var dotClusters: [DotCluster] = []
     /// まとまりをタップしたときに、下のシートで一覧にする曲
     @State private var clusterIDs: [UUID]?
+    /// 地図を長押しした辺りで聴いた曲（全部の日から）
+    @State private var nearby: NearbySongs?
     /// シートの中身の高さ（余白が出ないよう中身に合わせる）。出す前に見えないところで測っておく
     @State private var sheetHeight: CGFloat = 200
     /// 実際に出たシートの中身の幅。測る幅をこれにそろえる（iOS のバージョンでシートの左右の余白が違う）
@@ -112,7 +117,11 @@ struct MapScreen: View {
             Map(position: $position) {
                 UserAnnotation()
                 trailContent
-                routeContent
+                if isHeatmapShown {
+                    heatContent
+                } else {
+                    routeContent
+                }
                 selectionContent
             }
             // iOS 27 の MapKit が上端に付ける帯を消す（代わりに TopEdgeBlur のなめらかなぼかしを出す）
@@ -173,12 +182,15 @@ struct MapScreen: View {
             // タップは地図の UIKit の部品で直接受ける（MapTapCatcher）。SwiftUI のタップは、地図が慣性で動いている間の
             // 1回目のタップを地図が「止める」ために使ってしまい届かない（2回目でやっと反応していた）。
             // 位置は画面全体の座標で、吹き出しの位置とそろえる
-            .background(MapTapCatcher { point in handleTap(at: point, proxy: proxy) }
+            .background(MapTapCatcher(onTap: { point in handleTap(at: point, proxy: proxy) },
+                                      onLongPress: { point in handleLongPress(at: point, proxy: proxy) })
                 .frame(width: 0, height: 0))
         }
         // プレイヤーの曲名・アーティスト名から移る、アルバム・アーティストのページ（下に再生中のバー。タップするとプレイヤーを開く）。
         // そのページの中からさらに移るとき（アーティストのページから作品へ、など）も同じページを使う
         .navigationDestination(item: $musicRoute) { musicPage($0) }
+        .nearbySongsSheet($nearby)
+        .task(id: HeatmapKey(shown: isHeatmapShown, version: RecordChanges.shared.version)) { await loadHeatmap() }
         // 詳細シートとは別の画面に付ける（同じ画面に2つ付けると片方しか出ない）
         .background {
             Color.clear
@@ -216,9 +228,7 @@ struct MapScreen: View {
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { browseBarHeight = $0 }
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
-                errorBanner
             }
-            .animation(.snappy(duration: 0.3), value: coordinator.lastError)
         }
         // 記録閲覧モードで日付・時間帯を変えたら、見えている曲が収まるように地図を動かす
         .onChange(of: halfDay) { if isBrowsing { fitVisibleRoutes() } }
@@ -255,6 +265,20 @@ struct MapScreen: View {
             }
             // 記録閲覧モード: 日付と時間帯を選んで、その間に聴いた曲と歩いた道を見る。
             // 「すべて」を選んだときだけ出す（今日だけを見ているときは要らない）
+            if showAllDays && !isBrowsing {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        withAnimation(.snappy(duration: 0.3)) { showsHeatmap.toggle() }
+                    } label: {
+                        Image(systemName: "flame")
+                            .symbolVariant(showsHeatmap ? .fill : .none)
+                            .foregroundStyle(showsHeatmap ? Color.orange : Color.primary)
+                            .contentTransition(.symbolEffect(.replace))
+                    }
+                    .accessibilityLabel(showsHeatmap ? "曲を聴いた所の濃淡を隠す" : "曲を聴いた所の濃淡")
+                    .accessibilityAddTraits(showsHeatmap ? .isSelected : [])
+                }
+            }
             if showAllDays || isBrowsing {
                 ToolbarItem(placement: .topBarTrailing) {
                     // 入っている間は色を付けて、もう一度押すと終える（切り替えのボタン）
@@ -790,6 +814,24 @@ struct MapScreen: View {
         }
     }
 
+    /// 濃淡を出しているか（「すべて」で炎のボタンを押したとき。記録閲覧モードでは出さない）
+    private var isHeatmapShown: Bool { showsHeatmap && showAllDays && !isBrowsing }
+
+    @MapContentBuilder
+    private var heatContent: some MapContent {
+        ForEach(heatCells) { cell in
+            MapCircle(center: cell.center, radius: ListeningHeatmap.cellMeters * 0.75)
+                .foregroundStyle(cell.color.opacity(cell.opacity))
+        }
+    }
+
+    /// 濃淡の升目を数え直す（出したとき・記録が変わったとき）
+    private func loadHeatmap() async {
+        guard isHeatmapShown else { return }
+        let lines = processedPlays.map { routeCache.entry(for: $0).lines }
+        heatCells = await ListeningHeatmap.cells(from: lines)
+    }
+
     @MapContentBuilder
     private var routeContent: some MapContent {
         ForEach(overlays) { overlay in
@@ -952,12 +994,21 @@ struct MapScreen: View {
 
     // MARK: - タップ
 
+    /// 長押しした辺りで聴いた曲を、全部の日から探して出す。範囲は地図の縮尺に合わせる（近づけて見ているほど狭い）
+    private func handleLongPress(at point: CGPoint, proxy: MapProxy) {
+        guard let coordinate = proxy.convert(point, from: .global).map(GeoPoint.init) else { return }
+        closeSheet()
+        let radius = min(max(camera.distance * 0.06, 60), 600)
+        nearby = NearbySongs.find(near: coordinate, radius: radius, plays: processedPlays) { routeCache.entry(for: $0).lines }
+    }
+
     /// 選択中の曲のルートをタップしたらシークバーをその地点に合わせる。それ以外の所なら選択を外す。
     /// 曲を選ぶのはジャケットの吹き出しだけ（ルートの近くでピンチしたときに勝手に開かないように）
     private func handleTap(at point: CGPoint, proxy: MapProxy) {
         // ピンチの指を離した直後に届くタップだけ無視する（1本指で動かしたあとのタップは、すぐでも受ける）
         guard Date().timeIntervalSince(pinchedAt) > 0.25 else { return }
-        if let hit = balloonHit(at: point, proxy: proxy) {
+        // 濃淡を出している間は吹き出しを隠しているので、曲は開かない
+        if !isHeatmapShown, let hit = balloonHit(at: point, proxy: proxy) {
             open(hit)
             return
         }
@@ -1055,18 +1106,6 @@ struct MapScreen: View {
     }
 
     // MARK: - オーバーレイUI
-
-    @ViewBuilder
-    private var errorBanner: some View {
-        if let error = coordinator.lastError {
-            Text(error)
-                .font(.footnote)
-                .padding(10)
-                .glassCard(cornerRadius: 14, tint: .red)
-                .padding(.horizontal, 16)
-                .transition(.move(edge: .top).combined(with: .opacity))
-        }
-    }
 
     /// 下に浮かべる案内カードと再生中のバー。シートが出ている間、バーはジャケットだけの丸に縮んでシートの上に乗る。
     /// 縦の位置と縮み具合はシートの上端に毎フレーム合わせる（アニメーションを重ねると、はねたりガクンとずれたりする）。
@@ -1434,6 +1473,12 @@ private final class RouteCache {
             entries[id] = entry
         }
     }
+}
+
+/// 濃淡を数え直す合図（出したとき・記録が変わったとき）
+private struct HeatmapKey: Equatable {
+    let shown: Bool
+    let version: Int
 }
 
 /// 「今日」で見る時間帯

@@ -28,7 +28,6 @@ struct PlayerSheet: View {
 
     @State private var canControl = true
     @State private var isBusy = false
-    @State private var errorText: String?
     /// ジャケットを上に縮めて出す一覧（「次に再生」か、画面いっぱいの歌詞）。nil ならジャケットを大きく出す
     @State private var panel: Panel?
     @State private var queue: [TrackInfo] = []
@@ -101,7 +100,6 @@ struct PlayerSheet: View {
         .animation(.snappy(duration: 0.35), value: isLoadingLyrics)
         .animation(.snappy(duration: 0.3), value: now?.track.id)
         .animation(.snappy(duration: 0.3), value: canControl)
-        .animation(.snappy(duration: 0.3), value: errorText)
         .task { await refreshPermissions() }
         // 許可の確認が終わったあと・曲が変わったときに、キューを取り直す
         .task(id: RefreshKey(trackID: now?.track.id, canControl: canControl)) {
@@ -126,13 +124,6 @@ struct PlayerSheet: View {
             }
         }
         // 「次に再生」を閉じたら、反転の補いのフェード（decorationFade）が終わってから歌詞を出す
-        // 操作の失敗の案内は、しばらくしたら消す（次の操作まで残り続けないように）
-        .task(id: errorText) {
-            guard errorText != nil else { return }
-            try? await Task.sleep(for: .seconds(6))
-            guard !Task.isCancelled else { return }
-            errorText = nil
-        }
         .task(id: showsPanel) {
             guard !showsPanel, !lyricsShown else { return }
             try? await Task.sleep(for: .seconds(Self.decorationFadeEnd))
@@ -519,7 +510,7 @@ struct PlayerSheet: View {
                                if ListenTogether.shared.isActive {
                                    ListenTogether.shared.end()
                                } else if let message = await ListenTogether.shared.start() {
-                                   errorText = message
+                                   TopBanner.shared.error(message)
                                }
                            }
                        })
@@ -781,16 +772,6 @@ struct PlayerSheet: View {
             .padding(.top, 12)
             .transition(.opacity.combined(with: .move(edge: .bottom)))
         }
-        if let errorText {
-            Text(errorText)
-                .font(.footnote)
-                .foregroundStyle(.white)
-                .multilineTextAlignment(.center)
-                .padding(10)
-                .background(.red.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
-                .padding(.top, 10)
-                .transition(.opacity)
-        }
     }
 
     // MARK: - 操作
@@ -844,13 +825,12 @@ struct PlayerSheet: View {
 
     private func perform(_ command: PlayerCommand) {
         isBusy = true
-        errorText = nil
         Task {
             defer { isBusy = false }
             do {
                 try await model.sendPlayerCommand(command)
             } catch {
-                errorText = Self.message(for: error)
+                TopBanner.shared.error(Self.message(for: error))
             }
         }
     }
@@ -859,7 +839,6 @@ struct PlayerSheet: View {
     private func playQueueItem(at index: Int) {
         isBusy = true
         pendingQueueIndex = index
-        errorText = nil
         Task {
             defer {
                 isBusy = false
@@ -868,7 +847,7 @@ struct PlayerSheet: View {
             do {
                 try await model.playQueueItem(at: index)
             } catch {
-                errorText = Self.message(for: error)
+                TopBanner.shared.error(Self.message(for: error))
             }
             await refreshQueue()
         }

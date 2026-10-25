@@ -61,6 +61,15 @@ final class PlaybackSnapshotRecord {
     var isPlaying: Bool
     var session: RecordingSession?
 
+    /// バックアップから戻すとき（`RecordBackup`）
+    init(observedAt: Date, contentKind: String, contentID: String?, progressMs: Int, isPlaying: Bool) {
+        self.observedAt = observedAt
+        self.contentKind = contentKind
+        self.contentID = contentID
+        self.progressMs = progressMs
+        self.isPlaying = isPlaying
+    }
+
     init(_ snapshot: PlaybackSnapshot) {
         observedAt = snapshot.observedAt
         progressMs = snapshot.progressMs

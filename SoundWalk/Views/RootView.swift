@@ -36,6 +36,12 @@ struct RootView: View {
             }
         }
         .transition(.opacity)
+        // 操作の失敗などの知らせは、どの画面・シートの上にも上から出す（`TopBanner`）
+        .topBannerHost()
+        // 記録の失敗（再生情報が取れない・保存できない）も、どの画面にいても上から知らせる
+        .onChange(of: model.coordinator.lastError) { _, error in
+            if let error { TopBanner.shared.error(error) }
+        }
         // イントロ→地図、ログイン→地図などの切り替えはクロスフェードで
         .animation(.smooth(duration: 0.35), value: onboardingCompleted)
         .animation(.smooth(duration: 0.35), value: model.account)

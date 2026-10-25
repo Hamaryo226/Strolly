@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - 線路の網
 
-/// 線路1本（OpenStreetMap の way）。`nodeIDs` と `points` は同じ並び。分岐・接続は同じ節点の ID でつながる
+/// 線路1本。`nodeIDs` と `points` は同じ並び。分岐・接続は同じ節点の ID でつながる
 public struct RailLine: Sendable, Equatable {
     public var nodeIDs: [Int64]
     public var points: [GeoPoint]
@@ -25,7 +25,7 @@ public struct RailNetwork: Sendable {
 
     let nodes: [GeoPoint]
     let edges: [Edge]
-    /// 駅（OpenStreetMap の railway=station / halt）。駅から駅への移動を電車の候補にするのに使う
+    /// 駅。駅から駅への移動を電車の候補にするのに使う
     public let stations: [GeoPoint]
     /// 駅の名前（`stations` と同じ並び。分からなければ nil）。開発用のログに場所を書くのに使う
     public let stationNames: [String?]
@@ -35,7 +35,7 @@ public struct RailNetwork: Sendable {
     public var isEmpty: Bool { edges.isEmpty }
 
     /// - Parameter transferRadius: これ以内に近づいた別の線路どうしを乗り移れるようにつなぐ（m）。
-    ///   OpenStreetMap では並んだ線路（上り・下り、並行する路線）が別々に描かれ、分岐器でしかつながっていないことが多い。
+    ///   並んだ線路（上り・下り、並行する路線）は別々に描かれ、分岐でしかつながっていないことが多い。
     ///   GPS の点を最寄りの線路に合わせると隣の線路に乗ることがあるので、近い線路どうしはつないでおく
     public init(lines: [RailLine], stations: [GeoPoint] = [], stationNames: [String?] = [],
                 transferRadius: Double = 25) {
@@ -250,7 +250,7 @@ public struct RailNetwork: Sendable {
     }
 }
 
-/// ある範囲の線路の網を返すもの。アプリ側では OpenStreetMap（Overpass API）から読む
+/// ある範囲の線路の網を返すもの。アプリ側では、アプリに入れた国土数値情報の鉄道データから読む（`BundledRailProvider`）
 public protocol RailNetworkProvider: Sendable {
     func network(southWest: GeoPoint, northEast: GeoPoint) async throws -> RailNetwork
 }

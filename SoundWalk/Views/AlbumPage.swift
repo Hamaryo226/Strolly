@@ -28,7 +28,6 @@ struct AlbumPage: View {
     @State private var album: MusicAlbum?
     @State private var loadError: String?
     @State private var playingID: String?
-    @State private var errorText: String?
     /// ジャケットの色（背景に使う）
     @State private var tint: Color?
     /// 再生中の印の色（ジャケットの色を明るくしたもの）
@@ -39,6 +38,16 @@ struct AlbumPage: View {
     @State private var next: MusicRoute?
     /// 曲の「…」のメニューの操作
     @State private var trackActions = TrackActions()
+    /// 紹介文を全部出すシート（「さらに表示」）
+    @State private var showsNotes = false
+    /// 紹介文の、2行で切った高さと全部の高さ（切れているときだけ「さらに表示」を出す）
+    @State private var notesShownHeight: CGFloat = 0
+    @State private var notesFullHeight: CGFloat = 0
+    /// 「＋」でライブラリに追加した
+    @State private var addedToLibrary = false
+    @State private var isAddingToLibrary = false
+    /// 下の段（その他の作品・おすすめコンテンツ・他のおすすめ）
+    @State private var shelves: AlbumShelves?
 
     /// ミュージックのアルバムのページで選んでおく曲（曲から開いたときはその曲）
     private var highlightTrackID: String? {
@@ -48,6 +57,10 @@ struct AlbumPage: View {
 
     private var nowPlaying: NowPlaying? { model.coordinator.nowPlaying }
     private var background: Color { tint ?? Color(white: 0.12) }
+    /// 薄い文字（種類と年・紹介文・下の表記）。背景の色味を残した明るい色（ミュージックアプリと同じ）
+    private var secondaryText: Color { tint.map { AlbumTint.secondaryText(for: $0) } ?? .white.opacity(0.6) }
+    /// もっと薄い文字（曲の番号・「…」）
+    private var tertiaryText: Color { tint.map { AlbumTint.secondaryText(for: $0, brightness: 0.74) } ?? .white.opacity(0.5) }
 
     var body: some View {
         Group {
@@ -67,7 +80,9 @@ struct AlbumPage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(background.ignoresSafeArea())
+        // ミュージックアプリと同じく、下へ行くほどわずかに暗い
+        .background(LinearGradient(colors: [background, AlbumTint.darker(background, by: 0.9)],
+                                   startPoint: .top, endPoint: .bottom).ignoresSafeArea())
         .animation(.easeInOut(duration: 0.4), value: tint)
         // 暗い背景に白い文字（ミュージックアプリと同じ）。上のバーの記号や状態バーも白くする
         .environment(\.colorScheme, .dark)
@@ -78,12 +93,14 @@ struct AlbumPage: View {
             if let album, let url = MusicLinks.albumURL(albumID: album.id, trackID: highlightTrackID) {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
+                        .tint(.white)
                         .accessibilityLabel("共有")
                     Menu {
                         Button { openURL(url) } label: { Label(MusicLinks.openLabel(album.id), systemImage: "arrow.up.right") }
                     } label: {
                         Image(systemName: "ellipsis")
                     }
+                    .tint(.white)
                     .accessibilityLabel("その他")
                 }
             }
@@ -104,15 +121,25 @@ struct AlbumPage: View {
             await load()
         }
         .task(id: album?.artworkURL) {
-            guard let url = album?.artworkURL else { return }
+            guard let album, let url = album.artworkURL else { return }
+            // 背景は、Apple Music が作品ごとに決めている色から（ミュージックアプリと同じ色になる）。なければジャケットの平均の色
+            if let rgb = album.artworkBackground { tint = AlbumTint.pageBackground(red: rgb[0], green: rgb[1], blue: rgb[2]) }
             let colors = await AlbumTint.colors(for: url)
-            tint = colors?.background
+            if album.artworkBackground == nil { tint = colors?.background }
             accent = colors?.accent
         }
         .task { canControl = await model.canControlPlayback() }
         // 曲の「…」のメニューに出す、お気に入りとライブラリのプレイリストを読んでおく
         .task(id: album?.id) {
             if let album { await trackActions.load(trackIDs: album.tracks.map(\.id)) }
+        }
+        .task(id: album?.id) {
+            shelves = nil
+            guard let id = album?.id else { return }
+            shelves = await AppleMusicCatalog.shared.albumShelves(id: id)
+        }
+        .sheet(isPresented: $showsNotes) {
+            if let album, let notes = album.notes { AlbumNotesSheet(title: album.name, notes: notes) }
         }
         .trackActionsPresentation(trackActions)
     }
@@ -131,20 +158,13 @@ struct AlbumPage: View {
                     .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
                     .listRowSeparator(.hidden)
                     .listRowBackground(Color.clear)
-                if let errorText {
-                    Text(errorText)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                }
             }
             ForEach(discs(album), id: \.disc) { group in
                 Section {
                     ForEach(group.tracks) { track in
                         row(track, in: album)
                             .listRowBackground(Color.clear)
-                            .listRowSeparatorTint(.white.opacity(0.15))
+                            .listRowSeparatorTint(secondaryText.opacity(0.3))
                     }
                 } header: {
                     if album.hasManyDiscs {
@@ -157,73 +177,150 @@ struct AlbumPage: View {
                 }
             }
             footer(album)
-                // 曲の番号の左にそろえる
-                .listRowInsets(EdgeInsets(top: 4, leading: 22, bottom: 8, trailing: 20))
+                .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 8, trailing: 20))
                 .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
+            // その他の作品・おすすめコンテンツ・他のおすすめ。ミュージックアプリと同じく、少し暗い帯に載せる
+            if let shelves, !(shelves.moreByArtist.isEmpty && shelves.appearsOn.isEmpty && shelves.related.isEmpty) {
+                shelfSection(album, shelves)
+                    .listRowInsets(EdgeInsets())
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(AlbumTint.darker(background, by: 0.78))
+            }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
     }
 
+    /// ミュージックアプリのアルバムの画面と同じ並び: ジャケット・アルバム名・アーティスト・ジャンルと年と音の形式・
+    /// シャッフルと「再生」と「＋」・紹介文（2行。「さらに表示」で全部）・区切りの線
     private func header(_ album: MusicAlbum) -> some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 0) {
             // 大きい表示なので角丸は8pt（ガイドライン）。画面の幅の3分の2ほど
-            Artwork(url: album.artworkURL, size: 270, cornerRadius: 8)
-                .shadow(color: .black.opacity(0.35), radius: 18, y: 10)
+            Artwork(url: album.artworkURL, size: 266, cornerRadius: 8)
+                .shadow(color: .black.opacity(0.3), radius: 14, y: 8)
                 .padding(.top, 8)
-                .padding(.bottom, 18)
+                .padding(.bottom, 20)
             Text(album.name)
                 .font(.title2.bold())
                 .multilineTextAlignment(.center)
                 .contextMenu { Text(album.name) }
             // タップすると、アーティストのページへ移る（共演なら誰のページか選ぶ）
             artistName(album)
-            Text([Self.kindLabel(album.kind), album.year.map { "\($0)年" }].compactMap { $0 }.joined(separator: " · "))
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.6))
                 .padding(.top, 2)
-            // Dolby Atmos・ロスレス（ミュージックアプリと同じく、種類と年の下に）
-            if !album.audioBadges.isEmpty {
-                HStack(spacing: 6) {
-                    ForEach(album.audioBadges, id: \.self) { AudioBadgeLabel(badge: $0) }
-                }
-                .padding(.top, 4)
-            }
-            HStack(spacing: 18) {
+            metaLine(album)
+                .padding(.top, 8)
+            HStack(spacing: 14) {
                 // シャッフル（丸いボタン）
                 Button { shuffle(album) } label: {
                     Image(systemName: "shuffle")
-                        .font(.title3.weight(.semibold))
-                        .frame(width: 54, height: 54)
+                        .font(.body.weight(.semibold))
+                        .frame(width: 48, height: 48)
                         .background(.white.opacity(0.14), in: Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("シャッフル再生")
-                // 再生（白い横長のボタン）
+                // 再生（白い横長のボタン。文字は黒）
                 Button {
                     if let first = album.tracks.first { play(first, in: album, shuffle: false) }
                 } label: {
                     Label("再生", systemImage: "play.fill")
                         .labelStyle(.titleAndIcon)
-                        .font(.headline)
-                        .foregroundStyle(background)
-                        .frame(width: 180, height: 54)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.black)
+                        .frame(width: 160, height: 48)
                         .background(.white, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                // 左右を同じ幅にして、再生のボタンを真ん中に置く
-                Color.clear.frame(width: 54, height: 54)
+                // ライブラリに追加（丸いボタン）
+                Button { addToLibrary(album) } label: {
+                    Group {
+                        if isAddingToLibrary {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: addedToLibrary ? "checkmark" : "plus")
+                                .font(.body.weight(.semibold))
+                                .contentTransition(.symbolEffect(.replace))
+                        }
+                    }
+                    .frame(width: 48, height: 48)
+                    .background(.white.opacity(0.14), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(addedToLibrary || isAddingToLibrary)
+                .accessibilityLabel(addedToLibrary ? "ライブラリに追加済み" : "ライブラリに追加")
             }
             // 曲をタップして鳴らし始めている間も、上のボタンは薄くしない（その曲の行にだけ読み込み中を出す）。
             // 続けて押されても、鳴らし始めている間は play が受け付けない
             .disabled(!canControl || album.tracks.isEmpty)
             .opacity(canControl ? 1 : 0.4)
             .padding(.top, 18)
-            .padding(.bottom, 10)
+            if let notes = album.notes {
+                notesView(notes)
+                    .padding(.top, 20)
+            }
+            Rectangle()
+                .fill(secondaryText.opacity(0.3))
+                .frame(height: 0.5)
+                .padding(.top, album.notes == nil ? 20 : 14)
         }
         .foregroundStyle(.white)
         .frame(maxWidth: .infinity)
+    }
+
+    /// 「R&B／ソウル · 2023年 · ∿ ロスレス」（シングルなどは種類も前に付ける）
+    private func metaLine(_ album: MusicAlbum) -> some View {
+        let parts = [album.kind == .album ? nil : Self.kindLabel(album.kind), album.genre, album.year.map { "\($0)年" }]
+            .compactMap { $0 }
+        return HStack(spacing: 4) {
+            Text(parts.joined(separator: " · "))
+            ForEach(album.audioBadges, id: \.self) { badge in
+                Text("·")
+                AudioBadgeInline(badge: badge)
+            }
+        }
+        .font(.footnote.weight(.semibold))
+        .foregroundStyle(secondaryText)
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
+    }
+
+    /// 紹介文の初めの2行。切れているときは、2行目の終わりに「さらに表示」（押すと全部をシートで出す）
+    private func notesView(_ notes: String) -> some View {
+        let truncated = notesFullHeight > notesShownHeight + 1
+        return Button { showsNotes = true } label: {
+            Text(notes)
+                .font(.subheadline)
+                .foregroundStyle(secondaryText)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { notesShownHeight = $0 }
+                // 同じ幅で全部を描いたときの高さ（見えない）
+                .background(alignment: .top) {
+                    Text(notes)
+                        .font(.subheadline)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .hidden()
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { notesFullHeight = $0 }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if truncated {
+                        Text("さらに表示")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.leading, 28)
+                            .background(LinearGradient(stops: [.init(color: background.opacity(0), location: 0),
+                                                               .init(color: background, location: 0.5)],
+                                                       startPoint: .leading, endPoint: .trailing))
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!truncated)
+        .accessibilityLabel(notes)
+        .accessibilityHint(truncated ? "紹介文を全部表示" : "")
     }
 
     private func row(_ track: MusicAlbum.Track, in album: MusicAlbum) -> some View {
@@ -240,18 +337,28 @@ struct AlbumPage: View {
                 } else {
                     Text("\(track.number)")
                         .font(.body.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.6))
+                        .foregroundStyle(tertiaryText)
                 }
             }
-            .frame(width: 30, alignment: .center)
-            .padding(.trailing, 14)
+            .frame(width: 24, alignment: .center)
+            // お気に入りの曲は、番号の左に星（ミュージックアプリと同じ）
+            .overlay(alignment: .leading) {
+                if trackActions.isFavorite(track.id) {
+                    Image(systemName: "star.fill")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(tertiaryText)
+                        .offset(x: -12)
+                        .accessibilityLabel("お気に入り")
+                }
+            }
+            .padding(.trailing, 10)
             VStack(alignment: .leading, spacing: 2) {
                 Text(track.title)
-                    .font(.body.weight(.medium))
+                    .font(.body)
                     .lineLimit(1)
                 // アルバムのアーティストと違う曲（客演など）だけ、曲のアーティストを出す
                 if track.artist != album.artist {
-                    Text(track.artist).font(.footnote).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                    Text(track.artist).font(.footnote).foregroundStyle(secondaryText).lineLimit(1)
                 }
             }
             .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
@@ -279,12 +386,13 @@ struct AlbumPage: View {
                     .frame(width: 40, height: 40)
                     .contentShape(Rectangle())
             }
-            // メニューの記号は白（ミュージックアプリと同じ。ページの色にしない）
-            .tint(.white)
+            // 曲の「…」は薄い文字の色（ミュージックアプリと同じ）
+            .tint(secondaryText)
+            .foregroundStyle(secondaryText)
             .accessibilityLabel("その他")
         }
         .foregroundStyle(.white)
-        .frame(minHeight: 56)
+        .frame(minHeight: 50)
         .contentShape(Rectangle())
         .onTapGesture { if canControl { play(track, in: album) } }
         .accessibilityAddTraits(.isButton)
@@ -292,13 +400,25 @@ struct AlbumPage: View {
         .listRowInsets(EdgeInsets(top: 0, leading: 14, bottom: 0, trailing: 10))
     }
 
+    /// 曲の一覧の下: Apple Digital Master・発売日・曲数と長さ・権利の表記（ミュージックアプリと同じ）と、ミュージックで開くリンク
     private func footer(_ album: MusicAlbum) -> some View {
         let minutes = album.tracks.reduce(0) { $0 + $1.durationMs } / 60_000
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 4) {
+            if album.isAppleDigitalMaster {
+                HStack(spacing: 6) {
+                    DigitalMasterGlyph()
+                        .stroke(style: StrokeStyle(lineWidth: 1.4, lineJoin: .round))
+                        .frame(width: 15, height: 13)
+                    Text("Apple Digital Master")
+                }
+                .padding(.bottom, 14)
+            }
             if let date = Self.releaseLabel(album.releaseDate) { Text(date) }
             Text("\(album.tracks.count)曲、\(minutes)分")
+            if let copyright = album.copyright { Text(copyright) }
             if !canControl {
                 Text("曲を再生するには、ミュージックへのアクセスを許可してください（Apple Music に登録している必要があります）。")
+                    .padding(.top, 8)
             }
             // 提供元の表示と、ミュージックのアルバムのページへのリンク
             Button {
@@ -310,18 +430,70 @@ struct AlbumPage: View {
                 }
             }
             .buttonStyle(.plain)
-            .padding(.top, 8)
+            .padding(.top, 14)
         }
-        .font(.footnote)
-        .foregroundStyle(.white.opacity(0.6))
+        .font(.subheadline)
+        .foregroundStyle(secondaryText)
         .padding(.vertical, 16)
+    }
+
+    /// 下の段: 「〇〇のその他の作品 ＞」「おすすめコンテンツ」「他のおすすめ」の横に送れる並び
+    private func shelfSection(_ album: MusicAlbum, _ shelves: AlbumShelves) -> some View {
+        VStack(alignment: .leading, spacing: 28) {
+            if !shelves.moreByArtist.isEmpty {
+                shelf("\(album.artist)のその他の作品", items: shelves.moreByArtist) {
+                    if let artist = album.artists.first { next = .artist(artist) }
+                }
+            }
+            if !shelves.appearsOn.isEmpty {
+                shelf("おすすめコンテンツ", items: shelves.appearsOn)
+            }
+            if !shelves.related.isEmpty {
+                shelf("他のおすすめ", items: shelves.related)
+            }
+        }
+        .padding(.vertical, 28)
+    }
+
+    private func shelf(_ title: String, items: [MusicShelfItem], onSeeAll: (() -> Void)? = nil) -> some View {
+        let heading = HStack(spacing: 4) {
+            Text(title).font(.title3.bold()).lineLimit(1)
+            if onSeeAll != nil {
+                Image(systemName: "chevron.right").font(.title3.weight(.semibold)).foregroundStyle(.white.opacity(0.6))
+            }
+        }
+        .foregroundStyle(.white)
+        return VStack(alignment: .leading, spacing: 12) {
+            // 「＞」のある見出しだけ押せる（押せない見出しをボタンにすると薄く見える）
+            Group {
+                if let onSeeAll {
+                    Button(action: onSeeAll) { heading }.buttonStyle(.plain)
+                } else {
+                    heading
+                }
+            }
+            .padding(.horizontal, 20)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 12) {
+                    ForEach(items) { item in
+                        Button {
+                            next = item.kind == .playlist ? .playlist(item.id) : .album(item.id)
+                        } label: {
+                            MusicCard(item: item, size: 150)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 20)
+            }
+        }
     }
 
     @ViewBuilder
     private func artistName(_ album: MusicAlbum) -> some View {
         let text = Text(album.artist)
-            .font(.title3)
-            .foregroundStyle(.white.opacity(0.9))
+            .font(.title2.weight(.semibold))
+            .foregroundStyle(.white)
             .multilineTextAlignment(.center)
         if album.artists.count > 1 {
             Menu {
@@ -355,13 +527,25 @@ struct AlbumPage: View {
     private func play(_ track: MusicAlbum.Track, in album: MusicAlbum, shuffle: Bool? = nil) {
         guard playingID == nil else { return }
         playingID = track.id
-        errorText = nil
         Task {
             defer { playingID = nil }
             do {
                 try await model.play(album: album, fromTrack: track.id, shuffle: shuffle)
             } catch {
-                errorText = PlayerSheet.message(for: error)
+                TopBanner.shared.error(PlayerSheet.message(for: error))
+            }
+        }
+    }
+
+    private func addToLibrary(_ album: MusicAlbum) {
+        isAddingToLibrary = true
+        Task {
+            defer { isAddingToLibrary = false }
+            do {
+                try await AppleMusicCatalog.shared.addAlbumToLibrary(id: album.id)
+                withAnimation { addedToLibrary = true }
+            } catch {
+                TopBanner.shared.error(PlayerSheet.message(for: error))
             }
         }
     }
@@ -401,6 +585,50 @@ struct AlbumPage: View {
     }
 }
 
+/// 紹介文を全部出すシート（「さらに表示」。ミュージックアプリと同じく、左上に閉じるボタン・真ん中にアルバム名）
+private struct AlbumNotesSheet: View {
+    let title: String
+    let notes: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                Text(title)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .padding(.horizontal, 64)
+                HStack {
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                            .font(.body.weight(.semibold))
+                            .frame(width: 44, height: 44)
+                            .background(.white.opacity(0.14), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("閉じる")
+                    Spacer()
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
+            .padding(.bottom, 12)
+            ScrollView {
+                Text(notes)
+                    .font(.body.weight(.semibold))
+                    .lineSpacing(4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 40)
+                    .textSelection(.enabled)
+            }
+        }
+        .foregroundStyle(.white)
+        .presentationBackground(Color(white: 0.11))
+        .environment(\.colorScheme, .dark)
+    }
+}
+
 /// ジャケットの色から、背景の色を決める（ミュージックアプリのアルバムの画面と同じく、ジャケットの平均の色を暗くしたもの）
 enum AlbumTint {
     private static let context = CIContext(options: [.workingColorSpace: NSNull()])
@@ -414,6 +642,28 @@ enum AlbumTint {
         guard let (data, _) = try? await URLSession.shared.data(from: url),
               let image = CIImage(data: data) else { return nil }
         return await Task.detached(priority: .utility) { average(of: image) }.value
+    }
+
+    /// 背景の色の上の薄い文字の色（色味を少し残した明るい色。ミュージックアプリのアルバムの画面で測った色に合わせる）
+    static func secondaryText(for background: Color, brightness: Double = 0.84) -> Color {
+        var hue: CGFloat = 0, saturation: CGFloat = 0, value: CGFloat = 0, alpha: CGFloat = 0
+        UIColor(background).getHue(&hue, saturation: &saturation, brightness: &value, alpha: &alpha)
+        return Color(hue: hue, saturation: min(saturation * 0.32, 0.3), brightness: brightness)
+    }
+
+    /// ページの背景の色。Apple Music が作品ごとに決めているジャケットの背景の色を、色味を強めて暗くする
+    /// （ミュージックアプリで測ると、明るさは約0.68倍・鮮やかさは約1.5倍）
+    static func pageBackground(red: Double, green: Double, blue: Double) -> Color {
+        var hue: CGFloat = 0, saturation: CGFloat = 0, brightness: CGFloat = 0, alpha: CGFloat = 0
+        UIColor(red: red, green: green, blue: blue, alpha: 1).getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
+        return Color(hue: hue, saturation: min(saturation * 1.5, 1), brightness: min(max(brightness * 0.68, 0.12), 0.32))
+    }
+
+    /// 同じ色味で暗くした色
+    static func darker(_ color: Color, by factor: Double) -> Color {
+        var hue: CGFloat = 0, saturation: CGFloat = 0, brightness: CGFloat = 0, alpha: CGFloat = 0
+        UIColor(color).getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
+        return Color(hue: hue, saturation: saturation, brightness: brightness * factor)
     }
 
     private static func average(of image: CIImage) -> (background: Color, accent: Color)? {

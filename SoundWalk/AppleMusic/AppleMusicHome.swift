@@ -420,12 +420,12 @@ extension AppleMusicCatalog {
 
     // MARK: - 読んだものを覚えておく
 
-    private func remember(_ album: Album) -> MusicShelfItem {
+    func remember(_ album: Album) -> MusicShelfItem {
         MusicShelfItem(id: album.id.rawValue, kind: .album, title: album.title, subtitle: album.artistName,
                        artwork: album.artwork)
     }
 
-    private func remember(_ playlist: Playlist) -> MusicShelfItem {
+    func remember(_ playlist: Playlist) -> MusicShelfItem {
         playlists[playlist.id.rawValue] = playlist
         return MusicShelfItem(id: playlist.id.rawValue, kind: .playlist, title: playlist.name,
                               subtitle: playlist.curatorName ?? "プレイリスト", artwork: playlist.artwork)

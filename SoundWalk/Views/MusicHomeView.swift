@@ -49,7 +49,6 @@ struct MusicHomeView: View {
     @State private var shelf: MusicHomeSection?
     @State private var genre: MusicGenreTile?
     @State private var playingID: String?
-    @State private var errorText: String?
     @AppStorage("musicRecentSearches") private var recentStore = ""
 
     private var term: String { query.trimmingCharacters(in: .whitespaces) }
@@ -84,12 +83,6 @@ struct MusicHomeView: View {
         }
         .safeAreaInset(edge: .bottom) {
             VStack(spacing: 8) {
-                if let errorText {
-                    Text(errorText)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .padding(.horizontal, 20)
-                }
                 if model.coordinator.isRecording && showsNowPlayingBar {
                     NowPlayingBar(nowPlaying: model.coordinator.nowPlaying, compactness: 0, onTap: onOpenPlayer)
                         .padding(.horizontal, 16)
@@ -130,7 +123,7 @@ struct MusicHomeView: View {
                 MusicItemAction.prefetch(found.top)
                 category = SearchCategory.allCases.first { !found.items(in: $0).isEmpty } ?? .top
             } catch {
-                if !Task.isCancelled { errorText = PlayerSheet.message(for: error) }
+                if !Task.isCancelled { TopBanner.shared.error(PlayerSheet.message(for: error)) }
             }
         }
     }
@@ -295,7 +288,6 @@ struct MusicHomeView: View {
     // MARK: - 操作
 
     private func open(_ item: MusicShelfItem) {
-        errorText = nil
         if MusicItemAction.needsCatalogMatch(item) {
             guard playingID == nil else { return }
             playingID = item.id
@@ -304,7 +296,7 @@ struct MusicHomeView: View {
                 if let route = await MusicItemAction.catalogRoute(for: item) {
                     next = route
                 } else {
-                    errorText = "Apple Musicのカタログに見つかりません"
+                    TopBanner.shared.error("Apple Musicのカタログに見つかりません")
                 }
             }
             return
@@ -320,7 +312,7 @@ struct MusicHomeView: View {
             do {
                 try await MusicItemAction.play(item, model: model)
             } catch {
-                errorText = PlayerSheet.message(for: error)
+                TopBanner.shared.error(PlayerSheet.message(for: error))
             }
         }
     }
@@ -764,15 +756,11 @@ struct MusicShelfPage: View {
     @Environment(\.showsNowPlayingBar) private var showsNowPlayingBar
     @State private var next: MusicRoute?
     @State private var playingID: String?
-    @State private var errorText: String?
 
     var body: some View {
         GeometryReader { proxy in
             let size = (proxy.size.width - 20 * 2 - 14) / 2
             ScrollView {
-                if let errorText {
-                    Text(errorText).font(.footnote).foregroundStyle(.red).padding(.horizontal, 20)
-                }
                 LazyVGrid(columns: [GridItem(.fixed(size), spacing: 14), GridItem(.fixed(size))], alignment: .leading,
                           spacing: 20) {
                     ForEach(section.items) { item in
@@ -797,7 +785,6 @@ struct MusicShelfPage: View {
     }
 
     private func open(_ item: MusicShelfItem) {
-        errorText = nil
         if MusicItemAction.needsCatalogMatch(item) {
             guard playingID == nil else { return }
             playingID = item.id
@@ -806,7 +793,7 @@ struct MusicShelfPage: View {
                 if let route = await MusicItemAction.catalogRoute(for: item) {
                     next = route
                 } else {
-                    errorText = "Apple Musicのカタログに見つかりません"
+                    TopBanner.shared.error("Apple Musicのカタログに見つかりません")
                 }
             }
             return
@@ -822,7 +809,7 @@ struct MusicShelfPage: View {
             do {
                 try await MusicItemAction.play(item, model: model)
             } catch {
-                errorText = PlayerSheet.message(for: error)
+                TopBanner.shared.error(PlayerSheet.message(for: error))
             }
         }
     }
@@ -894,16 +881,12 @@ struct MusicGenrePage: View {
     @State private var next: MusicRoute?
     @State private var shelf: MusicHomeSection?
     @State private var playingID: String?
-    @State private var errorText: String?
 
     var body: some View {
         Group {
             if let sections {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 30) {
-                        if let errorText {
-                            Text(errorText).font(.footnote).foregroundStyle(.red).padding(.horizontal, 20)
-                        }
                         if sections.isEmpty {
                             ContentUnavailableView("まだ何もありません", systemImage: "music.note.list")
                         }
@@ -942,7 +925,6 @@ struct MusicGenrePage: View {
     }
 
     private func open(_ item: MusicShelfItem) {
-        errorText = nil
         if MusicItemAction.needsCatalogMatch(item) {
             guard playingID == nil else { return }
             playingID = item.id
@@ -951,7 +933,7 @@ struct MusicGenrePage: View {
                 if let route = await MusicItemAction.catalogRoute(for: item) {
                     next = route
                 } else {
-                    errorText = "Apple Musicのカタログに見つかりません"
+                    TopBanner.shared.error("Apple Musicのカタログに見つかりません")
                 }
             }
             return
@@ -967,7 +949,7 @@ struct MusicGenrePage: View {
             do {
                 try await MusicItemAction.play(item, model: model)
             } catch {
-                errorText = PlayerSheet.message(for: error)
+                TopBanner.shared.error(PlayerSheet.message(for: error))
             }
         }
     }
@@ -998,7 +980,6 @@ struct PlaylistPage: View {
     @State private var page: MusicPlaylistPage?
     @State private var loadError: String?
     @State private var playingID: String?
-    @State private var errorText: String?
     @State private var showsTitle = false
     @State private var expandsDescription = false
     @State private var added = false
@@ -1061,14 +1042,6 @@ struct PlaylistPage: View {
                     }
                 if let description = page.description {
                     descriptionView(description)
-                }
-                if let errorText {
-                    Text(errorText)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 20)
-                        .padding(.top, 8)
                 }
                 Rectangle().fill(.white.opacity(0.15)).frame(height: 0.5)
                     .padding(.leading, 20)
@@ -1260,25 +1233,23 @@ struct PlaylistPage: View {
     private func play(_ page: MusicPlaylistPage, from index: Int, shuffle: Bool) {
         guard playingID == nil, page.tracks.indices.contains(index) else { return }
         playingID = page.tracks[index].id
-        errorText = nil
         Task {
             defer { playingID = nil }
             do {
                 try await model.playPlaylist(id: page.id, from: index, shuffle: shuffle)
             } catch {
-                errorText = PlayerSheet.message(for: error)
+                TopBanner.shared.error(PlayerSheet.message(for: error))
             }
         }
     }
 
     private func add(_ page: MusicPlaylistPage) {
-        errorText = nil
         Task {
             do {
                 try await AppleMusicCatalog.shared.addPlaylistToLibrary(id: page.id)
                 withAnimation { added = true }
             } catch {
-                errorText = PlayerSheet.message(for: error)
+                TopBanner.shared.error(PlayerSheet.message(for: error))
             }
         }
     }

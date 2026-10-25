@@ -73,6 +73,7 @@ final class AppleMusicCatalog {
     private(set) var subscription: MusicSubscription?
     /// ミュージックのタブで読んだプレイリスト・ステーション（`AppleMusicHome.swift`。開く・再生するときに使う）
     var playlists: [String: Playlist] = [:]
+    private var albumShelvesCache: [String: AlbumShelves] = [:]
     var playlistTracks: [String: [Track]] = [:]
     var stations: [String: Station] = [:]
     /// 検索の「カテゴリーを探す」のジャンル（ジャンルのページでチャートを読むときに使う）
@@ -188,8 +189,63 @@ final class AppleMusicCatalog {
                                   artists: artists, kind: Self.kind(of: album),
                                   releaseDate: album.releaseDate.map(Self.dateString),
                                   artworkURL: album.artwork?.url(width: 1000, height: 1000), tracks: items,
-                                  webURL: album.url, audioBadges: AudioBadge.badges(for: album.audioVariants))
+                                  webURL: album.url, audioBadges: AudioBadge.badges(for: album.audioVariants),
+                                  genre: album.genreNames.first { $0 != "ミュージック" && $0 != "Music" },
+                                  notes: (album.editorialNotes?.standard ?? album.editorialNotes?.short).flatMap(Self.plainText),
+                                  copyright: album.copyright,
+                                  isAppleDigitalMaster: album.isAppleDigitalMaster ?? false,
+                                  artworkBackground: album.artwork?.backgroundColor.flatMap(Self.rgb))
         return result
+    }
+
+    /// 色を赤・緑・青（sRGB の 0〜1）にする
+    private static func rgb(_ color: CGColor) -> [Double]? {
+        guard let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+              let converted = color.converted(to: srgb, intent: .defaultIntent, options: nil),
+              let c = converted.components, c.count >= 3 else { return nil }
+        return [Double(c[0]), Double(c[1]), Double(c[2])]
+    }
+
+    /// 紹介文の HTML の印（<i>・<br> など）を外す
+    private static func plainText(_ html: String) -> String? {
+        let text = html
+            .replacingOccurrences(of: "<br\\s*/?>", with: "\n", options: .regularExpression)
+            .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
+    /// アルバムをライブラリに追加する（アルバムのページの「＋」）
+    func addAlbumToLibrary(id: String) async throws {
+        let request = MusicCatalogResourceRequest<Album>(matching: \.id, equalTo: MusicItemID(id))
+        guard let album = try await request.response().items.first else { throw AppleMusicError.notInCatalog }
+        try await MusicLibrary.shared.add(album)
+    }
+
+    /// アルバムのページの下の段（ミュージックアプリと同じ）: アーティストのその他の作品・このアルバムが入っているプレイリスト
+    /// （おすすめコンテンツ）・似たアルバム（他のおすすめ）。読めなかった段は空
+    func albumShelves(id: String) async -> AlbumShelves {
+        if let cached = albumShelvesCache[id] { return cached }
+        var shelves = AlbumShelves()
+        var request = MusicCatalogResourceRequest<Album>(matching: \.id, equalTo: MusicItemID(id))
+        request.properties = [.artists, .appearsOn, .relatedAlbums]
+        if let album = try? await request.response().items.first {
+            shelves.appearsOn = (album.appearsOn ?? []).prefix(12).map(remember)
+            shelves.related = (album.relatedAlbums ?? []).prefix(12).map(remember)
+            if let artist = album.artists?.first, let detailed = try? await artist.with([.albums]) {
+                // その他の作品は、アーティスト名ではなく発売年を下に出す（ミュージックアプリと同じ）
+                shelves.moreByArtist = (detailed.albums ?? []).filter { $0.id.rawValue != id }.prefix(12).map { album in
+                    MusicShelfItem(id: album.id.rawValue, kind: .album, title: album.title,
+                                   subtitle: album.releaseDate.map { "\(Calendar.current.component(.year, from: $0))年" },
+                                   artwork: album.artwork)
+                }
+            }
+        }
+        albumShelvesCache[id] = shelves
+        return shelves
     }
 
     /// 曲のアーティスト（名前と ID。共演なら複数）
@@ -247,13 +303,23 @@ final class AppleMusicCatalog {
                 TopTrack(track: Self.trackInfo(song), year: song.releaseDate.map { Self.dateString($0).prefix(4) }.map(String.init))
             }
         }
-        let albums = artist.albums.map { albums in
+        // 作品は一度に一部しか返ってこないので、続きも読む（作品がとても多いアーティストでも、読みすぎないよう数回まで）
+        var allAlbums: [Album]? = artist.albums.map(Array.init)
+        var batch = artist.albums
+        for _ in 0..<4 {
+            guard let current = batch, current.hasNextBatch, let next = try? await current.nextBatch() else { break }
+            allAlbums?.append(contentsOf: next)
+            batch = next
+        }
+        // 新しい順（ミュージックアプリと同じリリース順。発売日の分からない作品は最後）
+        let albums = allAlbums.map { albums in
             albums.map { album in
                 AlbumSummary(id: album.id.rawValue, name: album.title, kind: Self.kind(of: album),
                                     releaseDate: album.releaseDate.map(Self.dateString),
                                     artworkURL: album.artwork?.url(width: 600, height: 600),
                                     totalTracks: album.trackCount)
             }
+            .sorted { ($0.releaseDate ?? "") > ($1.releaseDate ?? "") }
         }
         return ArtistPageContent(id: id, name: artist.name, imageURL: artist.artwork?.url(width: 1500, height: 1500),
                                  topTracks: topTracks, albums: albums)

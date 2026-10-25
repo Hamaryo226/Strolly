@@ -68,6 +68,10 @@ targets:
         NSAppleMusicUsageDescription: Apple Music の曲をアプリの中で再生し、聴いた曲と再生位置を歩いたルートと結びつけるために使います。アルバム・アーティストのページやプレイリストの保存にも使います。
         NSMotionUsageDescription: 歩いた距離や、止まっていた・乗り物に乗っていた時間を見て、曲ごとのルートをより正確に補正するために使います。データはこのiPhoneの中だけで使います。
         UIBackgroundModes: [location, audio]
+        # 記録の日の画面で、散歩中に撮った写真をルートに出す（WalkPhotos。押したときだけ聞く）
+        NSPhotoLibraryUsageDescription: 曲を聴きながら歩いている間に撮った写真を、記録したルートの上に出すために使います。写真はこのiPhoneの中で読むだけで、どこにも送りません。
+        # 曲を聴きながら歩いている間のライブアクティビティ（WalkActivity）
+        NSSupportsLiveActivities: true
         # 開発用に書き出した移動ログ（書類の MovementLogs）を、ファイルアプリや Mac の Finder から取り出せるようにする
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true

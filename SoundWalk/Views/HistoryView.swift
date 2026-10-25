@@ -4,49 +4,110 @@ import SoundWalkCore
 import SwiftData
 import SwiftUI
 
-/// 設定。記録・ルートの補正・歌詞・再生履歴・Apple Music
+/// 設定。iOS の設定アプリと同じく、まとまりごとの項目ボタンを並べ、中身は1つ下のページに置く
+/// （Apple Music・記録とルート・通知・歌詞・データ）。設定の中では下のタブバーを出さない
 struct HistoryView: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.openURL) private var openURL
-    @AppStorage("crossfadeSeconds") private var crossfade: Double = 0
     @AppStorage("onboardingCompleted") private var onboardingCompleted = true
     @AppStorage(LyricsSettings.key) private var showsLyrics = true
-    @AppStorage(LyricsSettings.onMapKey) private var showsLyricsOnMap = true
-    @AppStorage(LyricsSettings.sweepKey) private var sweepsLyrics = true
-    @AppStorage(LyricsSettings.translationKey) private var showsLyricsTranslation = true
-    @AppStorage(LyricsSettings.transliterationKey) private var showsLyricsTransliteration = false
-    @AppStorage(LyricsSettings.lrclibKey) private var usesLRCLIB = true
     @Environment(\.modelContext) private var modelContext
     /// 再生履歴の件数（開いたとき・戻ってきたとき・記録が変わったときに数える。`@Query` で全部を読まない）
     @State private var playCount = 0
-    @State private var notifiesPlaceMemories = PlaceMemories.Settings.isEnabled
     @Environment(\.dismiss) private var dismiss
     /// 開発者向けのページを出すか（デバッグビルドと TestFlight のビルド）
     @State private var showsDeveloperTools = BuildChannel.isDebug
 
     var body: some View {
         List {
-            // 再生履歴と、記録できる場面の説明（いちばん使うものを上に）
             Section {
                 NavigationLink {
-                    RecordsView()
+                    AppleMusicSettingsView()
                 } label: {
-                    SettingLabel("記録", symbol: "map", tint: .green)
+                    SettingLabel("Apple Music", symbol: "music.note", tint: .pink) {
+                        Text(model.musicAccessStatus == .authorized ? "許可" : "未許可")
+                    }
                 }
                 NavigationLink {
-                    PlayHistoryView()
+                    RecordingSettingsView()
                 } label: {
-                    SettingLabel("再生履歴", symbol: "clock", tint: .blue) {
+                    SettingLabel("記録とルート", symbol: "record.circle", tint: .red) {
+                        Text(model.isAutoRecordingEnabled ? "常時記録" : "オフ")
+                    }
+                }
+                NavigationLink {
+                    NotificationSettingsView()
+                } label: {
+                    SettingLabel("通知とライブアクティビティ", symbol: "bell.badge.fill", tint: .orange)
+                }
+                NavigationLink {
+                    LyricsSettingsView()
+                } label: {
+                    SettingLabel("歌詞", symbol: "quote.bubble", tint: .purple) {
+                        Text(showsLyrics ? "オン" : "オフ")
+                    }
+                }
+            }
+
+            Section {
+                NavigationLink {
+                    DataSettingsView(playCount: playCount)
+                } label: {
+                    SettingLabel("データ", symbol: "square.stack.3d.up.fill", tint: .blue) {
                         Text("\(playCount)件")
                     }
                 }
                 NavigationLink {
-                    RecordingLimitsView()
+                    ExternalServicesView().settingsPage()
                 } label: {
-                    SettingLabel("記録できる場面・できない場面", symbol: "questionmark.circle", tint: .indigo)
+                    SettingLabel("外部に送る情報", symbol: "hand.raised.fill", tint: .gray)
                 }
             }
 
+            Section {
+                // 設定は地図の上に重ねて開いているので、閉じてから出す（閉じないと設定の下に隠れる）
+                Button("使い方をもう一度見る") {
+                    dismiss()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { onboardingCompleted = false }
+                }
+            }
+
+            // 開発・デバッグ用の項目は1ページにまとめ、デバッグビルドと TestFlight のビルドだけに出す（App Store では出さない）
+            if showsDeveloperTools {
+                Section {
+                    NavigationLink {
+                        DeveloperSettingsView().settingsPage()
+                    } label: {
+                        SettingLabel("開発者向け", symbol: "hammer.fill", tint: .gray)
+                    }
+                } footer: {
+                    Text("移動ログの書き出し・診断（デバッグビルドでは、非公式の歌詞の取得元・疑似再生・デモの記録も）。テスト用のビルドだけに出ます。")
+                }
+            }
+        }
+        .navigationTitle("設定")
+        .settingsPage()
+        .onAppear { countPlays() }
+        .onChange(of: RecordChanges.shared.version) { countPlays() }
+        .task {
+            if !showsDeveloperTools, await BuildChannel.isTestFlight() { showsDeveloperTools = true }
+        }
+    }
+}
+
+extension View {
+    /// 設定の中のページ。下のタブバー（と再生中の曲のバー）を出さない
+    func settingsPage() -> some View {
+        toolbar(.hidden, for: .tabBar)
+    }
+}
+
+/// 設定 > Apple Music（ミュージックへのアクセス・メンバーシップ）
+private struct AppleMusicSettingsView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        List {
             Section {
                 LabeledContent {
                     Text(model.musicAccessStatus == .authorized ? "許可" : "許可されていません")
@@ -62,12 +123,23 @@ struct HistoryView: View {
                 } else {
                     AppleMusicMembershipRow()
                 }
-            } header: {
-                Text("Apple Music")
             } footer: {
                 Text("アプリの中で再生した曲を記録します（「ミュージック」アプリで鳴らしている曲は記録しません）。アプリの中で曲を再生するには、Apple Musicのメンバーシップが必要です。Apple Accountは、iPhoneでサインインしているものを使います。")
             }
+        }
+        .navigationTitle("Apple Music")
+        .settingsPage()
+    }
+}
 
+/// 設定 > 記録とルート（常時記録・クロスフェード・位置情報・ルートの補正）
+private struct RecordingSettingsView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.openURL) private var openURL
+    @AppStorage("crossfadeSeconds") private var crossfade: Double = 0
+
+    var body: some View {
+        List {
             Section {
                 Toggle(isOn: Binding(
                     get: { model.isAutoRecordingEnabled },
@@ -84,6 +156,11 @@ struct HistoryView: View {
                     Text(locationStatus)
                 } label: {
                     SettingLabel("位置情報", symbol: "location.fill", tint: .blue)
+                }
+                NavigationLink {
+                    RecordingLimitsView().settingsPage()
+                } label: {
+                    SettingLabel("記録できる場面・できない場面", symbol: "questionmark.circle", tint: .indigo)
                 }
             } header: {
                 Text("記録")
@@ -122,9 +199,32 @@ struct HistoryView: View {
             } header: {
                 Text("ルートの補正")
             } footer: {
-                Text("GPSの揺れでずれたルートを道に、電車に乗っていた区間を線路に沿わせます。オフにするとGPSのままのルートに戻ります。歩数と動きで補正すると、iPhoneが記録している歩いた距離・止まっていた時間・乗り物に乗っていた時間から、通った道をより正確に選びます（このiPhoneの中だけで使います）。")
+                Text("GPSの揺れでずれたルートを道に、電車に乗っていた区間を線路に沿わせます。線路は、アプリに入れた日本の鉄道のデータを使い、どこにも問い合わせません（出典：国土数値情報（鉄道データ）（国土交通省）を加工して作成）。オフにするとGPSのままのルートに戻ります。歩数と動きで補正すると、iPhoneが記録している歩いた距離・止まっていた時間・乗り物に乗っていた時間から、通った道をより正確に選びます（このiPhoneの中だけで使います）。")
             }
+        }
+        .navigationTitle("記録とルート")
+        .settingsPage()
+    }
 
+    private var locationStatus: String {
+        let permission = model.locationPermission
+        switch permission.state {
+        case .ready: return permission.isAlways ? "常に" : "使用中のみ"
+        case .reducedAccuracy: return "おおまか"
+        case .denied: return "許可しない"
+        case .restricted: return "制限あり"
+        case .notDetermined: return "未設定"
+        }
+    }
+}
+
+/// 設定 > 通知とライブアクティビティ（前に曲を聴いた場所で知らせる・ライブアクティビティ）
+private struct NotificationSettingsView: View {
+    @State private var notifiesPlaceMemories = PlaceMemories.Settings.isEnabled
+    @AppStorage(WalkActivity.Settings.key) private var showsWalkActivity = true
+
+    var body: some View {
+        List {
             Section {
                 Toggle(isOn: Binding(get: { notifiesPlaceMemories }, set: { enabled in
                     notifiesPlaceMemories = enabled
@@ -139,83 +239,112 @@ struct HistoryView: View {
             }
 
             Section {
+                Toggle(isOn: $showsWalkActivity) {
+                    SettingLabel("ライブアクティビティ", symbol: "figure.walk", tint: .pink)
+                }
+                .onChange(of: showsWalkActivity) { _, enabled in
+                    if !enabled { WalkActivity.end() }
+                }
+            } footer: {
+                Text("アプリの中で曲を再生している間、ロック画面と Dynamic Island に、今の曲と今日の曲数・歩いた距離を出します。一時停止して10分たつと消えます。")
+            }
+        }
+        .navigationTitle("通知とライブアクティビティ")
+        .navigationBarTitleDisplayMode(.inline)
+        .settingsPage()
+    }
+}
+
+/// 設定 > 歌詞
+private struct LyricsSettingsView: View {
+    @AppStorage(LyricsSettings.key) private var showsLyrics = true
+    @AppStorage(LyricsSettings.onMapKey) private var showsLyricsOnMap = true
+    @AppStorage(LyricsSettings.sweepKey) private var sweepsLyrics = true
+    @AppStorage(LyricsSettings.translationKey) private var showsLyricsTranslation = true
+    @AppStorage(LyricsSettings.transliterationKey) private var showsLyricsTransliteration = false
+    @AppStorage(LyricsSettings.lrclibKey) private var usesLRCLIB = true
+
+    var body: some View {
+        List {
+            Section {
                 Toggle(isOn: $showsLyrics) {
                     SettingLabel("歌詞を表示", symbol: "quote.bubble", tint: .purple)
                 }
+            } footer: {
+                Text("時刻付きの歌詞が見つかった曲だけ、再生位置に合わせて歌詞を出します。")
+            }
+
+            Section {
                 Toggle(isOn: $showsLyricsOnMap) {
                     SettingLabel("地図にも歌詞を表示", symbol: "map", tint: .purple)
                 }
-                .disabled(!showsLyrics)
                 Toggle(isOn: $sweepsLyrics) {
                     SettingLabel("歌詞を塗り進める", symbol: "text.word.spacing", tint: .purple)
                 }
-                .disabled(!showsLyrics)
                 Toggle(isOn: $showsLyricsTranslation) {
                     SettingLabel("歌詞の訳を表示", symbol: "translate", tint: .purple)
                 }
-                .disabled(!showsLyrics)
                 Toggle(isOn: $showsLyricsTransliteration) {
                     SettingLabel("歌詞の読みを表示", symbol: "character.phonetic", tint: .purple)
                 }
-                .disabled(!showsLyrics)
+            } header: {
+                Text("表示")
+            } footer: {
+                Text("「歌詞を塗り進める」をオフにすると、歌っている行を1文字ずつ白くせず、行全体を白で出します。訳と読み（ローマ字など）は、Apple Musicに用意がある曲だけ、画面いっぱいの歌詞の行の下に出します。")
+            }
+            .disabled(!showsLyrics)
+
+            Section {
                 Toggle(isOn: $usesLRCLIB) {
                     SettingLabel("LRCLIBでも歌詞を探す", symbol: "magnifyingglass", tint: .purple)
                 }
-                .disabled(!showsLyrics)
                 // 覚えている歌詞（LRCLIB で見つけたもの・見つからなかった曲）を忘れ、次から新しい設定で探す
                 .onChange(of: usesLRCLIB) { Task { await LyricsService.shared.clearCache() } }
             } header: {
-                Text("歌詞")
+                Text("取得元")
             } footer: {
-                Text("時刻付きの歌詞が見つかった曲だけ、再生位置に合わせて歌詞を出します。「歌詞を塗り進める」をオフにすると、歌っている行を1文字ずつ白くせず、行全体を白で出します。訳と読み（ローマ字など）は、Apple Musicに用意がある曲だけ、画面いっぱいの歌詞の行の下に出します。「LRCLIBでも歌詞を探す」をオフにすると、Apple Musicの歌詞だけを使います（切り替えると、次の曲から反映されます）。")
+                Text("オフにすると、Apple Musicの歌詞だけを使います（切り替えると、次の曲から反映されます）。")
+            }
+            .disabled(!showsLyrics)
+        }
+        .navigationTitle("歌詞")
+        .settingsPage()
+    }
+}
+
+/// 設定 > データ（記録・再生履歴・バックアップ）
+private struct DataSettingsView: View {
+    let playCount: Int
+
+    var body: some View {
+        List {
+            Section {
+                NavigationLink {
+                    RecordsView().settingsPage()
+                } label: {
+                    SettingLabel("記録", symbol: "map", tint: .green)
+                }
+                NavigationLink {
+                    PlayHistoryView().settingsPage()
+                } label: {
+                    SettingLabel("再生履歴", symbol: "clock", tint: .blue) {
+                        Text("\(playCount)件")
+                    }
+                }
+            } footer: {
+                Text("記録は、日ごとに聴いた曲と歩いた道です。再生履歴には、記録しなかった曲（スキップ・シークしたものなど）とその理由も出ます。")
             }
 
             Section {
                 NavigationLink {
-                    ExternalServicesView()
+                    RecordBackupView().settingsPage()
                 } label: {
-                    SettingLabel("外部に送る情報", symbol: "hand.raised.fill", tint: .gray)
-                }
-            }
-
-            Section {
-                // 設定は地図の上に重ねて開いているので、閉じてから出す（閉じないと設定の下に隠れる）
-                Button("使い方をもう一度見る") {
-                    dismiss()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { onboardingCompleted = false }
-                }
-            }
-
-            // 開発・デバッグ用の項目は1ページにまとめ、デバッグビルドと TestFlight のビルドだけに出す（App Store では出さない）
-            if showsDeveloperTools {
-                Section {
-                    NavigationLink {
-                        DeveloperSettingsView()
-                    } label: {
-                        SettingLabel("開発者向け", symbol: "hammer.fill", tint: .gray)
-                    }
-                } footer: {
-                    Text("移動ログの書き出し・診断（デバッグビルドでは、非公式の歌詞の取得元・疑似再生・デモの記録も）。テスト用のビルドだけに出ます。")
+                    SettingLabel("バックアップ", symbol: "externaldrive", tint: .gray)
                 }
             }
         }
-        .navigationTitle("設定")
-        .onAppear { countPlays() }
-        .onChange(of: RecordChanges.shared.version) { countPlays() }
-        .task {
-            if !showsDeveloperTools, await BuildChannel.isTestFlight() { showsDeveloperTools = true }
-        }
-    }
-
-    private var locationStatus: String {
-        let permission = model.locationPermission
-        switch permission.state {
-        case .ready: return permission.isAlways ? "常に" : "使用中のみ"
-        case .reducedAccuracy: return "おおまか"
-        case .denied: return "許可しない"
-        case .restricted: return "制限あり"
-        case .notDetermined: return "未設定"
-        }
+        .navigationTitle("データ")
+        .settingsPage()
     }
 }
 

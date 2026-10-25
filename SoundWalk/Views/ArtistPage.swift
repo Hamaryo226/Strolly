@@ -48,7 +48,6 @@ struct ArtistPage: View {
     @State private var loadError: String?
     @State private var canControl = true
     @State private var playingID: String?
-    @State private var errorText: String?
     @State private var tint: Color?
     /// 再生中の印の色（流れている曲のジャケットの色。Dynamic Island と同じ）
     @State private var accent: Color?
@@ -94,13 +93,16 @@ struct ArtistPage: View {
         .toolbar {
             if let url = musicURL {
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    // 共有と「…」は白（ミュージックアプリと同じ。アプリの色にしない）
                     ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
+                        .tint(.white)
                         .accessibilityLabel("共有")
                     Menu {
                         Button { openURL(url) } label: { Label(MusicLinks.openLabel(artist.id), systemImage: "arrow.up.right") }
                     } label: {
                         Image(systemName: "ellipsis")
                     }
+                    .tint(.white)
                     .accessibilityLabel("その他")
                 }
             }
@@ -143,9 +145,6 @@ struct ArtistPage: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 30) {
                         heroOverlay(page, height: heroHeight)
-                        if let errorText {
-                            Text(errorText).font(.footnote).foregroundStyle(.red).padding(.horizontal, 20)
-                        }
                         if let latest = page.albums?.first { latestRelease(latest) }
                         if let top = page.topTracks, !top.isEmpty { topSongs(top) }
                         let albums = page.albums ?? []
@@ -441,13 +440,12 @@ struct ArtistPage: View {
     private func play(_ tracks: [TrackInfo], from index: Int) {
         guard playingID == nil, tracks.indices.contains(index) else { return }
         playingID = tracks[index].id
-        errorText = nil
         Task {
             defer { playingID = nil }
             do {
                 try await model.play(tracks: tracks, from: index)
             } catch {
-                errorText = PlayerSheet.message(for: error)
+                TopBanner.shared.error(PlayerSheet.message(for: error))
             }
         }
     }

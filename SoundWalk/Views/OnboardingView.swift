@@ -110,8 +110,15 @@ private struct StartStep: View {
                        primaryShowsAppleMusicIcon: !isDenied,
                        isBusy: isAsking) {
             Spacer(minLength: 40)
-            // Apple の公式のアイコンをそのまま（影を付けない。周りはアイコンの高さの 1/10 以上あける）
-            AppleMusicMark(size: 96)
+            // このアプリのアイコン（ホーム画面と同じ角丸。Apple Music のアイコンは下のボタンに付ける）
+            Image("AppIconImage")
+                .resizable()
+                .frame(width: 112, height: 112)
+                .clipShape(RoundedRectangle(cornerRadius: 112 * 0.2237, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 112 * 0.2237, style: .continuous)
+                        .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                }
                 .padding(.top, 24)
                 .accessibilityHidden(true)
             Text("Footnote")
