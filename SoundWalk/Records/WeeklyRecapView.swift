@@ -38,8 +38,11 @@ struct WeeklyRecapView: View {
                         .padding(.horizontal, 16)
                     }
                 } else if recap != nil {
-                    ContentUnavailableView("この\(period.label)の記録はありません", systemImage: "figure.walk",
-                                           description: Text("曲を聴きながら歩くと、\(period.label)ごとにまとまります"))
+                    ContentUnavailableView {
+                        Label { Text("この\(period.label)の記録はありません") } icon: { FootnoteLogo(style: .glyph, size: 48) }
+                    } description: {
+                        Text("曲を聴きながら歩くと、\(period.label)ごとにまとまります")
+                    }
                         .padding(.top, 40)
                 }
             }

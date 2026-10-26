@@ -3,8 +3,8 @@ import MusicKit
 import SoundWalkCore
 
 /// ミュージックのタブ（ホーム・検索・プレイリスト）に並べる1つの項目
-struct MusicShelfItem: Identifiable, Hashable {
-    enum Kind: Hashable {
+struct MusicShelfItem: Identifiable, Hashable, Codable {
+    enum Kind: Hashable, Codable {
         case album, playlist, station, artist, song
     }
 
@@ -34,8 +34,8 @@ struct MusicShelfItem: Identifiable, Hashable {
 }
 
 /// ホームの1段（「トップピック」・「最近再生した項目」・おすすめの1つ・プレイリスト）
-struct MusicHomeSection: Identifiable, Hashable {
-    enum Style: Hashable {
+struct MusicHomeSection: Identifiable, Hashable, Codable {
+    enum Style: Hashable, Codable {
         /// 横に送れる正方形のジャケットの並び
         case shelf
         /// 大きなカード（ジャケットの下に、ジャケットの色の帯で名前を出す。ホームのいちばん上の「トップピック」）
@@ -336,6 +336,11 @@ extension AppleMusicCatalog {
                                       top: response.topResults.compactMap { remember($0) })
     }
 
+    /// 読んであるジャンル（まだなら nil）
+    var cachedGenreTiles: [MusicGenreTile]? {
+        genres.isEmpty ? nil : genres.map { MusicGenreTile(id: $0.id.rawValue, name: $0.name) }
+    }
+
     /// 検索の「カテゴリーを探す」に並べるジャンル（いちばん上の「ミュージック」は除く）
     func genreTiles() async throws -> [MusicGenreTile] {
         guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
@@ -352,6 +357,7 @@ extension AppleMusicCatalog {
     /// ジャンルのページ: そのジャンルの人気の曲・アルバム・プレイリスト（Apple Music のチャート）
     func genreSections(id: String) async throws -> [MusicHomeSection] {
         guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
+        if genres.isEmpty { _ = try await genreTiles() }
         guard let genre = genres.first(where: { $0.id.rawValue == id }) else { throw AppleMusicError.notInCatalog }
         var request = MusicCatalogChartsRequest(genre: genre, kinds: [.mostPlayed],
                                                 types: [Song.self, Album.self, Playlist.self])
@@ -377,6 +383,24 @@ extension AppleMusicCatalog {
     func playlistPage(id: String) async throws -> MusicPlaylistPage {
         guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
         let playlist = try await loadedPlaylist(id: id)
+        return makePlaylistPage(playlist, id: id)
+    }
+
+    /// 曲まで読んであるプレイリストのページ（読んでいなければ nil。開いたとき、読み込み中を出さずにすぐ出す）
+    func cachedPlaylistPage(id: String) -> MusicPlaylistPage? {
+        guard Self.isAuthorized, playlistTracks[id] != nil, let playlist = playlists[id] else { return nil }
+        return makePlaylistPage(playlist, id: id)
+    }
+
+    /// プレイリストを曲まで先に読んでおく（タップしたとき、すぐ出せるように）。全部で6つまで
+    func prefetchPlaylists(_ ids: [String]) {
+        guard Self.isAuthorized else { return }
+        for id in ids.prefix(6) where playlistTracks[id] == nil && playlistTasks[id] == nil {
+            Task(priority: .utility) { _ = try? await loadedPlaylist(id: id) }
+        }
+    }
+
+    private func makePlaylistPage(_ playlist: Playlist, id: String) -> MusicPlaylistPage {
         let tracks = playlistTracks[id] ?? []
         let description = (playlist.standardDescription ?? playlist.shortDescription)?
             .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
@@ -414,6 +438,11 @@ extension AppleMusicCatalog {
 
     /// ラジオ（ステーション）を再生する
     func playStation(id: String) async throws {
+        // 前に起動したときに残したホームから開くと、まだ読んでいない。カタログから読む
+        if stations[id] == nil, MusicLinks.isCatalogID(id) || id.hasPrefix("ra.") {
+            stations[id] = try? await MusicCatalogResourceRequest<Station>(matching: \.id, equalTo: MusicItemID(id))
+                .response().items.first
+        }
         guard let station = stations[id] else { throw AppleMusicError.notInCatalog }
         try await playInApp(ApplicationMusicPlayer.Queue(for: [station]), shuffle: nil)
     }
@@ -467,6 +496,14 @@ extension AppleMusicCatalog {
     /// 曲まで読んだプレイリスト（曲は長くても続きを読む。多すぎる分は読まない）
     private func loadedPlaylist(id: String) async throws -> Playlist {
         if playlistTracks[id] != nil, let known = playlists[id] { return known }
+        if let running = playlistTasks[id] { return try await running.value }
+        let task = Task { @MainActor in try await fetchPlaylist(id: id) }
+        playlistTasks[id] = task
+        defer { playlistTasks[id] = nil }
+        return try await task.value
+    }
+
+    private func fetchPlaylist(id: String) async throws -> Playlist {
         var playlist = playlists[id]
         if playlist == nil, !id.hasPrefix("p.") {
             playlist = try await MusicCatalogResourceRequest<Playlist>(matching: \.id, equalTo: MusicItemID(id))

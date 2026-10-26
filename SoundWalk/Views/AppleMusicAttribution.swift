@@ -100,6 +100,36 @@ struct AppleMusicMark: View {
     }
 }
 
+/// 新しい Apple Music のロゴ（りんごの印と小文字の「music」）を、システムの書体で組んだもの。
+/// 「music」は SF Pro の Expanded・Black（ロゴの字形とほぼ同じ）、りんごは SF Symbols の apple.logo。
+/// 比べ方: 公開されているロゴの画像の上に重ねて、大きさと間を合わせた
+/// （りんごは「music」の x の高さの 1.5 倍で、下端を少しベースラインの下へ。間は文字の大きさの 0.07 倍、字間は -0.01 倍）。
+/// 色は周りの文字の色（foregroundStyle）
+struct AppleMusicWordmark: View {
+    /// 「music」の文字の大きさ（ポイント）
+    var size: CGFloat = 22
+
+    /// SF Pro の x の高さ（文字の大きさに対して）
+    private static let xHeight: CGFloat = 0.535
+
+    var body: some View {
+        let appleHeight = size * Self.xHeight * 1.5
+        HStack(alignment: .lastTextBaseline, spacing: size * 0.07) {
+            Image(systemName: "apple.logo")
+                .resizable()
+                .scaledToFit()
+                .frame(height: appleHeight)
+                .alignmentGuide(.lastTextBaseline) { $0[.bottom] - appleHeight * 0.03 }
+            Text("music")
+                .font(.system(size: size, weight: .black).width(.expanded))
+                .kerning(size * -0.01)
+        }
+        .fixedSize()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Apple Music")
+    }
+}
+
 /// Apple Music のアイコンだけのリンク。タップするとミュージックでその曲を開く
 struct AppleMusicLink: View {
     let trackID: String

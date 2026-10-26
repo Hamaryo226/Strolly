@@ -159,16 +159,17 @@ private struct MiniPlayer: View {
             .transition(.blurReplace)
             Spacer(minLength: 4)
             if let now {
+                let playing = model.playingOverride ?? now.isPlaying
                 Button {
-                    send(now.isPlaying ? .pause : .play)
+                    send(playing ? .pause : .play)
                 } label: {
-                    Image(systemName: now.isPlaying ? "pause.fill" : "play.fill")
+                    Image(systemName: playing ? "pause.fill" : "play.fill")
                         .font(.title3)
                         .contentTransition(.symbolEffect(.replace))
                         .frame(width: 36, height: 36)
                         .contentShape(Rectangle())
                 }
-                .accessibilityLabel(now.isPlaying ? "一時停止" : "再生")
+                .accessibilityLabel(playing ? "一時停止" : "再生")
                 if !isInline {
                     Button {
                         send(.next)
@@ -193,7 +194,7 @@ private struct MiniPlayer: View {
     }
 
     private func send(_ command: PlayerCommand) {
-        Task { try? await model.sendPlayerCommand(command) }
+        model.queuePlayerCommand(command)
     }
 }
 

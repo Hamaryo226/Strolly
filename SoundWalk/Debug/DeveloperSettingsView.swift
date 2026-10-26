@@ -15,6 +15,14 @@ struct DeveloperSettingsView: View {
         List {
             #if DEBUG
             Section {
+                NavigationLink {
+                    ResearchMusicView()
+                } label: {
+                    SettingLabel("Apple Music研究", symbol: "testtube.2", tint: .indigo)
+                }
+            }
+
+            Section {
                 Toggle(isOn: $usesPetitLyrics) {
                     SettingLabel("プチリリでも探す（非公式）", symbol: "magnifyingglass", tint: .purple)
                 }

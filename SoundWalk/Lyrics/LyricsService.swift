@@ -95,6 +95,12 @@ actor LyricsService {
     private var cache: [String: [LyricLine]?] = [:]
     /// 探している途中の曲（同じ曲をいくつもの所から同時に探しても、問い合わせは1回）
     private var inFlight: [String: Task<[LyricLine]??, Never>] = [:]
+    private var cacheGeneration = 0
+
+    /// 研究用の歌詞は通常キャッシュと分け、ディスクへは保存しない。
+    private func cacheKey(_ trackID: String) -> String {
+        ResearchMusicSettings.lyricsEnabled ? "research:\(ResearchMusicSettings.revision):\(trackID)" : trackID
+    }
     private let session: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 10
@@ -108,14 +114,19 @@ actor LyricsService {
 
     /// もう調べてある曲か（調べてあれば、その結果。見つからなかった曲は .some(nil)）。端末に残したものも読む
     func cached(for track: TrackInfo) -> [LyricLine]?? {
-        if let known = cache[track.id] { return known }
+        let key = cacheKey(track.id)
+        if let known = cache[key] { return known }
+        guard !ResearchMusicSettings.lyricsEnabled else { return nil }
         guard let stored = Self.loadFromDisk(track.id) else { return nil }
-        cache[track.id] = stored
+        cache[track.id] = .some(stored)
         return stored
     }
 
     /// 覚えている歌詞を全部忘れる（開発用の設定から）
     func clearCache() {
+        cacheGeneration += 1
+        inFlight.values.forEach { $0.cancel() }
+        inFlight = [:]
         cache = [:]
         try? FileManager.default.removeItem(at: Self.directory)
     }
@@ -127,7 +138,7 @@ actor LyricsService {
     /// 探し直しの途中で止められたら（曲が変わった）、そこでやめる
     func lyricsRetrying(for track: TrackInfo) async -> [LyricLine]? {
         var found = await lyrics(for: track)
-        for delay in Self.retryDelays where found == nil && cache[track.id] == nil {
+        for delay in Self.retryDelays where found == nil && cache[cacheKey(track.id)] == nil {
             try? await Task.sleep(for: .seconds(delay))
             if Task.isCancelled { return nil }
             found = await lyrics(for: track)
@@ -137,15 +148,19 @@ actor LyricsService {
 
     func lyrics(for track: TrackInfo) async -> [LyricLine]? {
         if let cached = cached(for: track) { return cached }
-        if let running = inFlight[track.id] { return await running.value ?? nil }
+        let key = cacheKey(track.id)
+        let generation = cacheGeneration
+        let research = ResearchMusicSettings.lyricsEnabled
+        if let running = inFlight[key] { return await running.value ?? nil }
         let task = Task { await self.find(track) }
-        inFlight[track.id] = task
+        inFlight[key] = task
         let found = await task.value
-        inFlight[track.id] = nil
+        if generation == cacheGeneration { inFlight[key] = nil }
+        guard generation == cacheGeneration, key == cacheKey(track.id) else { return nil }
         // 通信できなかったとき（取れたかどうか分からない）は覚えない
         if let found {
-            cache[track.id] = found
-            Self.saveToDisk(found, id: track.id)
+            cache[key] = .some(found)
+            if !research { Self.saveToDisk(found, id: track.id) }
         }
         return found ?? nil
     }

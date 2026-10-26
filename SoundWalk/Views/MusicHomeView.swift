@@ -32,7 +32,8 @@ struct MusicHomeView: View {
 
     @Environment(AppModel.self) private var model
     @Environment(\.showsNowPlayingBar) private var showsNowPlayingBar
-    @State private var sections: [MusicHomeSection]?
+    /// 覚えている分があれば、開いたときにすぐ出す（古ければ裏で読み直す）
+    @State private var sections: [MusicHomeSection]? = MusicPageCache.shared.sections(MusicPageCache.homeKey)
     @State private var loadError: String?
     @State private var query = ""
     @State private var isSearchPresented = false
@@ -65,11 +66,10 @@ struct MusicHomeView: View {
                 } description: {
                     Text(loadError)
                 } actions: {
-                    Button("もう一度") { Task { await load() } }
+                    Button("もう一度") { Task { await load(force: true) } }
                 }
             } else {
-                ProgressView("読み込み中")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                MusicLoadingShelves(onBrowse: { browsePage = $0 })
             }
         }
         .navigationTitle(searchStyle == .tab ? "検索" : "ホーム")
@@ -94,7 +94,8 @@ struct MusicHomeView: View {
         .navigationDestination(item: $shelf) { MusicShelfPage(section: $0, onOpenPlayer: onOpenPlayer) }
         .navigationDestination(item: $genre) { MusicGenrePage(genre: $0, onOpenPlayer: onOpenPlayer) }
         .navigationDestination(item: $browsePage) { MusicGenrePage(source: $0, onOpenPlayer: onOpenPlayer) }
-        .task { if sections == nil { await load() } }
+        // タブを開くたびに、古ければ裏で読み直す（覚えている分は出したまま）
+        .task { if searchStyle != .tab { await load() } }
         // 打っている間の候補（打つのが止まってから）
         .task(id: SearchKey(term: term, scope: scope)) {
             guard !term.isEmpty, submitted == nil || scope == .library else { suggestions = nil; return }
@@ -123,7 +124,7 @@ struct MusicHomeView: View {
                 MusicItemAction.prefetch(found.top)
                 category = SearchCategory.allCases.first { !found.items(in: $0).isEmpty } ?? .top
             } catch {
-                if !Task.isCancelled { TopBanner.shared.error(PlayerSheet.message(for: error)) }
+                if !Task.isCancelled { TopBanner.shared.report(error) }
             }
         }
     }
@@ -145,7 +146,7 @@ struct MusicHomeView: View {
             }
             .padding(.vertical, 12)
         }
-        .refreshable { await load() }
+        .refreshable { await load(force: true) }
     }
 
     // MARK: - 検索
@@ -312,18 +313,27 @@ struct MusicHomeView: View {
             do {
                 try await MusicItemAction.play(item, model: model)
             } catch {
-                TopBanner.shared.error(PlayerSheet.message(for: error))
+                TopBanner.shared.report(error)
             }
         }
     }
 
-    private func load() async {
+    /// ホームを読む。覚えている分が新しければ読まない（force なら必ず読む）。
+    /// 覚えている分を出しているときに読めなかったら、そのまま出しておく（引っ張って読み直したときだけ知らせる）
+    private func load(force: Bool = false) async {
+        let cache = MusicPageCache.shared
+        let key = MusicPageCache.homeKey
+        if sections == nil { sections = cache.sections(key) }
+        guard force || sections == nil || !cache.isFresh(key) else { return }
         loadError = nil
         do {
-            sections = try await AppleMusicCatalog.shared.homeSections()
-            sections.map { MusicItemAction.prefetch($0.flatMap { $0.items.prefix(3) }) }
+            sections = try await cache.load(key) { try await AppleMusicCatalog.shared.homeSections() }
         } catch {
-            loadError = PlayerSheet.message(for: error)
+            if sections == nil {
+                loadError = PlayerSheet.message(for: error)
+            } else if force {
+                TopBanner.shared.report(error)
+            }
         }
     }
 }
@@ -697,7 +707,7 @@ struct MusicResultRow: View {
 struct MusicGenreGrid: View {
     let onOpen: (MusicGenreTile) -> Void
 
-    @State private var tiles: [MusicGenreTile]?
+    @State private var tiles: [MusicGenreTile]? = AppleMusicCatalog.shared.cachedGenreTiles
 
     /// タイルの色（ミュージックアプリのカテゴリーのような、はっきりした色）
     private static let palette: [Color] = [
@@ -809,7 +819,7 @@ struct MusicShelfPage: View {
             do {
                 try await MusicItemAction.play(item, model: model)
             } catch {
-                TopBanner.shared.error(PlayerSheet.message(for: error))
+                TopBanner.shared.report(error)
             }
         }
     }
@@ -872,6 +882,7 @@ struct MusicGenrePage: View {
     init(source: MusicBrowseSource, onOpenPlayer: @escaping () -> Void = {}) {
         self.source = source
         self.onOpenPlayer = onOpenPlayer
+        _sections = State(initialValue: MusicPageCache.shared.sections(source.id))
     }
 
     @Environment(AppModel.self) private var model
@@ -906,8 +917,7 @@ struct MusicGenrePage: View {
                     Button("もう一度") { Task { await load() } }
                 }
             } else {
-                ProgressView("読み込み中")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                MusicLoadingShelves()
             }
         }
         .navigationTitle(source.title)
@@ -949,18 +959,22 @@ struct MusicGenrePage: View {
             do {
                 try await MusicItemAction.play(item, model: model)
             } catch {
-                TopBanner.shared.error(PlayerSheet.message(for: error))
+                TopBanner.shared.report(error)
             }
         }
     }
 
+    /// 覚えている分を出したまま、古ければ読み直す（ライブラリは変わりやすいので毎回）
     private func load() async {
+        let cache = MusicPageCache.shared
+        if sections == nil { sections = cache.sections(source.id) }
+        guard sections == nil || source == .library || !cache.isFresh(source.id) else { return }
         loadError = nil
         do {
-            sections = try await source.load()
-            sections.map { MusicItemAction.prefetch($0.flatMap { $0.items.prefix(3) }) }
+            let source = source
+            sections = try await cache.load(source.id) { try await source.load() }
         } catch {
-            loadError = PlayerSheet.message(for: error)
+            if sections == nil { loadError = PlayerSheet.message(for: error) }
         }
     }
 }
@@ -974,6 +988,13 @@ struct MusicGenrePage: View {
 struct PlaylistPage: View {
     let playlistID: String
     var onOpenPlayer: () -> Void = {}
+
+    init(playlistID: String, onOpenPlayer: @escaping () -> Void = {}) {
+        self.playlistID = playlistID
+        self.onOpenPlayer = onOpenPlayer
+        // 先に読んであれば、読み込み中を出さずにすぐ出す
+        _page = State(initialValue: AppleMusicCatalog.shared.cachedPlaylistPage(id: playlistID))
+    }
 
     @Environment(AppModel.self) private var model
     @Environment(\.showsNowPlayingBar) private var showsNowPlayingBar
@@ -1006,7 +1027,7 @@ struct PlaylistPage: View {
                     Button("もう一度") { Task { await load() } }
                 }
             } else {
-                ProgressView("読み込み中")
+                ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
@@ -1238,7 +1259,7 @@ struct PlaylistPage: View {
             do {
                 try await model.playPlaylist(id: page.id, from: index, shuffle: shuffle)
             } catch {
-                TopBanner.shared.error(PlayerSheet.message(for: error))
+                TopBanner.shared.report(error)
             }
         }
     }
@@ -1249,7 +1270,7 @@ struct PlaylistPage: View {
                 try await AppleMusicCatalog.shared.addPlaylistToLibrary(id: page.id)
                 withAnimation { added = true }
             } catch {
-                TopBanner.shared.error(PlayerSheet.message(for: error))
+                TopBanner.shared.report(error)
             }
         }
     }
@@ -1259,7 +1280,7 @@ struct PlaylistPage: View {
         do {
             page = try await AppleMusicCatalog.shared.playlistPage(id: playlistID)
         } catch {
-            loadError = PlayerSheet.message(for: error)
+            if page == nil { loadError = PlayerSheet.message(for: error) }
         }
     }
 
@@ -1366,4 +1387,44 @@ private struct MusicBrowseButtons: View {
 /// ミュージックアプリの色
 enum AppleMusicBrandColor {
     static let pink = Color(red: 0.98, green: 0.18, blue: 0.33)
+}
+
+/// 読み込み中のホーム・段のページ。くるくるではなく、段の形（見出しとジャケットの枠）を薄く出しておき、読めたら差し替える
+struct MusicLoadingShelves: View {
+    /// ホームでは、新着・ラジオ・ライブラリのボタンは読み込みを待たずに使えるようにしておく
+    var onBrowse: ((MusicBrowseSource) -> Void)?
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 30) {
+                if let onBrowse { MusicBrowseButtons(onOpen: onBrowse) }
+                ForEach(0..<3, id: \.self) { row in
+                    VStack(alignment: .leading, spacing: 10) {
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(.quaternary)
+                            .frame(width: row == 0 ? 140 : 180, height: 20)
+                            .padding(.horizontal, 20)
+                        HStack(spacing: 12) {
+                            ForEach(0..<3, id: \.self) { _ in
+                                VStack(alignment: .leading, spacing: 6) {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(.quaternary)
+                                        .frame(width: 160, height: 160)
+                                    RoundedRectangle(cornerRadius: 3).fill(.quaternary).frame(width: 110, height: 12)
+                                    RoundedRectangle(cornerRadius: 3).fill(.quaternary.opacity(0.6)).frame(width: 80, height: 12)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 20)
+                    }
+                    // 枠だけなので、VoiceOver では「読み込み中」とだけ読む
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("読み込み中")
+                    .accessibilityHidden(row > 0)
+                }
+            }
+            .padding(.vertical, 12)
+        }
+        .scrollDisabled(true)
+    }
 }

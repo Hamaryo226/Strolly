@@ -55,6 +55,12 @@ final class TopBanner {
     /// 操作の失敗を知らせる
     func error(_ text: String) { show(text, kind: .error) }
 
+    /// 操作の失敗を、何をすればよいか分かる文で知らせる。取り消されただけ（続けて押した・あとから別の曲を頼んだ）なら知らせない
+    func report(_ error: Error) {
+        guard !AppleMusicError.isCancellation(error) else { return }
+        self.error(AppleMusicError.message(for: error) ?? error.localizedDescription)
+    }
+
     /// 操作が済んだことを知らせる
     func done(_ text: String) { show(text, kind: .done) }
 

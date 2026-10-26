@@ -14,9 +14,10 @@ import SwiftData
 enum DemoSettings {
     static let playbackKey = "debugDemoPlayback"
     private static let sessionsKey = "debugDemoSessionIDs"
+    static var isPlayerAppearanceDemo: Bool { ProcessInfo.processInfo.arguments.contains("--player-appearance-demo") }
 
     static var isPlaybackEnabled: Bool {
-        get { UserDefaults.standard.bool(forKey: playbackKey) }
+        get { isPlayerAppearanceDemo || UserDefaults.standard.bool(forKey: playbackKey) }
         set { UserDefaults.standard.set(newValue, forKey: playbackKey) }
     }
 
@@ -46,6 +47,13 @@ final class DemoPlayer {
 
     /// 記録済みの曲（本物のジャケット付き）があればそれを使う
     func load(from context: ModelContext) {
+        if DemoSettings.isPlayerAppearanceDemo {
+            tracks = DemoTracks.playerAppearance
+            index = 0
+            songZero = .now
+            pausedAtMs = nil
+            return
+        }
         let records = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
             sortBy: [SortDescriptor(\.observedAt, order: .reverse)]))) ?? []
         var seen = Set<String>()
@@ -136,6 +144,15 @@ struct DemoMusicSource: MusicSource {
 
 /// 記録がまだないときの曲（ジャケットは色の代わり）
 enum DemoTracks {
+    /// 通常のPlayerSheetを、アカウントや記録を変更せず縦横・動画・静止画で確認するための2曲。
+    static let playerAppearance: [TrackInfo] = {
+        let artwork = URL(string: "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/cf/59/3d/cf593d2f-5811-9fdd-e5cd-adca9ed2575a/PCCA_06312_A.jpg/600x600bb.jpg")
+        return [TrackInfo(id: "1752992582", title: "LAZY", artist: "a子", album: "GENE", durationMs: 180_000,
+                          artworkURL: artwork, source: .appleMusic),
+                TrackInfo(id: "demo-static-artwork", title: "静止画の表示確認", artist: "デモ", durationMs: 180_000,
+                          artworkURL: artwork, source: .appleMusic)]
+    }()
+
     static let builtIn: [TrackInfo] = [
         ("夜明けのプロムナード", "デモ・アーティスト"), ("Walk This City", "Sample Band"),
         ("交差点のメロディ", "デモ・アーティスト"), ("Morning Loop", "Placeholder"),

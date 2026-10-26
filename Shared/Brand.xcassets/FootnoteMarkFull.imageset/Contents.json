@@ -1,0 +1,7 @@
+{
+  "images" : [
+    { "filename" : "FootnoteMarkFull.png", "idiom" : "universal" },
+    { "appearances" : [ { "appearance" : "luminosity", "value" : "dark" } ], "filename" : "FootnoteMarkFull-Dark.png", "idiom" : "universal" }
+  ],
+  "info" : { "author" : "xcode", "version" : 1 }
+}

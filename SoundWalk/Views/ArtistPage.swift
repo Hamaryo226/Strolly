@@ -445,7 +445,7 @@ struct ArtistPage: View {
             do {
                 try await model.play(tracks: tracks, from: index)
             } catch {
-                TopBanner.shared.error(PlayerSheet.message(for: error))
+                TopBanner.shared.report(error)
             }
         }
     }

@@ -6,9 +6,16 @@ struct RootView: View {
     @Environment(AppModel.self) private var model
     @AppStorage("onboardingCompleted") private var onboardingCompleted = false
     @Environment(\.scenePhase) private var scenePhase
+    #if DEBUG
+    @State private var showsMusicResearch = ProcessInfo.processInfo.arguments.contains("--music-research")
+    @State private var showsPlayerAppearance = DemoSettings.isPlayerAppearanceDemo
+    #endif
 
     /// 準備ができたら、ホーム・地図・Apple Music のタブ（タブ・ページごとに自分の NavigationStack を持つ）
     private var isReady: Bool {
+        #if DEBUG
+        if DemoSettings.isPlayerAppearanceDemo, case .ready = model.account { return true }
+        #endif
         if onboardingCompleted, case .ready = model.account { return true }
         return false
     }
@@ -38,6 +45,16 @@ struct RootView: View {
         .transition(.opacity)
         // 操作の失敗などの知らせは、どの画面・シートの上にも上から出す（`TopBanner`）
         .topBannerHost()
+        #if DEBUG
+        .sheet(isPresented: $showsMusicResearch) {
+            NavigationStack { ResearchMusicView() }
+                .presentationDragIndicator(.visible)
+        }
+        .fullScreenCover(isPresented: $showsPlayerAppearance) {
+            PlayerSheet(onClose: { showsPlayerAppearance = false })
+                .presentationBackground(.clear)
+        }
+        #endif
         // 記録の失敗（再生情報が取れない・保存できない）も、どの画面にいても上から知らせる
         .onChange(of: model.coordinator.lastError) { _, error in
             if let error { TopBanner.shared.error(error) }

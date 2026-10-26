@@ -7,6 +7,14 @@ import SwiftUI
 /// 設定。iOS の設定アプリと同じく、まとまりごとの項目ボタンを並べ、中身は1つ下のページに置く
 /// （Apple Music・記録とルート・通知・歌詞・データ）。設定の中では下のタブバーを出さない
 struct HistoryView: View {
+    /// 「1.0 (2)」の形のバージョン
+    private static let version: String = {
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        return "\(short) (\(build))"
+    }()
+
     @Environment(AppModel.self) private var model
     @AppStorage("onboardingCompleted") private var onboardingCompleted = true
     @AppStorage(LyricsSettings.key) private var showsLyrics = true
@@ -82,6 +90,18 @@ struct HistoryView: View {
                 } footer: {
                     Text("移動ログの書き出し・診断（デバッグビルドでは、非公式の歌詞の取得元・疑似再生・デモの記録も）。テスト用のビルドだけに出ます。")
                 }
+            }
+
+            // いちばん下に、アプリのマークと名前・バージョン
+            Section {
+            } footer: {
+                VStack(spacing: 4) {
+                    FootnoteLockup(size: 15)
+                    Text(Self.version).font(.caption2)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 8)
+                .accessibilityElement(children: .combine)
             }
         }
         .navigationTitle("設定")

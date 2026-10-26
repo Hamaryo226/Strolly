@@ -21,8 +21,11 @@ struct RecordsView: View {
                 }
             }
             if loaded && days.isEmpty {
-                ContentUnavailableView("まだ記録がありません", systemImage: "map",
-                                       description: Text("曲を聴きながら歩くと、ここに日ごとに並びます"))
+                ContentUnavailableView {
+                    Label { Text("まだ記録がありません") } icon: { FootnoteLogo(style: .glyph, size: 48) }
+                } description: {
+                    Text("曲を聴きながら歩くと、ここに日ごとに並びます")
+                }
             }
             ForEach(days) { day in
                 NavigationLink {
@@ -361,7 +364,7 @@ struct DayRecordView: View {
                 message = "「\(name)」を保存しました"
             } catch {
                 createdPlaylistURL = nil
-                TopBanner.shared.error(PlayerSheet.message(for: error))
+                TopBanner.shared.report(error)
             }
         }
     }

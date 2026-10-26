@@ -61,8 +61,8 @@ struct TodayWidgetView: View {
         case .accessoryInline:
             Text("\(data.todaySongs)曲・\(distance)")
         case .accessoryCircular:
-            VStack(spacing: 0) {
-                Image(systemName: "figure.walk")
+            VStack(spacing: 1) {
+                FootnoteLogo(style: .glyph, size: 16)
                 Text(distance).font(.caption2.bold()).minimumScaleFactor(0.6)
             }
         case .accessoryRectangular:
@@ -98,7 +98,7 @@ struct TodayWidgetView: View {
                 HStack(alignment: .top) {
                     artwork(size: 44)
                     Spacer()
-                    Image(systemName: "figure.walk").font(.headline)
+                    FootnoteLogo(style: .glyph, size: 22)
                 }
                 Spacer(minLength: 0)
                 stats

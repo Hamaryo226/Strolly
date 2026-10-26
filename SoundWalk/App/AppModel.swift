@@ -82,6 +82,12 @@ final class AppModel {
 
     /// 起動時・前面に戻ったとき・許可が変わったときに呼ぶ。条件がそろっていれば記録を始める
     func resumeRecordingIfNeeded() async {
+        #if DEBUG
+        if DemoSettings.isPlayerAppearanceDemo {
+            recordingBlocker = nil
+            return
+        }
+        #endif
         guard isAutoRecordingEnabled, AutoRecordingSettings.onboardingCompleted else {
             recordingBlocker = nil
             return
@@ -124,6 +130,8 @@ final class AppModel {
         if MusicAuthorization.currentStatus == .authorized {
             account = .ready
             await appleMusic.refreshSubscription()
+            // ミュージックのタブを開いたとき、読み込み中を出さずにすぐ出せるよう、裏で先に読んでおく
+            MusicPageCache.shared.warmUp()
             Task { await repairAppleMusicArtwork() }
             coordinator.restartPlayback()
         } else {
@@ -247,6 +255,48 @@ final class AppModel {
         return AppleMusicCatalog.isAuthorized
     }
 
+    /// 再生・一時停止を押した直後の見た目（プレイヤーの状態が追いつくまで、押した方を先に出す）
+    private(set) var playingOverride: Bool?
+    @ObservationIgnored private var commandChain: Task<Void, Never>?
+    @ObservationIgnored private var overrideReset: Task<Void, Never>?
+
+    /// 画面に出す「再生中か」（押した直後は押した方）
+    var isPlayingShown: Bool { playingOverride ?? coordinator.nowPlaying?.isPlaying ?? false }
+
+    /// ボタンからの再生の操作。押した順に1つずつ送り、前の操作が済むまでボタンを止めない（続けて押しても取りこぼさない）。
+    /// 再生・一時停止は、押したらすぐ見た目を変える。失敗したら上からの知らせで伝える
+    func queuePlayerCommand(_ command: PlayerCommand) {
+        switch command {
+        case .play: setPlayingOverride(true)
+        case .pause: setPlayingOverride(false)
+        default: break
+        }
+        let previous = commandChain
+        commandChain = Task {
+            await previous?.value
+            do {
+                try await sendPlayerCommand(command)
+            } catch {
+                playingOverride = nil
+                TopBanner.shared.report(error)
+            }
+        }
+    }
+
+    /// 押した直後の見た目は、プレイヤーの状態が追いついたら（追いつかなければ2秒で）やめる
+    private func setPlayingOverride(_ playing: Bool) {
+        playingOverride = playing
+        overrideReset?.cancel()
+        overrideReset = Task {
+            for _ in 0..<20 {
+                try? await Task.sleep(for: .milliseconds(100))
+                if Task.isCancelled { return }
+                if coordinator.nowPlaying?.isPlaying == playing { break }
+            }
+            if !Task.isCancelled { playingOverride = nil }
+        }
+    }
+
     /// 再生の操作。終わったらすぐ再生状態を取り直して画面に反映する。
     /// スキップした曲は「最後まで聴いた」にならないので記録されない
     func sendPlayerCommand(_ command: PlayerCommand) async throws {
@@ -364,7 +414,15 @@ final class AppModel {
         #if DEBUG
         if DemoSettings.isPlaybackEnabled { return DemoPlayer.shared.upNext }
         #endif
-        return appleMusic.upNext()
+        return await appleMusic.upNext()
+    }
+
+    /// 「次に再生」の、問い合わせずにすぐ出せる分（ジャケットは覚えている分だけ）
+    func queueNow() -> [TrackInfo] {
+        #if DEBUG
+        if DemoSettings.isPlaybackEnabled { return DemoPlayer.shared.upNext }
+        #endif
+        return appleMusic.upNextNow()
     }
 
     /// 今鳴らしている機器の名前
