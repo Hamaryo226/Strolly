@@ -93,9 +93,13 @@ final class ProcessingQueue {
         let pending = TrackPlayStatus.pending.rawValue
         // 立ち止まったまま聴いて「位置情報がありません」になっていたものも、もう一度処理する。
         // 起動のたびに全部を処理し直すと、そうした曲がたまったとき（数千曲）に起動が何秒も止まるので、最近（7日以内）の曲だけ
+        // 処理し直すのは、前回の起動で処理し直したあとに記録した曲だけ（1曲につき1回）。
+        // 毎回処理し直すと、位置情報が届かなかった曲がたまったとき（数千曲）に、起動のたびに画面が長く止まる
+        // （別のアプリから戻ったときに iOS がアプリを終了していると、その間プレイヤーなどの画面が固まって見えた）
         let failed = TrackPlayStatus.failed.rawValue
         let noCoverage = Self.noCoverageReason
-        let retrySince = Date().addingTimeInterval(-Self.noCoverageRetryWindow)
+        let retriedThrough = UserDefaults.standard.object(forKey: Self.noCoverageRetriedKey) as? Date ?? .distantPast
+        let retrySince = max(Date().addingTimeInterval(-Self.noCoverageRetryWindow), retriedThrough)
         let leftovers = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
             predicate: #Predicate { $0.statusRaw == playing || $0.statusRaw == pending
                 || ($0.statusRaw == failed && $0.failureReason == noCoverage && !$0.isEstimated
@@ -112,7 +116,15 @@ final class ProcessingQueue {
         }
         // 先に保存してから1曲ずつ読む（保存していない変更があると、曲を読むたびに変更のある曲を全部調べて遅い）
         save()
-        for playID in retries { process(playID) }
+        UserDefaults.standard.set(Date(), forKey: Self.noCoverageRetriedKey)
+        // 1曲ずつ順に処理し、曲の間で画面の描き直しに譲る（全部を一度に始めると、終わるまで操作を受け付けない）
+        Task { [weak self] in
+            for playID in retries {
+                guard let self else { return }
+                await self.processNow(playID)
+                try? await Task.sleep(for: .milliseconds(15))
+            }
+        }
         attachMotionToRecentPlaysOnce()
         recheckRailsOnce()
         rematchBoundariesOnce()
@@ -204,6 +216,11 @@ final class ProcessingQueue {
     private static let stillLookback: TimeInterval = 30 * 60
 
     func process(_ playID: UUID) {
+        Task { [weak self] in await self?.processNow(playID) }
+    }
+
+    /// 1曲を処理し終えるまで待つ（起動時の処理し直しで、1曲ずつ順に進めるため）
+    private func processNow(_ playID: UUID) async {
         waiting.removeValue(forKey: playID)?.timeout.cancel()
         guard !processing.contains(playID),
               let play = fetchPlay(playID), play.status == .pending else { return }
@@ -213,12 +230,9 @@ final class ProcessingQueue {
             play.endedAt.map { (past ? start.addingTimeInterval(-Self.stillLookback) : start, $0) }
         }
         processing.insert(playID)
-        Task { [weak self] in
-            guard let self else { return }
-            let motion = if let window { await self.motionHistory.timeline(from: window.0, to: window.1) } else { MotionTimeline?.none }
-            self.processing.remove(playID)
-            self.process(playID, motion: motion)
-        }
+        let motion = if let window { await motionHistory.timeline(from: window.0, to: window.1) } else { MotionTimeline?.none }
+        processing.remove(playID)
+        process(playID, motion: motion)
     }
 
     private func process(_ playID: UUID, motion: MotionTimeline?) {
@@ -560,6 +574,8 @@ final class ProcessingQueue {
     private static let noCoverageReason = "再生中の位置情報がありません"
     /// 「位置情報がありません」の曲を起動のたびに処理し直す期間
     private static let noCoverageRetryWindow: TimeInterval = 7 * 24 * 3600
+    /// 前回、位置情報がなかった曲を処理し直した時刻（これより前に記録した曲は、もう処理し直さない）
+    private static let noCoverageRetriedKey = "noCoverageRetriedThrough"
     private static let flightReason = "飛行機での移動は記録しません"
     /// これより速い平均の速さ（m/s）は飛行機とみなす
     private static let flightSpeed: Double = 100

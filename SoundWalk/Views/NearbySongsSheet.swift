@@ -135,7 +135,7 @@ struct NearbySongsSheet: View {
                 try await AppleMusicCatalog.shared.play(trackIDs: trackIDs, from: 0)
                 dismiss()
             } catch {
-                TopBanner.shared.error(PlayerSheet.message(for: error))
+                TopBanner.shared.report(error)
             }
         }
     }

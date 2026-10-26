@@ -532,7 +532,7 @@ struct AlbumPage: View {
             do {
                 try await model.play(album: album, fromTrack: track.id, shuffle: shuffle)
             } catch {
-                TopBanner.shared.error(PlayerSheet.message(for: error))
+                TopBanner.shared.report(error)
             }
         }
     }
@@ -545,7 +545,7 @@ struct AlbumPage: View {
                 try await AppleMusicCatalog.shared.addAlbumToLibrary(id: album.id)
                 withAnimation { addedToLibrary = true }
             } catch {
-                TopBanner.shared.error(PlayerSheet.message(for: error))
+                TopBanner.shared.report(error)
             }
         }
     }

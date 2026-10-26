@@ -65,7 +65,7 @@ final class TrackActions {
                     credits = try await catalog.credits(songID: trackID)
                 }
             } catch {
-                TopBanner.shared.error(PlayerSheet.message(for: error))
+                TopBanner.shared.report(error)
             }
         }
     }

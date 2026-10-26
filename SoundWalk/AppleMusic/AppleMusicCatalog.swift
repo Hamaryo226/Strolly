@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import MediaPlayer
 import MusicKit
 import SoundWalkCore
 import UIKit
@@ -27,9 +28,31 @@ enum AppleMusicError: LocalizedError {
         }
     }
 
+    /// 取り消されただけのエラーか（知らせない）。プレイヤーへの頼みは、次の頼み（続けて押した再生・送り、
+    /// 別の曲の再生）が来ると前のものが「取り消し」（MPError 6）で終わる。続けて押したときに出ていたのはこれ
+    static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        let ns = error as NSError
+        return (ns.domain == MPErrorDomain || ns.domain == "MPMusicPlayerControllerErrorDomain")
+            && ns.code == MPError.Code.cancelled.rawValue
+    }
+
     /// MusicKit のエラーを、何をすればよいか分かる文にする（MusicKit のエラーでなければ nil）
     static func message(for error: Error) -> String? {
         if let error = error as? AppleMusicError { return error.errorDescription }
+        // アプリの中のプレイヤーのエラー（MPError。そのままだと「MPMusicPlayerControllerErrorDomain エラー 6」のように出る）
+        let ns = error as NSError
+        if ns.domain == MPErrorDomain || ns.domain == "MPMusicPlayerControllerErrorDomain" {
+            switch MPError.Code(rawValue: ns.code) {
+            case .permissionDenied: return AppleMusicError.notAuthorized.errorDescription
+            case .cloudServiceCapabilityMissing: return AppleMusicError.notSubscribed.errorDescription
+            case .networkConnectionFailed: return "Apple Musicに接続できませんでした。通信の状態を確かめてください。"
+            case .notFound: return "この曲は今は再生できません。"
+            case .notSupported: return "この曲はアプリの中では再生できません。"
+            case .requestTimedOut: return "Apple Musicの応答がありませんでした。もう一度試してください。"
+            default: return "再生を始められませんでした。もう一度試してください。"
+            }
+        }
         if let error = error as? MusicTokenRequestError {
             switch error {
             case .developerTokenRequestFailed: return AppleMusicError.musicKitDisabled.errorDescription
@@ -75,6 +98,8 @@ final class AppleMusicCatalog {
     var playlists: [String: Playlist] = [:]
     private var albumShelvesCache: [String: AlbumShelves] = [:]
     var playlistTracks: [String: [Track]] = [:]
+    /// 曲まで読んでいる途中のプレイリスト（先読みと、開いたときの読み込みを1回にまとめる）
+    var playlistTasks: [String: Task<Playlist, Error>] = [:]
     var stations: [String: Station] = [:]
     /// 検索の「カテゴリーを探す」のジャンル（ジャンルのページでチャートを読むときに使う）
     var genres: [Genre] = []
@@ -346,6 +371,16 @@ final class AppleMusicCatalog {
     /// 曲の歌詞（音節ごとの時刻付きを先に、なければ行ごとの時刻）。
     /// Apple Music の歌詞の窓口は、Apple が許可したアプリでないと断られることがある。そのときは .unavailable
     func lyrics(trackID: String) async -> LyricsResult {
+        #if DEBUG
+        if ResearchMusicSettings.lyricsEnabled {
+            if let ttml = await ResearchMusicClient.shared.lyrics(trackID: trackID) {
+                lastLyricsStatus = "研究用：TTML取得成功"
+                return .ttml(ttml)
+            }
+            lastLyricsStatus = ResearchMusicClient.shared.lyricsStatus
+            return .unavailable
+        }
+        #endif
         guard Self.isAuthorized, trackID.allSatisfy(\.isNumber) else { return .unavailable }
         guard !lyricsDenied else { return .unavailable }
         guard let song = try? await song(id: trackID) else { return .unavailable }
@@ -487,7 +522,14 @@ final class AppleMusicCatalog {
         switch command {
         case .next: try await appPlayer.skipToNextEntry()
         case .previous: try await appPlayer.skipToPreviousEntry()
-        case .play: try await appPlayer.play()
+        case .play:
+            do {
+                try await appPlayer.play()
+            } catch where AppleMusicError.isCancellation(error) {
+                // 準備の途中で取り消されたときは、もう一度だけ頼む
+                try? await Task.sleep(for: .milliseconds(300))
+                if appPlayer.state.playbackStatus != .playing { try await appPlayer.play() }
+            }
         case .pause: appPlayer.pause()
         case .seek(let ms): appPlayer.playbackTime = Double(max(ms, 0)) / 1000
         }
@@ -510,11 +552,30 @@ final class AppleMusicCatalog {
         guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
         await refreshSubscription()
         if subscription?.canPlayCatalogContent == false { throw AppleMusicError.notSubscribed }
+        playRequest &+= 1
+        let request = playRequest
         appPlayer.queue = queue
         if let shuffle { appPlayer.state.shuffleMode = shuffle ? .songs : .off }
-        try await appPlayer.prepareToPlay()
-        try await appPlayer.play()
+        do {
+            try await appPlayer.prepareToPlay()
+            try await appPlayer.play()
+        } catch where AppleMusicError.isCancellation(error) {
+            // あとから別の曲を頼んだので取り消された。あとの方が鳴るので知らせない
+            guard request == playRequest else { return }
+            // 準備が取り消されただけ（起動の直後などに起きる）。もう一度だけ鳴らしてみる
+            try? await Task.sleep(for: .milliseconds(300))
+            guard request == playRequest, appPlayer.state.playbackStatus != .playing else { return }
+            do {
+                try await appPlayer.play()
+            } catch where AppleMusicError.isCancellation(error) {
+                if request != playRequest || appPlayer.state.playbackStatus == .playing { return }
+                throw error
+            }
+        }
     }
+
+    /// 何回目の再生の頼みか（取り消されたのが古い頼みかを見分ける）
+    private var playRequest = 0
 
     /// 読んだ曲を覚えておく（あとで再生するとき読み直さない）
     func rememberSong(_ song: Song) {
@@ -538,19 +599,78 @@ final class AppleMusicCatalog {
         return songs.filter { ids.contains($0.key) }
     }
 
-    /// 「次に再生」の曲
-    func upNext() -> [TrackInfo] {
+    /// 「次に再生」の曲。並びの中の曲のジャケットは musicKit:// の URL（MusicKit の部品でしか描けない）なので、
+    /// 今の曲と同じく、カタログの画像の URL（https）に差し替える（カタログの曲はまとめて1回で読む）。
+    /// ライブラリだけの曲は、曲名とアーティスト名でカタログを探す（読む数を絞り、時間がかかれば待たない）
+    func upNext() async -> [TrackInfo] {
+        let songs = upNextSongs()
+        var list = songs.map { tracks[$0.id.rawValue] ?? Self.trackInfo($0) }
+        let missing = list.indices.filter { !Self.isWebURL(list[$0].artworkURL) }
+        guard !missing.isEmpty else { return list }
+
+        let catalogIDs = missing.map { list[$0].id }.filter { $0.allSatisfy(\.isNumber) }
+        let found = catalogIDs.isEmpty ? [:]
+            : ((try? await withTimeout(seconds: 4, { try await self.songs(ids: catalogIDs) })) ?? nil) ?? [:]
+        var libraryOnly: [Int] = []
+        for i in missing {
+            let id = list[i].id
+            if let url = found[id]?.artwork?.url(width: 600, height: 600), Self.isWebURL(url) {
+                list[i].artworkURL = url
+                tracks[id] = list[i]
+            } else {
+                list[i].artworkURL = nil
+                if !id.allSatisfy(\.isNumber) { libraryOnly.append(i) }
+            }
+        }
+        // ライブラリだけの曲は、近い10曲まで（並びが長くても待たせない）
+        for i in libraryOnly.prefix(10) {
+            let song = songs[i]
+            let match = (try? await withTimeout(seconds: 2, { try await self.catalogMatch(for: song) })) ?? nil
+            if let url = match?.artwork?.url(width: 600, height: 600), Self.isWebURL(url) {
+                list[i].artworkURL = url
+                tracks[list[i].id] = list[i]
+            }
+        }
+        return list
+    }
+
+    /// 「次に再生」をすぐ出す分（問い合わせない。ジャケットは覚えている分だけで、ほかは音符の絵）。
+    /// 一覧を開いたら先にこれを出し、`upNext()` が読めたら差し替える
+    func upNextNow() -> [TrackInfo] {
+        upNextSongs().map { song in
+            if let known = tracks[song.id.rawValue] { return known }
+            var track = Self.trackInfo(song)
+            if !Self.isWebURL(track.artworkURL) { track.artworkURL = nil }
+            return track
+        }
+    }
+
+    /// 並びの中の、今の曲より後の曲
+    private func upNextSongs() -> [Song] {
         let entries = Array(appPlayer.queue.entries)
         guard let current = appPlayer.queue.currentEntry,
               let index = entries.firstIndex(where: { $0.id == current.id }) else { return [] }
         return entries[(index + 1)...].compactMap { entry in
-            if case .song(let song)? = entry.item { return Self.trackInfo(song) }
+            if case .song(let song)? = entry.item { return song }
             return nil
         }
     }
 
-    /// 「次に再生」の index 番目の曲へ送る
+    /// 「次に再生」の index 番目の曲へ送る。その曲へ直接移り、移れなければ1曲ずつ送る
     func playQueueItem(at index: Int) async throws {
+        let entries = Array(appPlayer.queue.entries)
+        if let current = appPlayer.queue.currentEntry,
+           let position = entries.firstIndex(where: { $0.id == current.id }) {
+            let songEntries = entries[(position + 1)...].filter { if case .song? = $0.item { return true } else { return false } }
+            if songEntries.indices.contains(songEntries.startIndex + index) {
+                let target = songEntries[songEntries.startIndex + index]
+                appPlayer.queue.currentEntry = target
+                if appPlayer.queue.currentEntry?.id == target.id {
+                    if appPlayer.state.playbackStatus != .playing { try await appPlayer.play() }
+                    return
+                }
+            }
+        }
         for _ in 0...index { try await appPlayer.skipToNextEntry() }
     }
 

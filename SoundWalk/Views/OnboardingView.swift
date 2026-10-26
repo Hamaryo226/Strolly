@@ -1,646 +1,462 @@
-import CoreMotion
+import MusicKit
 import SwiftUI
 
-/// 初回起動時のイントロ。最初に「Apple Musicで始める」（ミュージックへのアクセスを許可してもらう）→ 許可されたら
-/// アプリの説明 → 記録のしくみ（記録できる場面・できない場面）→ 位置情報 → 歩数と動き → 完了 の順に進む。
-/// 見た目は iOS の初期設定（設定アシスタント）に合わせる: 白（ダークでは黒）の背景、上に大きな記号と見出し、
-/// 色の付いた記号を添えた説明の並び、下にいっぱいの幅のボタン。
-/// 各ステップで必要な設定が済むまで「次へ」は押せない（位置情報と歩数・動きは「あとで」も選べる）。
+/// 初回起動のイントロ（4枚）。Music × Cartography: 聴いた曲と歩いた道が結びつくことを、説明ではなく地図で見せる。
+/// - 後ろに1枚の地図を置いたまま、ページごとにカメラと1本のルートが続いて動く（`OnboardingMap`）
+/// - 見出しは短い英語、説明・許可の案内・操作は日本語
+/// - 下の操作（戻る・ページ・次へ）だけを Liquid Glass にする（地図や文章はガラスにしない）
+/// - 許可を求めるのは最後の1枚だけ。Apple Music は必須（記録と再生に要る）、位置情報と歩数・動きはあとでもよい
+/// 終えたら onboardingCompleted を立てる（設定の「使い方をもう一度見る」で外すと、また出る）
 struct OnboardingView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("onboardingCompleted") private var completed = false
-    @State private var step: Step = .start
+    @State private var scene: OnboardingScene = .intro
+    @State private var sceneStart = Date()
     @State private var forward = true
-
-    enum Step: Int, CaseIterable {
-        case start, welcome, limits, location, motion, done
-    }
-
-    /// 戻る先（「Apple Musicで始める」へは戻らない）
-    private var previousStep: Step {
-        Step(rawValue: step.rawValue - 1).map { $0 == .start ? .welcome : $0 } ?? .welcome
-    }
-
-    /// 戻るボタンを出さないステップ
-    private var hidesBack: Bool { step == .start || step == .welcome || step == .done }
+    /// Apple Music のアクセス（MusicKit の状態は変化を知らせないので、確かめた値を持つ）
+    @State private var musicStatus = MusicAuthorization.currentStatus
+    /// 今のページの文字が占める所（画面の上の端からの位置）。地図はこの間に収める
+    @State private var chrome = OnboardingChrome()
 
     var body: some View {
-        VStack(spacing: 0) {
-            topBar
-            ZStack {
-                page(for: step)
-                    .id(step)
-                    .transition(.asymmetric(
-                        insertion: .move(edge: forward ? .trailing : .leading).combined(with: .opacity),
-                        removal: .move(edge: forward ? .leading : .trailing).combined(with: .opacity)))
+        GeometryReader { geometry in
+            let fullHeight = geometry.size.height + geometry.safeAreaInsets.top + geometry.safeAreaInsets.bottom
+            // 最後の1枚の地図の帯の高さ（画面の上の端から）
+            let band = geometry.safeAreaInsets.top + geometry.size.height * 0.30
+            ZStack(alignment: .top) {
+                Color(uiColor: .systemBackground)
+                // 最後の1枚では、地図を上の帯に縮め、下に許可の並びを置く
+                // 地図は下の文字のすぐ上で終える（地図の下の端の表記を、文字に重ねない）
+                // 文字の位置は安全領域の上の端から測っているので、画面の上の端からに直す
+                let mapHeight = scene == .start ? band
+                    : (chrome.bottomStart > 0 ? chrome.bottomStart + geometry.safeAreaInsets.top - 20 : fullHeight * 0.7)
+                let topInset = mapTopInset(safeTop: geometry.safeAreaInsets.top)
+                OnboardingMap(scene: scene, sceneStart: sceneStart, topInset: topInset)
+                    .frame(height: mapHeight)
+                    .overlay { scrim(topInset: topInset, height: mapHeight) }
+                    .clipped()
+
+                page(band: band - geometry.safeAreaInsets.top)
+                    .id(scene)
+                    .transition(pageTransition)
+                    .padding(.top, geometry.safeAreaInsets.top)
+                    .padding(.bottom, geometry.safeAreaInsets.bottom)
+                    .frame(maxWidth: 560)
+                    .frame(maxWidth: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
+            .ignoresSafeArea()
+            .coordinateSpace(.named(OnboardingChrome.space))
+            .onPreferenceChange(OnboardingChrome.Key.self) { chrome = $0 }
+            // 地図の上の何もない所でもはらえるように
+            .contentShape(Rectangle())
+            .gesture(swipe)
         }
-        // iOS の初期設定の画面と同じく、背景はライトなら白・ダークなら黒だけにする
-        .background(Color(uiColor: .systemBackground).ignoresSafeArea())
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            OnboardingControls(scene: scene, canFinish: musicStatus == .authorized,
+                               back: { go(by: -1) }, next: { go(by: 1) }, finish: { completed = true })
+        }
         .toolbar(.hidden, for: .navigationBar)
-    }
-
-    // MARK: - 上部（戻る・進捗）
-
-    private var topBar: some View {
-        HStack {
-            Button {
-                go(to: previousStep)
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.left")
-                        .font(.body.weight(.semibold))
-                    Text("戻る")
-                }
-                .frame(height: 44)
-                .contentShape(Rectangle())
-            }
-            .opacity(hidesBack ? 0 : 1)
-            .disabled(hidesBack)
-            .accessibilityLabel("戻る")
-
-            Spacer()
-        }
-        .padding(.horizontal, 16)
-        .accessibilityElement(children: .contain)
-    }
-
-    private func go(to next: Step) {
-        forward = next.rawValue > step.rawValue
-        withAnimation(.snappy(duration: 0.35)) { step = next }
+        .animation(reduceMotion ? .easeInOut(duration: 0.25) : .smooth(duration: 0.55), value: scene)
     }
 
     @ViewBuilder
-    private func page(for step: Step) -> some View {
-        switch step {
-        case .start:
-            StartStep { go(to: .welcome) }
-        case .welcome:
-            WelcomeStep { go(to: .limits) }
-        case .limits:
-            LimitsStep { go(to: .location) }
-        case .location:
-            LocationStep { go(to: .motion) }
-        case .motion:
-            MotionStep { go(to: .done) }
-        case .done:
-            DoneStep { completed = true }
+    private func page(band: CGFloat) -> some View {
+        switch scene {
+        case .intro: IntroPage()
+        case .discover: DiscoverPage(sceneStart: sceneStart)
+        case .recording: RecordingPage(sceneStart: sceneStart)
+        case .start: GetStartedPage(musicStatus: $musicStatus, mapBand: band)
         }
+    }
+
+    /// 地図の上で文字が重なる高さ。ページが測った文字の位置から決める（文字の大きさ・画面の大きさで変わる）
+    private func mapTopInset(safeTop: CGFloat) -> CGFloat {
+        guard scene != .start else { return safeTop }
+        // 2枚目は、曲の始まりの所の上にジャケットを出すので、その分も空ける
+        return chrome.topEnd + safeTop + (scene == .discover ? 56 : 12)
+    }
+
+    /// 文字を地図の上で読めるようにする面（上の文字の裏だけを背景の色にし、その下の地図はそのまま見せる）
+    @ViewBuilder
+    private func scrim(topInset: CGFloat, height: CGFloat) -> some View {
+        if scene != .start, height > 0 {
+            let background = Color(uiColor: .systemBackground)
+            let top = min(topInset / height, 0.7)
+            LinearGradient(stops: [.init(color: background.opacity(0.94), location: 0),
+                                   .init(color: background.opacity(0.88), location: max(top - 0.04, 0)),
+                                   .init(color: .clear, location: min(top + 0.06, 1))],
+                           startPoint: .top, endPoint: .bottom)
+        }
+    }
+
+    private var pageTransition: AnyTransition {
+        guard !reduceMotion else { return .opacity }
+        return .asymmetric(insertion: .opacity.combined(with: .offset(x: forward ? 40 : -40)),
+                           removal: .opacity.combined(with: .offset(x: forward ? -40 : 40)))
+    }
+
+    /// 横にはらってもページを移る
+    private var swipe: some Gesture {
+        DragGesture(minimumDistance: 30)
+            .onEnded { value in
+                guard abs(value.translation.width) > abs(value.translation.height) * 1.5,
+                      abs(value.translation.width) > 60 else { return }
+                go(by: value.translation.width < 0 ? 1 : -1)
+            }
+    }
+
+    private func go(by delta: Int) {
+        guard let next = OnboardingScene(rawValue: scene.rawValue + delta) else { return }
+        forward = delta > 0
+        sceneStart = Date()
+        scene = next
     }
 }
 
-// MARK: - 0. Apple Musicで始める
+// MARK: - 文字の決まり
 
-/// イントロの前に、Apple Music で使うことを決め、ミュージックへのアクセスを許可してもらう。許可されたらイントロへ
-private struct StartStep: View {
-    let next: () -> Void
-    @Environment(AppModel.self) private var model
-    @Environment(\.openURL) private var openURL
-    @State private var isAsking = false
+/// イントロの文字。英語の見出しは大きく太く、日本語の説明は本文の大きさで控えめに
+enum OnboardingType {
+    /// 見出し（英語）の大きさ。文字の大きさの設定に合わせて変える
+    static func headline(_ size: CGFloat) -> Font { .system(size: size, weight: .bold) }
+}
 
-    private var isDenied: Bool {
-        model.musicAccessStatus == .denied || model.musicAccessStatus == .restricted
-    }
+private struct Headline: View {
+    let text: String
+    let japanese: String
+    @ScaledMetric(relativeTo: .largeTitle) private var size: CGFloat = 40
 
     var body: some View {
-        OnboardingPage(primaryTitle: isDenied ? "設定を開く" : "Apple Musicで始める",
-                       primaryAction: isDenied ? openSettings : start,
-                       primaryShowsAppleMusicIcon: !isDenied,
-                       isBusy: isAsking) {
-            Spacer(minLength: 40)
-            // このアプリのアイコン（ホーム画面と同じ角丸。Apple Music のアイコンは下のボタンに付ける）
-            Image("AppIconImage")
-                .resizable()
-                .frame(width: 112, height: 112)
-                .clipShape(RoundedRectangle(cornerRadius: 112 * 0.2237, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 112 * 0.2237, style: .continuous)
-                        .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
-                }
-                .padding(.top, 24)
-                .accessibilityHidden(true)
-            Text("Footnote")
-                .font(.largeTitle.bold())
-            Text("Apple Musicで聴いた曲を、歩いた道に残します。")
+        VStack(alignment: .leading, spacing: 10) {
+            Text(text)
+                .font(OnboardingType.headline(size))
+                .tracking(-0.6)
+                .lineSpacing(-2)
+                .minimumScaleFactor(0.75)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+            Text(japanese)
+                .font(.callout)
                 .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            if isDenied {
-                StatusBanner(kind: .warning, text: "ミュージックへのアクセスが許可されていません。設定 > Footnote でオンにしてください。")
-            }
-            InstructionCard(title: "Footnoteが読み取るもの") {
-                InstructionLine(symbol: "play.circle", text: "再生中の曲と再生位置")
-                InstructionLine(symbol: "square.stack", text: "曲のジャケット・アルバム・アーティストの情報")
-            }
-            .padding(.top, 8)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .animation(.snappy(duration: 0.3), value: isDenied)
-    }
-
-    private func start() {
-        isAsking = true
-        Task {
-            if model.musicAccessStatus != .authorized { await model.requestMusicAccess() }
-            isAsking = false
-            if model.musicAccessStatus == .authorized { next() }
-        }
-    }
-
-    private func openSettings() {
-        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
-// MARK: - 1. ようこそ
+// MARK: - 01 Introduction
 
-private struct WelcomeStep: View {
-    let next: () -> Void
-
+/// 1枚目: 地図の上にルートが生まれる様子が主役。左上に小さくブランド、左下に見出し
+private struct IntroPage: View {
     var body: some View {
-        OnboardingPage(primaryTitle: "はじめる", primaryAction: next) {
-            HeroIcon(symbol: "map.fill", badge: "music.note")
-            Text("聴いた曲を、\n歩いた道に残す")
-                .font(.largeTitle.bold())
-                .multilineTextAlignment(.center)
-            Text("移動中に聴いた曲が、地図のどこで流れていたかを記録します。")
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-
-            GlassSection {
-                FeatureRow(symbol: "figure.walk", tint: .blue,
-                           title: "一度許可すれば、あとは歩くだけ",
-                           detail: "記録ボタンはありません。アプリを開いていなくても、聴いた曲と歩いた道を記録し続けます。")
-                FeatureRow(symbol: "checkmark.circle.fill", tint: .green,
-                           title: "最初から最後まで聴いた曲だけ",
-                           detail: "スキップした曲や、大きくシークした曲は記録しません。一時停止や数秒のシークは大丈夫です。")
-                FeatureRow(symbol: "slider.horizontal.below.rectangle", tint: .orange,
-                           title: "シークバーと地図が連動",
-                           detail: "曲のどの部分をどこで聴いていたかが分かります。")
-            }
-            .padding(.top, 8)
+        VStack(alignment: .leading, spacing: 0) {
+            FootnoteLockup(size: 17)
+            .padding(.top, 12)
+            .onboardingChrome(.top)
+            Spacer(minLength: 24)
+            Headline(text: "Music leaves\na trail.", japanese: "聴いた曲と、歩いた場所をひとつに。")
+                .onboardingChrome(.bottom)
+                .padding(.bottom, 20)
         }
+        .padding(.horizontal, 28)
     }
 }
 
-// MARK: - 2. 記録のしくみ
+// MARK: - 02 Discover
 
-private struct LimitsStep: View {
-    let next: () -> Void
+/// 2枚目: 曲を聴き始めた所にジャケット、再生位置の印が道の上を進む。下のプレイヤーの進みと地図の印が同じ動きをする
+private struct DiscoverPage: View {
+    let sceneStart: Date
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        OnboardingPage(primaryTitle: "次へ", primaryAction: next) {
-            HeroIcon(symbol: "point.topleft.down.to.point.bottomright.curvepath.fill", tint: .teal)
-            Text("記録できる場面と\nできない場面")
-                .font(.largeTitle.bold())
-                .multilineTextAlignment(.center)
-            Text("iPhoneの位置情報が届かない場所では、ルートを正確に残せません。")
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-
-            GlassSection(title: "補って記録する") {
-                ForEach(RecordingLimits.supplemented) { FeatureRow(symbol: $0.symbol, tint: .teal, title: $0.title, detail: $0.detail) }
+        VStack(alignment: .leading, spacing: 0) {
+            Headline(text: "Every song\nhas a place.", japanese: "曲が流れていた場所を、地図で振り返る。")
+                .padding(.top, 16)
+                .onboardingChrome(.top)
+            Spacer(minLength: 24)
+            VStack(alignment: .leading, spacing: 0) {
+            TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion)) { timeline in
+                let frame = OnboardingScene.discover.frame(at: timeline.date.timeIntervalSince(sceneStart),
+                                                           reduceMotion: reduceMotion)
+                OnboardingMiniPlayer(song: OnboardingWalk.songs[frame.current ?? 0], progress: frame.progress)
             }
-            GlassSection(title: "記録できない") {
-                ForEach(RecordingLimits.unsupported) { FeatureRow(symbol: $0.symbol, tint: .orange, title: $0.title, detail: $0.detail) }
-            }
-            Text("あとで設定からも確かめられます。")
+            Text("プレイヤーの再生位置と、地図の上の位置が連動します。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
+                .padding(.top, 10)
+                .padding(.horizontal, 4)
+            }
+            .onboardingChrome(.bottom)
+            .padding(.bottom, 12)
         }
+        .padding(.horizontal, 20)
     }
 }
 
-// MARK: - 3. 位置情報
-
-private struct LocationStep: View {
-    let next: () -> Void
-    @Environment(AppModel.self) private var model
-
-    private var permission: LocationPermission { model.locationPermission }
+/// 地図の上に浮かぶプレイヤー（見本。押せない）。曲が変わるとジャケットと曲名をそっと切り替える
+private struct OnboardingMiniPlayer: View {
+    let song: OnboardingWalk.Song
+    let progress: Double
 
     var body: some View {
-        OnboardingPage(primaryTitle: primaryTitle, primaryAction: primaryAction,
-                       secondaryTitle: permission.state == .ready
-                           ? (permission.isAlways ? nil : "このまま次へ") : "あとで設定する",
-                       secondaryAction: next) {
-            HeroIcon(symbol: "location.fill")
-            Text("位置情報を使います")
-                .font(.largeTitle.bold())
-            Text("歩いたルートを、アプリを開いていないときも記録し続けるために使います。記録したルートはこのiPhoneに保存されます。")
+        VStack(spacing: 10) {
+            HStack(spacing: 12) {
+                OnboardingArtwork(song: song, size: 46)
+                    .id(song.id)
+                    .transition(.opacity)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(song.title)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    Text(song.artist)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .id(song.id)
+                .transition(.opacity)
+                Spacer(minLength: 0)
+                Image(systemName: "pause.fill")
+                    .font(.title3)
+                    .foregroundStyle(.primary)
+            }
+            VStack(spacing: 4) {
+                GeometryReader { proxy in
+                    Capsule().fill(.primary.opacity(0.15))
+                        .overlay(alignment: .leading) {
+                            Capsule().fill(song.color).frame(width: proxy.size.width * progress)
+                        }
+                }
+                .frame(height: 4)
+                HStack {
+                    Text(Self.time(song.duration * progress))
+                    Spacer()
+                    Text("-" + Self.time(song.duration * (1 - progress)))
+                }
+                .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-
-            switch permission.state {
-            case .notDetermined:
-                InstructionCard(title: "次に出る確認では") {
-                    InstructionLine(number: 1, text: "「Appの使用中は許可」を選ぶ")
-                    InstructionLine(number: 2, text: "左上の「正確な位置情報」はオンのまま")
-                    InstructionLine(number: 3, text: "続けて出る確認で「“常に許可”に変更」を選ぶ")
-                }
-                Text("「常に許可」にすると、iOSにアプリを終了されても移動したときに記録が再開し、Dynamic Islandに位置情報の表示も出ません。何も再生していない間は位置情報の取得を止めて電池を節約します。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            case .ready where permission.isAlways:
-                StatusBanner(kind: .ok, text: "位置情報が「常に」使えるようになりました")
-            case .ready:
-                StatusBanner(kind: .ok, text: "位置情報が使えるようになりました")
-                Text("このままでも記録できますが、アプリが終了すると記録が止まります。続けるには「常に許可」に変更してください。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            case .reducedAccuracy:
-                StatusBanner(kind: .warning, text: "「正確な位置情報」がオフです")
-                InstructionCard(title: "設定アプリで次のように変更してください") {
-                    InstructionLine(number: 1, text: "「位置情報」を開く")
-                    InstructionLine(number: 2, text: "「正確な位置情報」をオンにする")
-                }
-                Text("オフのままだと数km単位のおおまかな位置しか分からず、曲ごとのルートを記録できません。記録を始めるときに、その記録の間だけ正確な位置情報を使う確認を出すこともできます。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            case .denied:
-                StatusBanner(kind: .warning, text: "位置情報が許可されていません")
-                InstructionCard(title: "設定アプリで次のように変更してください") {
-                    InstructionLine(number: 1, text: "「位置情報」を開く")
-                    InstructionLine(number: 2, text: "「常に」を選ぶ")
-                    InstructionLine(number: 3, text: "「正確な位置情報」をオンにする")
-                }
-            case .restricted:
-                StatusBanner(kind: .warning,
-                             text: "スクリーンタイムなどの制限で、このiPhoneでは位置情報を使えません")
             }
         }
-        // 許可の答えが返ってきたら、案内とボタンの文言をなめらかに切り替える
-        .animation(.snappy(duration: 0.3), value: permission.state)
-        .animation(.snappy(duration: 0.3), value: permission.isAlways)
+        .padding(14)
+        .glassCard(cornerRadius: 24)
+        .animation(.easeInOut(duration: 0.35), value: song.id)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("再生中の曲と、地図の上の再生位置の見本")
     }
 
-    private var primaryTitle: String {
-        switch permission.state {
-        case .notDetermined: return "位置情報の利用を許可"
-        case .ready where !permission.isAlways: return "「常に許可」に変更"
-        case .ready, .restricted: return "次へ"
-        case .denied, .reducedAccuracy: return "設定を開く"
-        }
-    }
-
-    private func primaryAction() {
-        switch permission.state {
-        case .notDetermined: permission.request()
-        case .ready where !permission.isAlways: permission.requestAlways()
-        case .ready, .restricted: next()
-        case .denied, .reducedAccuracy: permission.openSettings()
-        }
+    private static func time(_ seconds: Double) -> String {
+        let s = Int(seconds)
+        return String(format: "%d:%02d", s / 60, s % 60)
     }
 }
 
-// MARK: - 4. 歩数と動き
+// MARK: - 03 Automatic Recording
 
-/// 動きと運動の許可。なくても記録はできる（ルートの補正が少し粗くなるだけ）ので、あとでも選べる
-private struct MotionStep: View {
-    let next: () -> Void
-    @Environment(AppModel.self) private var model
-    @State private var isAsking = false
+/// 3枚目: 歩きながらルートが伸び、曲の記録が積み重なる。補正する前の GPS の点（灰色）の中を、補正したルートが通っていく。
+/// できないことも書く（誇張しない）
+private struct RecordingPage: View {
+    let sceneStart: Date
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showsLimits = false
 
     var body: some View {
-        OnboardingPage(primaryTitle: primaryTitle, primaryAction: primaryAction,
-                       secondaryTitle: model.motionAuthorization == .notDetermined && model.isMotionAvailable
-                           ? "あとで設定する" : nil,
-                       secondaryAction: next, isBusy: isAsking) {
-            HeroIcon(symbol: "figure.walk", tint: .orange)
-            Text("歩数と動きを使います")
-                .font(.largeTitle.bold())
-                .multilineTextAlignment(.center)
-            Text("iPhoneが記録している歩数と動きを読み、位置情報だけでは分からないところを補います。")
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-
-            GlassSection {
-                FeatureRow(symbol: "point.topleft.down.to.point.bottomright.curvepath", tint: .orange,
-                           title: "通った道を選ぶ",
-                           detail: "位置があまり届かなかった曲も、実際に歩いた距離に合う道でつなぎます。")
-                FeatureRow(symbol: "figure.stand", tint: .orange, title: "止まっていた時間",
-                           detail: "立ち止まって聴いた曲は、GPSが揺れてもその場所に留めます。")
-                FeatureRow(symbol: "car.fill", tint: .orange, title: "乗り物と徒歩を見分ける",
-                           detail: "乗り物の区間を歩く道に合わせたり、歩いた区間を電車と間違えたりしません。")
+        VStack(alignment: .leading, spacing: 0) {
+            Headline(text: "Keep moving.\nKeep listening.", japanese: "音楽を聴きながら歩く。その時間を自動で記録。")
+                .padding(.top, 16)
+            TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion)) { timeline in
+                let frame = OnboardingScene.recording.frame(at: timeline.date.timeIntervalSince(sceneStart),
+                                                            reduceMotion: reduceMotion)
+                HStack(alignment: .firstTextBaseline, spacing: 22) {
+                    stat(value: "\(frame.finishedSongs)", unit: "曲")
+                    stat(value: String(format: "%.1f", frame.drawn / 1000), unit: "km")
+                }
+                .padding(.top, 18)
+                .onboardingChrome(.top)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("記録した曲 \(OnboardingWalk.songs.count)曲、\(String(format: "%.1f", OnboardingWalk.length / 1000))キロメートル")
             }
-
-            switch model.motionAuthorization {
-            case .authorized:
-                StatusBanner(kind: .ok, text: "歩数と動きが使えるようになりました")
-            case .denied:
-                StatusBanner(kind: .warning, text: "「モーションとフィットネス」が許可されていません")
-                Text("このままでも記録できます。あとで設定アプリの「Footnote」から許可できます。")
+            Spacer(minLength: 24)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 16) {
+                    legend(dot: true, text: "GPSの位置")
+                    legend(dot: false, text: "補正したルート")
+                }
+                .font(.caption)
+                Text("位置情報と、iPhoneが記録している歩数・動きから、通った道を選び直します。最後まで聴いた曲だけを記録します。")
+                    .font(.footnote)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("地下や建物の中など位置情報が届かない場所では、ルートを正確に残せないことがあります。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            case .restricted:
-                StatusBanner(kind: .warning, text: "制限で、このiPhoneでは歩数と動きを使えません")
-            default:
-                Text("新しく計り続けることはしないので、電池はほとんど使いません。データはこのiPhoneの中だけで使います。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("記録できる場面・できない場面") { showsLimits = true }
+                    .font(.footnote.weight(.semibold))
+            }
+            .onboardingChrome(.bottom)
+            .padding(.bottom, 12)
+        }
+        .padding(.horizontal, 28)
+        .sheet(isPresented: $showsLimits) {
+            NavigationStack {
+                RecordingLimitsView()
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("閉じる") { showsLimits = false }
+                        }
+                    }
             }
         }
-        .animation(.snappy(duration: 0.3), value: model.motionAuthorization)
     }
 
-    private var primaryTitle: String {
-        model.motionAuthorization == .notDetermined && model.isMotionAvailable ? "歩数と動きの利用を許可" : "次へ"
+    private func stat(value: String, unit: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 3) {
+            Text(value)
+                .font(.system(size: 34, weight: .semibold).monospacedDigit())
+                .contentTransition(.numericText())
+            Text(unit)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+        }
     }
 
-    private func primaryAction() {
-        guard model.motionAuthorization == .notDetermined, model.isMotionAvailable else { return next() }
-        isAsking = true
-        Task {
-            await model.requestMotionAuthorization()
-            isAsking = false
+    private func legend(dot: Bool, text: String) -> some View {
+        HStack(spacing: 6) {
+            if dot {
+                Circle().fill(.secondary).frame(width: 6, height: 6)
+            } else {
+                Capsule().fill(RoutePalette.color(at: 4)).frame(width: 18, height: 4)
+            }
+            Text(text).foregroundStyle(.secondary)
         }
     }
 }
 
-// MARK: - 5. 完了
+// MARK: - 下の操作
 
-private struct DoneStep: View {
+/// 戻る・ページの印・次へ。Liquid Glass の対応 OS では、ガラスの操作として1つにまとめる
+private struct OnboardingControls: View {
+    let scene: OnboardingScene
+    let canFinish: Bool
+    let back: () -> Void
+    let next: () -> Void
     let finish: () -> Void
 
     var body: some View {
-        OnboardingPage(primaryTitle: "地図をひらく", primaryAction: finish) {
-            HeroIcon(symbol: "checkmark", tint: .green)
-            Text("準備ができました")
-                .font(.largeTitle.bold())
-            Text("Apple Musicで曲を流して歩くと、聴き終えた曲から地図にルートが現れます。")
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-
-            GlassSection {
-                FeatureRow(symbol: "gearshape.fill", tint: .gray,
-                           title: "設定はホームの右上から",
-                           detail: "常時記録のオン・オフ、ルートの補正、歌詞、再生履歴を確かめられます。")
-                FeatureRow(symbol: "waveform", tint: .pink,
-                           title: "クロスフェードを使っている場合",
-                           detail: "設定で、ミュージックアプリと同じ秒数にしてください。")
-                FeatureRow(symbol: "play.circle.fill", tint: .accentColor,
-                           title: "再生中のバーからプレイヤーへ",
-                           detail: "地図の下のバーをタップすると、曲の操作・歌詞・次に再生を開けます。")
-            }
-            .padding(.top, 8)
-        }
-    }
-}
-
-// MARK: - 共通部品
-
-/// 上に内容、下にボタンを置く1ページ分のレイアウト。内容が長い端末ではスクロールする
-private struct OnboardingPage<Content: View>: View {
-    var primaryTitle: String
-    var primaryAction: () -> Void
-    /// ボタンの左に Apple Music の公式のアイコンを添える（「Apple Musicで始める」）
-    var primaryShowsAppleMusicIcon = false
-    var secondaryTitle: String?
-    var secondaryAction: (() -> Void)?
-    var isBusy = false
-    @ViewBuilder var content: Content
-
-    var body: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(spacing: 18) {
-                    content
-                }
-                .padding(.horizontal, 32)
-                .padding(.top, 16)
-                .padding(.bottom, 16)
-                .frame(maxWidth: 520)
-                .frame(maxWidth: .infinity)
-            }
-            .scrollBounceBehavior(.basedOnSize)
-            // ボタンの手前で、続きがあることが分かるようにやわらかく消す
-            .mask {
-                VStack(spacing: 0) {
-                    Color.black
-                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 28)
-                }
-            }
-
-            VStack(spacing: 4) {
-                if primaryShowsAppleMusicIcon {
-                    AppleMusicStartButton(title: primaryTitle, isBusy: isBusy, action: primaryAction)
+        container {
+            HStack(spacing: 12) {
+                // 1枚目は戻る所がないので出さない（ガラスは透明にしても形が残るので、置かずに同じ幅を空ける）
+                if scene == .intro {
+                    Color.clear.frame(width: 48, height: 48)
                 } else {
-                    Button(action: primaryAction) {
-                        ZStack {
-                            Text(primaryTitle).opacity(isBusy ? 0 : 1)
-                            if isBusy { ProgressView().tint(.white) }
-                        }
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                    Button(action: back) {
+                        Image(systemName: "chevron.left")
+                            .font(.body.weight(.semibold))
+                            .frame(width: 48, height: 48)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .glassCircle()
+                    .accessibilityLabel("戻る")
+                }
+
+                Spacer(minLength: 0)
+                OnboardingPageDots(current: scene.rawValue, count: OnboardingScene.allCases.count)
+                Spacer(minLength: 0)
+
+                if scene == .start {
+                    Button(action: finish) {
+                        Text("はじめる")
+                            .font(.headline)
+                            .padding(.horizontal, 8)
                     }
                     .glassProminentButton()
                     .buttonBorderShape(.capsule)
                     .controlSize(.large)
-                    .disabled(isBusy)
-                }
-
-                if let secondaryTitle, let secondaryAction {
-                    Button(secondaryTitle, action: secondaryAction)
-                        .font(.subheadline)
-                        .padding(.vertical, 8)
-                }
-            }
-            .padding(.horizontal, 24)
-            .padding(.bottom, 12)
-            .frame(maxWidth: 520)
-        }
-    }
-}
-
-/// 「Apple Musicで始める」のボタン。Apple Music Identity Guidelines に合わせる:
-/// - アイコンは Apple の公式の色のアイコンをそのまま（形・色を変えない、影や光彩を付けない）。小さい大きさ向けの版を使う
-/// - アイコンの周りは、アイコンの高さの 1/10 以上あける（ほかの文字や縁に近づけない）
-/// - 「Apple Music」は英語のまま書く（ボタンの文言で訳さない）
-/// - ボタンは黒（ダークモードでは白）の無地。色のアイコンが背景に溶けず、はっきり見える
-private struct AppleMusicStartButton: View {
-    let title: String
-    let isBusy: Bool
-    let action: () -> Void
-
-    /// アイコンの大きさ（ポイント）。ガイドラインの最小（30px）より大きく
-    private let iconSize: CGFloat = 28
-
-    var body: some View {
-        Button(action: action) {
-            ZStack {
-                HStack(spacing: iconSize * 0.4) {
-                    AppleMusicMark(size: iconSize)
-                        .padding(iconSize / 10)
-                        .accessibilityHidden(true)
-                    Text(title)
-                        .font(.headline)
-                }
-                .opacity(isBusy ? 0 : 1)
-                if isBusy { ProgressView().tint(Color(uiColor: .systemBackground)) }
-            }
-            .foregroundStyle(Color(uiColor: .systemBackground))
-            .frame(maxWidth: .infinity, minHeight: 54)
-            .background(Color.primary, in: Capsule())
-            .contentShape(Capsule())
-        }
-        .buttonStyle(AppleMusicStartButtonStyle())
-        .disabled(isBusy)
-        .accessibilityLabel(title)
-    }
-}
-
-/// 押している間だけ少し薄くする（アイコンそのものは変えない）
-private struct AppleMusicStartButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .opacity(configuration.isPressed ? 0.75 : 1)
-            .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
-    }
-}
-
-/// 見出しの上の大きな記号。初期設定の画面と同じく、色の付いた記号をそのまま大きく置く
-private struct HeroIcon: View {
-    let symbol: String
-    var badge: String?
-    var tint: Color = .accentColor
-
-    var body: some View {
-        ZStack(alignment: .bottomTrailing) {
-            Image(systemName: symbol)
-                .font(.system(size: 64, weight: .regular))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(tint)
-                .frame(width: 96, height: 96)
-            if let badge {
-                Image(systemName: badge)
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(tint)
-                    .offset(x: 6, y: 4)
-            }
-        }
-        .padding(.top, 12)
-        .accessibilityHidden(true)
-    }
-}
-
-private struct FeatureRow: View {
-    let symbol: String
-    var tint: Color = .accentColor
-    let title: String
-    let detail: String
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 14) {
-            Image(systemName: symbol)
-                .font(.title2)
-                .foregroundStyle(tint)
-                .frame(width: 36)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.headline)
-                Text(detail).font(.subheadline).foregroundStyle(.secondary)
-            }
-            .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .accessibilityElement(children: .combine)
-    }
-}
-
-/// 説明の並び（見出しは任意）。初期設定の画面と同じく、枠を付けずに並べる
-private struct GlassSection<Content: View>: View {
-    var title: String?
-    @ViewBuilder var content: Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            if let title {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-            content
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 4)
-    }
-}
-
-private struct InstructionCard<Content: View>: View {
-    let title: String
-    @ViewBuilder var content: Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
-            content
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-}
-
-private struct InstructionLine: View {
-    var number: Int?
-    var symbol: String?
-    let text: String
-
-    init(number: Int, text: String) {
-        self.number = number
-        self.text = text
-    }
-
-    init(symbol: String, text: String) {
-        self.symbol = symbol
-        self.text = text
-    }
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Group {
-                if let number {
-                    Text("\(number)")
-                        .font(.footnote.bold())
-                        .foregroundStyle(.white)
-                        .frame(width: 22, height: 22)
-                        .background(Color.accentColor, in: Circle())
-                } else if let symbol {
-                    Image(systemName: symbol)
-                        .foregroundStyle(.tint)
-                        .frame(width: 22, height: 22)
+                    .disabled(!canFinish)
+                    .accessibilityHint(canFinish ? "" : "Apple Musicに接続すると始められます")
+                } else {
+                    Button(action: next) {
+                        Text("次へ")
+                            .font(.headline)
+                            .padding(.horizontal, 8)
+                    }
+                    .glassProminentButton()
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.large)
                 }
             }
-            Text(text).font(.body)
-                .fixedSize(horizontal: false, vertical: true)
+            .tint(FootnoteBrand.accent)
+            .padding(.horizontal, 20)
+            .padding(.top, 8)
+            .padding(.bottom, 8)
+        }
+    }
+
+    @ViewBuilder
+    private func container(@ViewBuilder content: () -> some View) -> some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 12) { content() }
+        } else {
+            content()
         }
     }
 }
 
-private struct StatusBanner: View {
-    enum Kind { case ok, warning }
-    let kind: Kind
-    let text: String
+private struct OnboardingPageDots: View {
+    let current: Int
+    let count: Int
 
     var body: some View {
-        Label {
-            Text(text).fixedSize(horizontal: false, vertical: true)
-        } icon: {
-            Image(systemName: kind == .ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+        HStack(spacing: 6) {
+            ForEach(0..<count, id: \.self) { index in
+                Capsule()
+                    .fill(index == current ? AnyShapeStyle(FootnoteBrand.accent) : AnyShapeStyle(.secondary.opacity(0.35)))
+                    .frame(width: index == current ? 18 : 6, height: 6)
+            }
         }
-        .font(.subheadline.weight(.medium))
-        .foregroundStyle(kind == .ok ? Color.green : Color.orange)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background((kind == .ok ? Color.green : Color.orange).opacity(0.12),
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(count)ページ中\(current + 1)ページ目")
     }
+}
+
+/// ページの文字が占める所を、地図に知らせる（上の文字の下端・下の文字の上端。安全領域の上の端から）
+struct OnboardingChrome: Equatable {
+    static let space = "onboarding"
+    var topEnd: CGFloat = 0
+    var bottomStart: CGFloat = 0
+
+    enum Edge { case top, bottom }
+
+    struct Key: PreferenceKey {
+        static let defaultValue = OnboardingChrome()
+        static func reduce(value: inout OnboardingChrome, nextValue: () -> OnboardingChrome) {
+            let next = nextValue()
+            value.topEnd = max(value.topEnd, next.topEnd)
+            if next.bottomStart > 0 {
+                value.bottomStart = value.bottomStart > 0 ? min(value.bottomStart, next.bottomStart) : next.bottomStart
+            }
+        }
+    }
+}
+
+extension View {
+    /// この文字の位置を地図に知らせる（地図はこの文字を避けて道を収める）
+    func onboardingChrome(_ edge: OnboardingChrome.Edge) -> some View {
+        background {
+            GeometryReader { proxy in
+                let frame = proxy.frame(in: .named(OnboardingChrome.space))
+                Color.clear.preference(key: OnboardingChrome.Key.self,
+                                       value: edge == .top ? OnboardingChrome(topEnd: frame.maxY)
+                                                           : OnboardingChrome(bottomStart: frame.minY))
+            }
+        }
+    }
+}
+
+/// Footnote の色（アプリのアイコンの青・青緑）
+enum FootnoteBrand {
+    static let accent = Color(red: 0.0, green: 0.46, blue: 0.80)
+    static let turquoise = Color(red: 0.0, green: 0.66, blue: 0.70)
 }

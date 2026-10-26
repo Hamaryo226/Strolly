@@ -409,7 +409,7 @@ private struct LyricSweepRenderer: TextRenderer {
 /// - 前奏・間奏は、その間だけ「…」を出す
 /// - 指で送れる（離すと勢いで少し進む。端では引っ張られる）。送っている間と、そのあと少しの間は自動で送らず、
 ///   ぼかしも外す。そのあと今の行へ戻る
-/// - 行をタップすると、その行の歌い出しへ移る
+/// - 行をタップすると、その行の歌い出しへ移る（指で送ったあとに離した指は、タップにしない）
 ///
 /// ScrollView の scrollTo では行ごとに遅らせられず、横にも合わせようとして一瞬左へずれることがあったので、
 /// 並べた行それぞれを、送る量だけ自分でずらす
@@ -421,6 +421,8 @@ struct LyricsFullView: View {
 
     /// 指で送ったあと、自動で送るのを再開するまでの時間（秒）
     static let manualScrollHold: TimeInterval = 3
+    /// 指で送ったあと、行のタップを受けない時間（秒）
+    static let tapAfterDragGuard: TimeInterval = 0.35
     /// 今の行を置く高さ（画面の高さに対する割合）
     static let anchor: CGFloat = 0.18
     /// 上の余白
@@ -442,6 +444,8 @@ struct LyricsFullView: View {
     @State private var manual: CGFloat = 0
     @State private var dragStart: CGFloat?
     @State private var lastManualScroll: Date?
+    /// 指で送る動きを最後に受けた時刻。送り終えて指を離したときに、指の下の行のタップとして扱わないために使う
+    @State private var lastDragActivity: Date = .distantPast
     /// 行の高さを測り終えるまでは動かさない（開いた瞬間に流れて見えないように）
     @State private var ready = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -546,6 +550,7 @@ struct LyricsFullView: View {
     private func drag(scroll: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 6)
             .onChanged { value in
+                lastDragActivity = Date()
                 let start = dragStart ?? manual
                 if dragStart == nil { dragStart = start }
                 lastManualScroll = Date()
@@ -554,6 +559,7 @@ struct LyricsFullView: View {
                 withTransaction(transaction) { manual = rubberBand(start + value.translation.height, scroll: scroll) }
             }
             .onEnded { value in
+                lastDragActivity = Date()
                 let start = dragStart ?? manual
                 dragStart = nil
                 lastManualScroll = Date()
@@ -600,6 +606,9 @@ struct LyricsFullView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             Button {
+                // 送っている途中・送り終えて指を離した直後は、行のタップにしない（スクロールで曲が飛ばないように）。
+                // 行はボタンで、送る動きは並び全体で同時に受けているので、指を離すと指の下の行も押されたことになる
+                guard dragStart == nil, Date().timeIntervalSince(lastDragActivity) > Self.tapAfterDragGuard else { return }
                 // タップした行へすぐ送る（指で送っていた分は戻す）
                 withAnimation(Self.lineSpring) {
                     lastManualScroll = nil

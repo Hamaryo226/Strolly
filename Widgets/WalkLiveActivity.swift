@@ -50,7 +50,7 @@ struct WalkLiveActivity: Widget {
             } compactTrailing: {
                 Text(state.distanceText).font(.caption.monospacedDigit()).foregroundStyle(.pink)
             } minimal: {
-                Image(systemName: "figure.walk").foregroundStyle(.pink)
+                FootnoteLogo(style: .glyph, size: 18).foregroundStyle(.pink)
             }
             .keylineTint(.pink)
         }

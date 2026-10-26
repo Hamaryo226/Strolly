@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Footnote app icon</title>
+  <defs>
+    <filter id="glow" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="17"/></filter>
+    <filter id="markerGlow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="20"/></filter>
+    <linearGradient id="route" gradientUnits="userSpaceOnUse" x1="20" y1="900" x2="1040" y2="160">
+      <stop offset="0.0" stop-color="#0038fd"/>
+      <stop offset="0.18" stop-color="#0a86fb"/>
+      <stop offset="0.33" stop-color="#10dfe6"/>
+      <stop offset="0.5" stop-color="#14f0e0"/>
+      <stop offset="0.66" stop-color="#10e6dc"/>
+      <stop offset="0.82" stop-color="#0a8cfb"/>
+      <stop offset="1.0" stop-color="#0040fd"/>
+    </linearGradient>
+    <linearGradient id="markerBlue" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#62b4fe"/><stop offset="1" stop-color="#1f7ef3"/>
+    </linearGradient>
+    <radialGradient id="blob0" gradientUnits="userSpaceOnUse" cx="170.0" cy="120.0" r="420.0"><stop offset="0" stop-color="#fff2df" stop-opacity="0.95"/><stop offset="0.5" stop-color="#fff2df" stop-opacity="0.475"/><stop offset="1" stop-color="#fff2df" stop-opacity="0"/></radialGradient>
+    <radialGradient id="blob1" gradientUnits="userSpaceOnUse" cx="1024.0" cy="0.0" r="560.0"><stop offset="0" stop-color="#4f9ffd" stop-opacity="0.95"/><stop offset="0.5" stop-color="#4f9ffd" stop-opacity="0.475"/><stop offset="1" stop-color="#4f9ffd" stop-opacity="0"/></radialGradient>
+    <radialGradient id="blob2" gradientUnits="userSpaceOnUse" cx="960.0" cy="40.0" r="260.0"><stop offset="0" stop-color="#2f84fb" stop-opacity="0.75"/><stop offset="0.5" stop-color="#2f84fb" stop-opacity="0.375"/><stop offset="1" stop-color="#2f84fb" stop-opacity="0"/></radialGradient>
+    <radialGradient id="blob3" gradientUnits="userSpaceOnUse" cx="0.0" cy="470.0" r="340.0"><stop offset="0" stop-color="#67b8fa" stop-opacity="0.9"/><stop offset="0.5" stop-color="#67b8fa" stop-opacity="0.45"/><stop offset="1" stop-color="#67b8fa" stop-opacity="0"/></radialGradient>
+    <radialGradient id="blob4" gradientUnits="userSpaceOnUse" cx="1024.0" cy="520.0" r="380.0"><stop offset="0" stop-color="#79cdf4" stop-opacity="0.75"/><stop offset="0.5" stop-color="#79cdf4" stop-opacity="0.375"/><stop offset="1" stop-color="#79cdf4" stop-opacity="0"/></radialGradient>
+    <radialGradient id="blob5" gradientUnits="userSpaceOnUse" cx="980.0" cy="700.0" r="280.0"><stop offset="0" stop-color="#a7e6db" stop-opacity="0.7"/><stop offset="0.5" stop-color="#a7e6db" stop-opacity="0.35"/><stop offset="1" stop-color="#a7e6db" stop-opacity="0"/></radialGradient>
+    <radialGradient id="blob6" gradientUnits="userSpaceOnUse" cx="720.0" cy="980.0" r="400.0"><stop offset="0" stop-color="#f2ead4" stop-opacity="0.9"/><stop offset="0.5" stop-color="#f2ead4" stop-opacity="0.45"/><stop offset="1" stop-color="#f2ead4" stop-opacity="0"/></radialGradient>
+    <radialGradient id="blob7" gradientUnits="userSpaceOnUse" cx="90.0" cy="980.0" r="330.0"><stop offset="0" stop-color="#6fbdf9" stop-opacity="0.85"/><stop offset="0.5" stop-color="#6fbdf9" stop-opacity="0.425"/><stop offset="1" stop-color="#6fbdf9" stop-opacity="0"/></radialGradient>
+    <radialGradient id="blob8" gradientUnits="userSpaceOnUse" cx="380.0" cy="880.0" r="260.0"><stop offset="0" stop-color="#a2d8f6" stop-opacity="0.55"/><stop offset="0.5" stop-color="#a2d8f6" stop-opacity="0.275"/><stop offset="1" stop-color="#a2d8f6" stop-opacity="0"/></radialGradient>
+    <linearGradient id="road0" gradientUnits="userSpaceOnUse" x1="80.0" y1="90.0" x2="533.0" y2="1060.0"><stop offset="0.0" stop-color="#ffffff" stop-opacity="0.0"/><stop offset="0.22" stop-color="#ffffff" stop-opacity="0.5"/><stop offset="1.0" stop-color="#ffffff" stop-opacity="0.5"/></linearGradient>
+    <linearGradient id="road1" gradientUnits="userSpaceOnUse" x1="287.0" y1="-20.0" x2="513.0" y2="493.0"><stop offset="0.0" stop-color="#ffffff" stop-opacity="0.5"/><stop offset="0.22" stop-color="#ffffff" stop-opacity="0.5"/><stop offset="1.0" stop-color="#ffffff" stop-opacity="0.5"/></linearGradient>
+    <linearGradient id="road2" gradientUnits="userSpaceOnUse" x1="527.0" y1="-20.0" x2="1060.0" y2="560.0"><stop offset="0.0" stop-color="#ffffff" stop-opacity="0.55"/><stop offset="0.22" stop-color="#ffffff" stop-opacity="0.55"/><stop offset="1.0" stop-color="#ffffff" stop-opacity="0.55"/></linearGradient>
+    <linearGradient id="road3" gradientUnits="userSpaceOnUse" x1="513.0" y1="493.0" x2="933.0" y2="1060.0"><stop offset="0.0" stop-color="#ffffff" stop-opacity="0.5"/><stop offset="0.22" stop-color="#ffffff" stop-opacity="0.5"/><stop offset="1.0" stop-color="#ffffff" stop-opacity="0.5"/></linearGradient>
+    <linearGradient id="road4" gradientUnits="userSpaceOnUse" x1="230.0" y1="680.0" x2="307.0" y2="1060.0"><stop offset="0.0" stop-color="#ffffff" stop-opacity="0.4"/><stop offset="0.22" stop-color="#ffffff" stop-opacity="0.4"/><stop offset="1.0" stop-color="#ffffff" stop-opacity="0.4"/></linearGradient>
+    <linearGradient id="road5" gradientUnits="userSpaceOnUse" x1="40.0" y1="345.0" x2="395.0" y2="236.0"><stop offset="0.0" stop-color="#ffffff" stop-opacity="0.0"/><stop offset="0.22" stop-color="#ffffff" stop-opacity="0.45"/><stop offset="1.0" stop-color="#ffffff" stop-opacity="0.45"/></linearGradient>
+    <linearGradient id="road6" gradientUnits="userSpaceOnUse" x1="-20.0" y1="587.0" x2="513.0" y2="430.0"><stop offset="0.0" stop-color="#ffffff" stop-opacity="0.5"/><stop offset="0.22" stop-color="#ffffff" stop-opacity="0.5"/><stop offset="1.0" stop-color="#ffffff" stop-opacity="0.5"/></linearGradient>
+    <linearGradient id="road7" gradientUnits="userSpaceOnUse" x1="140.0" y1="965.0" x2="1060.0" y2="620.0"><stop offset="0.0" stop-color="#ffffff" stop-opacity="0.0"/><stop offset="0.22" stop-color="#ffffff" stop-opacity="0.5"/><stop offset="1.0" stop-color="#ffffff" stop-opacity="0.5"/></linearGradient>
+    <linearGradient id="road8" gradientUnits="userSpaceOnUse" x1="480.0" y1="1030.0" x2="1060.0" y2="760.0"><stop offset="0.0" stop-color="#ffffff" stop-opacity="0.0"/><stop offset="0.22" stop-color="#ffffff" stop-opacity="0.45"/><stop offset="1.0" stop-color="#ffffff" stop-opacity="0.45"/></linearGradient>
+    <linearGradient id="road9" gradientUnits="userSpaceOnUse" x1="770.0" y1="-30.0" x2="1060.0" y2="128.0"><stop offset="0.0" stop-color="#ffffff" stop-opacity="0.38"/><stop offset="0.22" stop-color="#ffffff" stop-opacity="0.38"/><stop offset="1.0" stop-color="#ffffff" stop-opacity="0.38"/></linearGradient>
+  </defs>
+  <g id="map">
+    <rect width="1024" height="1024" fill="#dfe9ef"/>
+    <rect width="1024" height="1024" fill="url(#blob0)"/>
+    <rect width="1024" height="1024" fill="url(#blob1)"/>
+    <rect width="1024" height="1024" fill="url(#blob2)"/>
+    <rect width="1024" height="1024" fill="url(#blob3)"/>
+    <rect width="1024" height="1024" fill="url(#blob4)"/>
+    <rect width="1024" height="1024" fill="url(#blob5)"/>
+    <rect width="1024" height="1024" fill="url(#blob6)"/>
+    <rect width="1024" height="1024" fill="url(#blob7)"/>
+    <rect width="1024" height="1024" fill="url(#blob8)"/>
+  </g>
+  <g id="roads" fill="none" stroke-linecap="round">
+    <path d="M80.0 90.0 C111.2 152.8 220.3 372.0 267.0 467.0 C313.7 562.0 315.7 561.2 360.0 660.0 C404.3 758.8 504.2 993.3 533.0 1060.0" stroke="url(#road0)" stroke-width="28.0"/>
+    <path d="M287.0 -20.0 C297.0 5.5 324.8 83.0 347.0 133.0 C369.2 183.0 392.3 220.0 420.0 280.0 C447.7 340.0 497.5 457.5 513.0 493.0" stroke="url(#road1)" stroke-width="26.0"/>
+    <path d="M527.0 -20.0 C543.7 7.8 590.3 88.2 627.0 147.0 C663.7 205.8 709.3 282.0 747.0 333.0 C784.7 384.0 800.8 415.2 853.0 453.0 C905.2 490.8 1025.5 542.2 1060.0 560.0" stroke="url(#road2)" stroke-width="32.0"/>
+    <path d="M513.0 493.0 C529.7 502.0 574.0 507.0 613.0 547.0 C652.0 587.0 707.0 673.0 747.0 733.0 C787.0 793.0 822.0 852.5 853.0 907.0 C884.0 961.5 919.7 1034.5 933.0 1060.0" stroke="url(#road3)" stroke-width="28.0"/>
+    <path d="M230.0 680.0 C240.0 720.0 277.2 856.7 290.0 920.0 C302.8 983.3 304.2 1036.7 307.0 1060.0" stroke="url(#road4)" stroke-width="22.0"/>
+    <path d="M40.0 345.0 C71.7 335.3 170.8 305.2 230.0 287.0 C289.2 268.8 367.5 244.5 395.0 236.0" stroke="url(#road5)" stroke-width="20.0"/>
+    <path d="M-20.0 587.0 C16.7 575.8 111.2 546.2 200.0 520.0 C288.8 493.8 460.8 445.0 513.0 430.0" stroke="url(#road6)" stroke-width="28.0"/>
+    <path d="M140.0 965.0 C216.7 937.5 446.7 857.5 600.0 800.0 C753.3 742.5 983.3 650.0 1060.0 620.0" stroke="url(#road7)" stroke-width="30.0"/>
+    <path d="M480.0 1030.0 C533.3 1005.0 703.3 925.0 800.0 880.0 C896.7 835.0 1016.7 780.0 1060.0 760.0" stroke="url(#road8)" stroke-width="26.0"/>
+    <path d="M770.0 -30.0 C778.3 -10.3 797.2 61.0 820.0 88.0 C842.8 115.0 867.0 125.3 907.0 132.0 C947.0 138.7 1034.5 128.7 1060.0 128.0" stroke="url(#road9)" stroke-width="30.0"/>
+  </g>
+  <g id="route" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M-50.0 900.0 C-39.5 887.8 -17.5 857.0 13.0 827.0 C43.5 797.0 90.7 747.2 133.0 720.0 C175.3 692.8 222.5 679.3 267.0 664.0 C311.5 648.7 366.2 643.3 400.0 628.0 C433.8 612.7 451.2 594.5 470.0 572.0 C488.8 549.5 493.5 521.7 513.0 493.0 C532.5 464.3 557.0 431.5 587.0 400.0 C617.0 368.5 653.0 329.0 693.0 304.0 C733.0 279.0 778.0 270.3 827.0 250.0 C876.0 229.7 944.8 203.7 987.0 182.0 C1029.2 160.3 1064.5 130.3 1080.0 120.0" stroke="#ffffff" stroke-opacity="0.55" stroke-width="112.0" filter="url(#glow)"/>
+    <path d="M-50.0 900.0 C-39.5 887.8 -17.5 857.0 13.0 827.0 C43.5 797.0 90.7 747.2 133.0 720.0 C175.3 692.8 222.5 679.3 267.0 664.0 C311.5 648.7 366.2 643.3 400.0 628.0 C433.8 612.7 451.2 594.5 470.0 572.0 C488.8 549.5 493.5 521.7 513.0 493.0 C532.5 464.3 557.0 431.5 587.0 400.0 C617.0 368.5 653.0 329.0 693.0 304.0 C733.0 279.0 778.0 270.3 827.0 250.0 C876.0 229.7 944.8 203.7 987.0 182.0 C1029.2 160.3 1064.5 130.3 1080.0 120.0" stroke="url(#route)" stroke-width="78.0"/>
+  </g>
+  <g id="marker">
+    <circle cx="513.0" cy="493.0" r="112.0" fill="#ffffff" filter="url(#markerGlow)"/>
+    <circle cx="513.0" cy="493.0" r="112.0" fill="#ffffff" fill-opacity="0.92"/>
+    <circle cx="513.0" cy="493.0" r="84.0" fill="url(#markerBlue)"/>
+    <circle cx="513.0" cy="493.0" r="38.080000000000005" fill="#c8f6ff" fill-opacity="0.9"/>
+    <circle cx="513.0" cy="493.0" r="34.0" fill="#7ce8fc"/>
+  </g>
+</svg>

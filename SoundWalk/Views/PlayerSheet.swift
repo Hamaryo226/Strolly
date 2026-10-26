@@ -19,6 +19,8 @@ import SwiftUI
 struct PlayerSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// 閉じる。環境の dismiss ではなく、出している側のフラグを戻して閉じる（「…」のメニューや
     /// キュー・歌詞の切り替えの最中に dismiss を呼ぶと、メニューのほうだけが閉じて、プレイヤーが
     /// 見えないまま残ることがある。出している側から閉じれば、上に重なったメニューもまとめて閉じる）
@@ -28,6 +30,8 @@ struct PlayerSheet: View {
 
     @State private var canControl = true
     @State private var isBusy = false
+    /// 操作のボタンを押した回数（押したときの手応えに使う）
+    @State private var transportTaps = 0
     /// ジャケットを上に縮めて出す一覧（「次に再生」か、画面いっぱいの歌詞）。nil ならジャケットを大きく出す
     @State private var panel: Panel?
     @State private var queue: [TrackInfo] = []
@@ -50,7 +54,45 @@ struct PlayerSheet: View {
     @State private var landscapeImmersive = false
 
     private var coordinator: RecordingCoordinator { model.coordinator }
-    private var now: NowPlaying? { coordinator.nowPlaying }
+    #if DEBUG
+    @State private var appearanceNow: NowPlaying?
+    @State private var appearanceSnapshot: PlaybackSnapshot?
+    #endif
+    private var now: NowPlaying? {
+        #if DEBUG
+        if DemoSettings.isPlayerAppearanceDemo { return appearanceNow }
+        #endif
+        return coordinator.nowPlaying
+    }
+    /// 今の曲のテンポ（背景を拍に合わせて動かす）
+    @State private var tempo: SongTempo?
+    @AppStorage(ResearchMusicSettings.motionKey) private var usesResearchMotion = false
+    @AppStorage(ResearchMusicSettings.lyricsKey) private var usesResearchLyrics = false
+    @AppStorage(ResearchMusicSettings.revisionKey) private var researchRevision = 0
+    @State private var motionArtwork: (trackID: String, url: URL)?
+    @State private var artworkPlayback = PlayerArtworkPlayback()
+    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+
+    private var artworkVideoURL: URL? {
+        guard ResearchMusicSettings.motionEnabled, motionArtwork?.trackID == now?.track.id else { return nil }
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--player-artwork-static") { return nil }
+        #endif
+        return motionArtwork?.url
+    }
+
+    private var artworkPlaybackKey: ArtworkPlaybackKey {
+        ArtworkPlaybackKey(trackID: now?.track.id ?? "", url: artworkVideoURL,
+                           playing: now.map(shownPlaying) ?? false,
+                           active: scenePhase == .active && !reduceMotion && !lowPower)
+    }
+
+    /// 切り替えた直後の描画にも、前の曲・前の設定のフレームを持ち越さない。
+    private var currentArtworkPlayback: PlayerArtworkPlayback? {
+        let key = artworkPlaybackKey
+        guard key.active, artworkPlayback.trackID == key.trackID, artworkPlayback.movieURL == key.url else { return nil }
+        return artworkPlayback
+    }
 
     var body: some View {
         // 安全領域の大きさを測ってから、画面全体（状態バーやホームインジケータの裏まで）に広げる
@@ -61,7 +103,9 @@ struct PlayerSheet: View {
             // 横向きでは左右にも安全領域がある。その裏まで広げる
             let fullWidth = geo.size.width + geo.safeAreaInsets.leading + geo.safeAreaInsets.trailing
             ZStack(alignment: .top) {
-                ArtworkBackdrop(url: now?.track.artworkURL)
+                ArtworkBackdrop(url: now?.track.artworkURL, playback: currentArtworkPlayback, tempo: tempo,
+                                isPlaying: (now.map(shownPlaying) ?? false) && scenePhase == .active && !lowPower,
+                                positionMs: { currentMs(at: Date(), duration: max(now?.track.durationMs ?? 1, 1)) })
                 // 横向き（横に長い）なら、ミュージックアプリの横向きと同じく、左にジャケット・右に操作を並べる
                 if geo.size.width > geo.size.height, let now {
                     ZStack {
@@ -101,11 +145,62 @@ struct PlayerSheet: View {
         .animation(.snappy(duration: 0.3), value: now?.track.id)
         .animation(.snappy(duration: 0.3), value: canControl)
         .task { await refreshPermissions() }
+        #if DEBUG
+        .task {
+            guard DemoSettings.isPlayerAppearanceDemo else { return }
+            // 表示だけの時計。RecordingCoordinatorを起動せず、位置や再生履歴を保存しない。
+            var tracker = PlaybackTracker(recordingStartedAt: .now)
+            while !Task.isCancelled {
+                let snapshot = DemoPlayer.shared.snapshot()
+                _ = tracker.ingest(snapshot)
+                appearanceSnapshot = snapshot
+                appearanceNow = tracker.nowPlaying
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+        }
+        .task(id: appearanceNow != nil) {
+            guard DemoSettings.isPlayerAppearanceDemo, appearanceNow != nil else { return }
+            // フルスクリーン表示の遷移が終わってから、比較用の向きを要求する。
+            // 遷移中だと以前の画面の向きが復元され、画面サイズと向きが食い違うことがある。
+            let arguments = ProcessInfo.processInfo.arguments
+            let orientation: UIInterfaceOrientationMask? = arguments.contains("--player-appearance-portrait") ? .portrait
+                : (arguments.contains("--player-appearance-landscape") ? .landscapeLeft : nil)
+            guard let orientation else { return }
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled,
+                  let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
+            scene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: orientation))
+        }
+        #endif
+        .task(id: artworkPlaybackKey) {
+            let key = artworkPlaybackKey
+            artworkPlayback.configure(trackID: key.trackID, videoURL: key.active ? key.url : nil, isPlaying: key.playing)
+        }
+        .onDisappear { artworkPlayback.stop() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+            lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
         // 許可の確認が終わったあと・曲が変わったときに、キューを取り直す
         .task(id: RefreshKey(trackID: now?.track.id, canControl: canControl)) {
             await refreshQueue()
         }
-        .task(id: now?.track.id) { await refreshLyrics() }
+        .task(id: "\(now?.track.id ?? ""):lyrics:\(usesResearchLyrics):\(researchRevision)") { await refreshLyrics() }
+        .task(id: "\(now?.track.id ?? ""):motion:\(usesResearchMotion):\(researchRevision)") {
+            motionArtwork = nil
+            #if DEBUG
+            guard usesResearchMotion, let id = now?.track.id else { return }
+            let video = await ResearchMusicClient.shared.motionArtwork(trackID: id)
+            guard !Task.isCancelled, id == now?.track.id else { return }
+            if let video { motionArtwork = (id, video) }
+            #endif
+        }
+        .task(id: now?.track.id) {
+            tempo = nil
+            guard let track = now?.track else { return }
+            let found = await SongTempoStore.shared.tempo(for: track)
+            if !Task.isCancelled, track.id == now?.track.id { tempo = found }
+        }
         .task(id: now?.track.id) {
             artists = []
             guard let id = now?.track.id else { return }
@@ -222,7 +317,7 @@ struct PlayerSheet: View {
         let top = max(insets.top, 12) + 14
         let bottom = max(insets.bottom, 12)
         let side = max(160, min(height - top - bottom - 8, (width - leading - trailing) * 0.45))
-        let paused = !now.isPlaying
+        let paused = !shownPlaying(now)
         return VStack(spacing: 0) {
             grabber
                 .padding(.top, max(insets.top, 6) + 2)
@@ -240,7 +335,7 @@ struct PlayerSheet: View {
                         .id(panel)
                         .transition(.opacity)
                     } else {
-                        Artwork(url: now.track.artworkURL, size: side, cornerRadius: 10)
+                        playerArtwork(now, side: side, cornerRadius: 10)
                             .shadow(color: .black.opacity(0.35), radius: 20, y: 10)
                             .scaleEffect(paused ? 0.88 : 1)
                             .overlay(alignment: .bottom) {
@@ -283,13 +378,17 @@ struct PlayerSheet: View {
     /// 一時停止中は反転の補いを消し、ジャケットを縮めて角丸のカードにする（縦向きと同じ）
     private func landscapeImmersiveContent(_ now: NowPlaying, width: CGFloat, height: CGFloat) -> some View {
         let side = min(height, width)
-        let paused = !now.isPlaying
+        let paused = !shownPlaying(now)
         let url = now.track.artworkURL
         return ZStack {
             ZStack {
-                ReflectedArtwork(url: url, side: side)
+                ReflectedArtwork(url: url, side: side, playback: currentArtworkPlayback)
                     .opacity(paused ? 0 : 1)
-                Artwork(url: url, size: side, cornerRadius: paused ? 14 / 0.8 : 0)
+                playerArtwork(now, side: side, cornerRadius: paused ? 14 / 0.8 : 0)
+                    .overlay {
+                        ReflectedArtwork(url: url, side: side, part: .landscapeBlend, playback: currentArtworkPlayback)
+                        .opacity(paused ? 0 : 1)
+                    }
                     .shadow(color: .black.opacity(paused ? 0.35 : 0), radius: 24, y: 12)
                     .scaleEffect(paused ? 0.8 : 1)
             }
@@ -397,10 +496,10 @@ struct PlayerSheet: View {
     /// （外周をそのまま背景へ溶かすと、外周の色がにじんで潰れて見える曲があるため）
     /// 一時停止中は出さない（ジャケットは縮んで角丸のカードになる）
     private func heroDecoration(_ now: NowPlaying, side: CGFloat) -> some View {
-        let paused = !now.isPlaying
+        let paused = !shownPlaying(now)
         let url = now.track.artworkURL
         return ZStack {
-            ReflectedArtwork(url: url, side: side)
+            ReflectedArtwork(url: url, side: side, playback: currentArtworkPlayback)
                 .opacity(paused ? 0 : 1)
         }
         .frame(width: side, height: side)
@@ -422,7 +521,7 @@ struct PlayerSheet: View {
     /// 大きいときは下の方をぼかして反転の補いへつなぎ、歌詞を重ねる
     private func movingArtwork(_ now: NowPlaying, heroSide: CGFloat, compactSide: CGFloat,
                                heroTop: CGFloat, compactTop: CGFloat, width: CGFloat) -> some View {
-        let paused = !now.isPlaying
+        let paused = !shownPlaying(now)
         let compact = showsPanel
         let url = now.track.artworkURL
         // 大きいときは画面の真ん中、小さいときは左の余白の位置
@@ -433,10 +532,10 @@ struct PlayerSheet: View {
         let scale: CGFloat = compact ? compactSide / heroSide : (paused ? 0.8 : 1)
         // 角の丸みは縮めた後の見た目で 6pt / 12pt になるように
         let radius: CGFloat = compact ? 6 / scale : (paused ? 12 / scale : 0)
-        return Artwork(url: url, size: side, cornerRadius: radius)
+        return playerArtwork(now, side: side, cornerRadius: radius)
             .overlay {
-                // 下の方（歌詞を重ねる所）から少しずつぼかし、下の反転の補いへそのままつなぐ
-                ReflectedArtwork(url: url, side: side, part: .bottomBlur)
+                // 上端と歌詞の辺りを、外側と同じ連続したぼかし面へ滑らかにつなぐ。
+                ReflectedArtwork(url: url, side: side, part: .portraitBlend, playback: currentArtworkPlayback)
                     .opacity(compact || paused ? 0 : 1)
                     .animation(Self.decorationFade(compact), value: compact)
             }
@@ -458,6 +557,11 @@ struct PlayerSheet: View {
             .allowsHitTesting(false)
             .id(now.track.id)
             .transition(.opacity)
+    }
+
+    /// 曲が切り替わった直後には、前の曲の動画を表示しない。
+    private func playerArtwork(_ now: NowPlaying, side: CGFloat, cornerRadius: CGFloat) -> some View {
+        PlayerArtwork(url: now.track.artworkURL, playback: currentArtworkPlayback, side: side, cornerRadius: cornerRadius)
     }
 
     /// 曲名の後ろを暗くする濃さ（ジャケットの下の方が明るい曲だけ）
@@ -613,6 +717,12 @@ struct PlayerSheet: View {
     static let restartThresholdMs = 5000
 
     private func currentMs(at date: Date, duration: Int) -> Int {
+        #if DEBUG
+        if DemoSettings.isPlayerAppearanceDemo, let snapshot = appearanceSnapshot {
+            let elapsed = snapshot.isPlaying ? Int(date.timeIntervalSince(snapshot.observedAt) * 1000) : 0
+            return min(max(snapshot.progressMs + elapsed, 0), duration)
+        }
+        #endif
         // Apple Music は、プレイヤーから直に読む
         if let id = now?.track.id, MusicLinks.isCatalogID(id),
            let live = AppleMusicCatalog.shared.livePositionMs(trackID: id) {
@@ -632,21 +742,23 @@ struct PlayerSheet: View {
                     ? .seek(ms: 0) : .previous
             }
             Spacer()
-            controlButton(now.isPlaying ? "pause.fill" : "play.fill",
-                          label: now.isPlaying ? "一時停止" : "再生", size: 44) {
-                now.isPlaying ? .pause : .play
+            controlButton(shownPlaying(now) ? "pause.fill" : "play.fill",
+                          label: shownPlaying(now) ? "一時停止" : "再生", size: 44) {
+                shownPlaying(now) ? .pause : .play
             }
             Spacer()
             controlButton("forward.fill", label: "次の曲", size: 30) { .next }
         }
         .padding(.horizontal, 22)
-        .disabled(!canControl || isBusy)
+        .disabled(!canControl)
         .opacity(canControl ? 1 : 0.4)
+        .sensoryFeedback(.impact(weight: .light), trigger: transportTaps)
     }
 
     private func controlButton(_ symbol: String, label: String, size: CGFloat,
                                command: @escaping () -> PlayerCommand) -> some View {
         Button {
+            transportTaps += 1
             perform(command())
         } label: {
             Image(systemName: symbol)
@@ -818,27 +930,26 @@ struct PlayerSheet: View {
         deviceName = name
     }
 
+    /// 並びをすぐ出し（ジャケットは覚えている分だけ）、ジャケットまで読めたら差し替える
     private func refreshQueue() async {
         guard now != nil else { return }
-        if let tracks = try? await model.queue() { queue = tracks }
+        queue = model.queueNow()
+        if let tracks = try? await model.queue(), !Task.isCancelled { queue = tracks }
     }
 
+    /// 再生中として見せるか（押した直後は押した方）
+    private func shownPlaying(_ now: NowPlaying) -> Bool { model.playingOverride ?? now.isPlaying }
+
     private func perform(_ command: PlayerCommand) {
-        isBusy = true
-        Task {
-            defer { isBusy = false }
-            do {
-                try await model.sendPlayerCommand(command)
-            } catch {
-                TopBanner.shared.error(Self.message(for: error))
-            }
-        }
+        model.queuePlayerCommand(command)
     }
 
     /// 「次に再生」の曲を再生する。終わったら並びを取り直す
     private func playQueueItem(at index: Int) {
         isBusy = true
-        pendingQueueIndex = index
+        // 押した曲より前の曲は、待たずに一覧から外しておく（送り終えたら並びを取り直す）
+        queue.removeFirst(min(index, queue.count))
+        pendingQueueIndex = 0
         Task {
             defer {
                 isBusy = false
@@ -847,7 +958,7 @@ struct PlayerSheet: View {
             do {
                 try await model.playQueueItem(at: index)
             } catch {
-                TopBanner.shared.error(Self.message(for: error))
+                TopBanner.shared.report(error)
             }
             await refreshQueue()
         }
@@ -971,9 +1082,22 @@ private struct RefreshKey: Hashable {
     let canControl: Bool
 }
 
-/// ジャケットを大きくぼかした背景。ゆっくり回して動きを出す（ミュージックアプリと同じ雰囲気）
+private struct ArtworkPlaybackKey: Hashable {
+    let trackID: String
+    let url: URL?
+    let playing: Bool
+    let active: Bool
+}
+
+/// ジャケットを大きくぼかした背景。ゆっくり回して動きを出す（ミュージックアプリと同じ雰囲気）。
+/// 再生中は曲のテンポ（`SongTempo`）に合わせて、拍ごとに明るく光り、流れる速さも拍に合わせて変わる
 private struct ArtworkBackdrop: View {
     let url: URL?
+    let playback: PlayerArtworkPlayback?
+    var tempo: SongTempo?
+    var isPlaying = false
+    /// 今の再生位置（ミリ秒）。拍の位置をここから決める（シーク・一時停止しても拍がずれない）
+    var positionMs: () -> Int = { 0 }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -981,18 +1105,42 @@ private struct ArtworkBackdrop: View {
         // （画像の大きさで背景が広がると、横向きで画面より高くなって中身が上にずれる）
         Color(white: 0.12)
             .overlay {
-                SpinningBlur(url: url, spins: !reduceMotion)
-                    .id(url)
-                    .transition(.opacity)
+                Group {
+                    if let playback, playback.isMotionReady {
+                        PlayerArtworkAmbient(playback: playback)
+                    } else if let tempo, !reduceMotion {
+                        BeatBlur(url: url, tempo: tempo, isPlaying: isPlaying, positionMs: positionMs)
+                    } else {
+                        SpinningBlur(url: url, spins: isPlaying && !reduceMotion)
+                    }
+                }
+                .id(url)
+                .transition(.opacity)
             }
         // 白い文字が読めるよう暗くする（ミュージックアプリのアルバム画面と同じく、下ほど暗い）
             .overlay {
                 LinearGradient(colors: [.black.opacity(0.25), .black.opacity(0.55)], startPoint: .top, endPoint: .bottom)
             }
         .animation(.easeInOut(duration: 0.8), value: url)
+        .animation(.easeInOut(duration: 0.6), value: playback?.isMotionReady == true)
         .ignoresSafeArea()
         .clipped()
         .accessibilityHidden(true)
+    }
+}
+
+/// 動画の今のフレームを小さくぼかして引き伸ばす。背景のために別の動画を再生しない。
+private struct PlayerArtworkAmbient: View {
+    let playback: PlayerArtworkPlayback
+
+    var body: some View {
+        PlayerArtworkFrame(playback: playback)
+            .frame(width: 240, height: 240)
+            .clipped()
+            .blur(radius: 25)
+            .saturation(1.18)
+            .drawingGroup()
+            .scaleEffect(6)
     }
 }
 
@@ -1003,7 +1151,32 @@ private struct ArtworkBackdrop: View {
 private struct SpinningBlur: View {
     let url: URL?
     let spins: Bool
-    @State private var angle: Double = 0
+    @State private var spin = SpinState()
+
+    private final class SpinState {
+        var angle: Double = 0
+        var last: Date?
+    }
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !spins)) { context in
+            BlurredArtwork(url: url)
+                .rotationEffect(.degrees(angle(at: context.date)))
+        }
+        .onChange(of: spins) { spin.last = nil }
+    }
+
+    private func angle(at date: Date) -> Double {
+        guard spins else { return spin.angle }
+        defer { spin.last = date }
+        if let last = spin.last { spin.angle += min(date.timeIntervalSince(last), 0.1) * 4 }
+        return spin.angle
+    }
+}
+
+/// 小さい画像にぼかしをかけて1枚の絵にまとめ、大きく引き伸ばしたもの
+private struct BlurredArtwork: View {
+    let url: URL?
 
     var body: some View {
         AsyncImage(url: url) { image in
@@ -1017,11 +1190,55 @@ private struct SpinningBlur: View {
         .saturation(1.5)
         .drawingGroup()
         .scaleEffect(6)
-        .rotationEffect(.degrees(angle))
-        .onAppear {
-            guard spins else { return }
-            withAnimation(.linear(duration: 90).repeatForever(autoreverses: false)) { angle = 360 }
+    }
+}
+
+/// 拍に合わせて動く背景。
+/// - 拍の頭でぱっと明るくなり、次の拍までに元へ戻る（小節の頭＝4拍ごとは強め）
+/// - 回る速さはテンポに比例し（110 BPM で1周90秒）、拍の頭で速まって次の拍までにゆるむ（流れが拍で押し出される）
+/// テンポがジャンルからの目安のときは、拍とずれて見えにくいよう光り方を弱める。
+/// ぼかした絵（drawingGroup）は描き直さず、毎フレーム変えるのは回転と明るさだけ。一時停止中は止める
+private struct BeatBlur: View {
+    let url: URL?
+    let tempo: SongTempo
+    let isPlaying: Bool
+    let positionMs: () -> Int
+    @State private var spin = SpinState()
+
+    /// 回した角度（フレームの間の時間と、そのときの速さから足していく。速さが変わっても角度が跳ばない）
+    private final class SpinState {
+        var angle: Double = 0
+        var last: Date?
+    }
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !isPlaying)) { context in
+            let pulse = isPlaying ? self.pulse() : 0
+            BlurredArtwork(url: url)
+                .rotationEffect(.degrees(angle(at: context.date, pulse: pulse)))
+                .brightness(pulse * (tempo.isExact ? 0.16 : 0.1))
+                .saturation(1 + pulse * 0.15)
         }
+        .onChange(of: isPlaying) { spin.last = nil }
+    }
+
+    /// 拍の明るさ（拍の頭で1、次の拍までに0へ）
+    private func pulse() -> Double {
+        let beats = Double(positionMs()) / 1000 * tempo.bpm / 60
+        guard beats >= 0 else { return 0 }
+        let phase = beats - beats.rounded(.down)
+        let accent = Int(beats) % 4 == 0 ? 1.0 : 0.6
+        return exp(-phase * 6) * accent
+    }
+
+    private func angle(at date: Date, pulse: Double) -> Double {
+        defer { spin.last = date }
+        guard let last = spin.last else { return spin.angle }
+        let dt = min(max(date.timeIntervalSince(last), 0), 0.1)
+        // 1秒あたりの角度。ふだんは 0.7 倍まで落ち、拍の頭では 1.9 倍まで速まる
+        let base = 4 * tempo.bpm / 110
+        spin.angle = (spin.angle + base * (0.7 + 1.2 * pulse) * dt).truncatingRemainder(dividingBy: 360)
+        return spin.angle
     }
 }
 
@@ -1156,116 +1373,115 @@ private struct AirPlayButton: UIViewRepresentable {
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }
 
-/// ジャケットの外側を補う、反転させて少しぼかしたジャケット。
-/// 上下・左右に1枚ずつ置き、ジャケットから離れるほど薄くして背景（ぼかしたジャケット）に溶かす
+/// 元画像と反射を先につなぎ、その面をぼかす。内外で同じ面を使い、端でぼけ方を変えない。
 private struct ReflectedArtwork: View {
     enum Part {
-        /// ジャケットの外側（上下・左右の反転）
         case surround
-        /// ジャケットの下の方に重ねる、ぼかしたジャケット（歌詞の辺りからぼかしが始まる）
-        case bottomBlur
+        case portraitBlend
+        case landscapeBlend
     }
 
     let url: URL?
     let side: CGFloat
     var part: Part = .surround
+    var playback: PlayerArtworkPlayback?
 
-    /// ジャケットの下の方でぼかしが始まる高さ（一辺に対する割合）と、下の端でのぼかしの強さ
-    private let bottomBlurStart: CGFloat = 0.68
-    private let bottomBlurRadius: CGFloat = 14
-
-    /// 4枚とも同じ画像なので、自分で1回だけ読む（AsyncImage を並べると読み込まれないことがある）
     @State private var image: UIImage?
-
-    /// 補いを見せる長さ（ジャケットの一辺に対する割合）。これより先は背景
+    private var displayImage: UIImage? { playback?.isMotionReady == true ? playback?.motionFrame : image }
+    private let blurRadius: CGFloat = 18
     private let reach: CGFloat = 0.55
-    /// 下の補いを見せる長さ。曲名の辺りまで（シークバーまで伸ばすと、明るいジャケットで白い曲名が読めなくなる）。
-    /// 曲名に掛かる終わりの方はごく薄い
     private let bottomReach: CGFloat = 0.2
-    /// 上の補いのくっきりした所の長さ。状態バーの時刻の辺りまで（その上はぼかしたもの）
-    private let topSharpReach: CGFloat = 0.08
 
     var body: some View {
-        ZStack {
+        Group {
             switch part {
-            case .surround: surround
-            case .bottomBlur: bottomBlur
+            case .surround:
+                blurredPlane
+                    .mask { envelope(before: reach, after: reach, horizontal: true) }
+                    .mask { envelope(before: reach, after: bottomReach, horizontal: false) }
+                    .frame(width: side, height: side)
+            case .portraitBlend, .landscapeBlend:
+                blurredPlane
+                    .frame(width: side, height: side)
+                    .clipped()
+                    .mask { innerMask }
             }
         }
-        .frame(width: side, height: side)
-        .opacity(image == nil ? 0 : 1)
-        .animation(.easeOut(duration: 0.3), value: image == nil)
+        .opacity(displayImage == nil ? 0 : 1)
+        .animation(.easeOut(duration: 0.3), value: displayImage == nil)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .task(id: url) {
             image = nil
-            guard let url, let (data, _) = try? await URLSession.shared.data(from: url) else { return }
-            image = UIImage(data: data)
+            guard let url else { return }
+            let found = await ArtworkCache.shared.image(url, pixels: ArtworkCache.bucket(forPoints: side))
+            guard !Task.isCancelled else { return }
+            image = found
         }
     }
 
-    private var surround: some View {
-        ZStack {
-            // 上（下端がジャケットに接する）。くっきりした所は状態バーの時刻の辺りまでにして、その上はぼかす
-            mirror(flipX: false, flipY: true, edge: .bottom, sharpReach: topSharpReach)
-                .offset(y: -side)
-            // 下（上端がジャケットに接する）。ジャケットの下の方がもうぼけているので、接する所からぼかしたもの。
-            // 曲名の辺りで切り、その先はぼかした背景の色のグラデーションにする
-            flipped(flipX: false, flipY: true)
-                .blur(radius: bottomBlurRadius, opaque: true)
-                .mask { fade(from: .top, stops: Self.easedFade(over: bottomReach)) }
-                .offset(y: side)
-            mirror(flipX: true, flipY: false, edge: .trailing) // 左
-                .offset(x: -side)
-            mirror(flipX: true, flipY: false, edge: .leading)  // 右
-                .offset(x: side)
-        }
-    }
-
-    /// 下の方ほど強くぼけて見えるよう、ぼかしたジャケットを下から少しずつ重ねる
-    private var bottomBlur: some View {
-        flipped(flipX: false, flipY: false)
-            .blur(radius: bottomBlurRadius, opaque: true)
-            .mask {
-                LinearGradient(stops: [
-                    .init(color: .clear, location: bottomBlurStart),
-                    .init(color: .black.opacity(0.6), location: bottomBlurStart + (1 - bottomBlurStart) * 0.45),
-                    .init(color: .black, location: 0.97),
-                ], startPoint: .top, endPoint: .bottom)
+    /// タイルを個別にぼかすと、それぞれの端で色が途切れる。角の反射も含めて一度合成してからぼかす。
+    /// 補助面だけを小さくラスタライズし、動画フレーム更新時の巨大なオフスクリーン描画を避ける。
+    private var blurredPlane: some View {
+        let tileSide = min(side, 192)
+        return VStack(spacing: 0) {
+            ForEach(-1...1, id: \.self) { row in
+                HStack(spacing: 0) {
+                    ForEach(-1...1, id: \.self) { column in
+                        tile(size: tileSide, flipX: column != 0, flipY: row != 0)
+                    }
+                }
             }
-    }
-
-    /// edge はジャケットに接する辺。接する所は反転したそのままの模様（ジャケットと継ぎ目なくつながる）で、
-    /// 離れるほどぼかしを強め、薄くして背景に溶かす
-    private func mirror(flipX: Bool, flipY: Bool, edge: Edge, sharpReach: CGFloat? = nil) -> some View {
-        let sharp = sharpReach ?? reach * 0.3
-        return ZStack {
-            // 遠く: よくぼかしたもの
-            flipped(flipX: flipX, flipY: flipY)
-                .blur(radius: 14, opaque: true)
-                .mask { fade(from: edge, stops: [(0, 1), (reach * 0.35, 0.85), (reach * 0.75, 0.35), (reach, 0)]) }
-            // 近く: ぼかさないもの。接する所だけ見せて、すぐ遠くのものへ移る
-            flipped(flipX: flipX, flipY: flipY)
-                .mask { fade(from: edge, stops: [(0, 1), (sharp * 0.3, 0.7), (sharp, 0)]) }
         }
+        .frame(width: tileSide * 3, height: tileSide * 3)
+        .compositingGroup()
+        .blur(radius: blurRadius * tileSide / side, opaque: true)
+        .drawingGroup(opaque: true)
+        .scaleEffect(side / tileSide)
+        .frame(width: side * 3, height: side * 3)
     }
 
-    private func flipped(flipX: Bool, flipY: Bool) -> some View {
+    private func tile(size: CGFloat, flipX: Bool, flipY: Bool) -> some View {
         Group {
-            if let image {
+            if let image = displayImage {
                 Image(uiImage: image).resizable().scaledToFill()
             } else {
                 Color.clear
             }
         }
-        .frame(width: side, height: side)
+        .frame(width: size, height: size)
         .clipped()
         .scaleEffect(x: flipX ? -1 : 1, y: flipY ? -1 : 1)
     }
 
-    /// 接する所から少しずつ薄くなり、途中で一番速く薄くなって、終わりはゆっくり消える（境目が見えないように）。
-    /// 細かく区切った滑らかな曲線（smootherstep）にする。直線で数点つなぐと、折れた所が帯に見える
-    static func easedFade(over reach: CGFloat, steps: Int = 16) -> [(CGFloat, Double)] {
+    /// 境界の内側まで十分な幅で覆う。境界上は完全にぼけた同じ画素、中央へ向かって滑らかに鮮明に戻す。
+    private var innerMask: some View {
+        ZStack {
+            if part == .portraitBlend {
+                fade(from: .top, stops: Self.easedFade(over: 0.2))
+            } else {
+                fade(from: .leading, stops: Self.easedFade(over: 0.22))
+                fade(from: .trailing, stops: Self.easedFade(over: 0.22))
+            }
+            fade(from: .bottom, stops: Self.easedFade(over: 0.32))
+        }
+    }
+
+    /// 中央の1枚は不透明。外側へ出てから背景へ溶かすので、接合位置には透明度の段差もない。
+    private func envelope(before: CGFloat, after: CGFloat, horizontal: Bool) -> some View {
+        let beforeStops = Self.easedFade(over: before).reversed().map { distance, opacity in
+            Gradient.Stop(color: .black.opacity(opacity), location: (1 - distance) / 3)
+        }
+        let afterStops = Self.easedFade(over: after).map { distance, opacity in
+            Gradient.Stop(color: .black.opacity(opacity), location: (2 + distance) / 3)
+        }
+        return LinearGradient(stops: beforeStops + afterStops,
+                              startPoint: horizontal ? .leading : .top,
+                              endPoint: horizontal ? .trailing : .bottom)
+    }
+
+    /// 開始・終端とも勾配が0になるsmootherstep。ぼかしの切り替えが帯に見えないよう細かく補間する。
+    static func easedFade(over reach: CGFloat, steps: Int = 32) -> [(CGFloat, Double)] {
         (0...steps).map { k in
             let t = Double(k) / Double(steps)
             let eased = t * t * t * (t * (t * 6 - 15) + 10)
