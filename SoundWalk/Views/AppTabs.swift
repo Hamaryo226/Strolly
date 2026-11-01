@@ -29,8 +29,11 @@ struct AppTabs: View {
     @Remembered("musicPath") private var musicPath: [MusicRoute] = []
     @Remembered("searchPath") private var searchPath: [MusicRoute] = []
     @State private var isZooming = false
-    /// プレイヤーを閉じている最中（閉じ終わる前に開こうとすると、開く知らせが捨てられることがある）
-    @State private var isPlayerClosing = false
+    /// プレイヤーを画面に出している（閉じ終わるまで）
+    @State private var isPlayerPresented = false
+    /// プレイヤーを閉じている最中（閉じ終わる前に開こうとすると、開く知らせが捨てられることがある）。
+    /// 下に引いて閉じたときは、閉じ終わった知らせが `showsPlayer` の変化より先に届くことがあるので、出しているかと合わせて見る
+    private var isPlayerClosing: Bool { isPlayerPresented && !showsPlayer }
     /// 閉じている最中にバーを押された（閉じ終わったら開く）
     @State private var opensPlayerAfterClose = false
     /// 「検索」のタブを出しているときに、もう一度そのタブをタップした回数（検索欄にフォーカスする）
@@ -99,8 +102,8 @@ struct AppTabs: View {
             musicPath.append(route)
             selection = .music
         }
-        .onChange(of: showsPlayer) { _, shown in
-            if !shown { isPlayerClosing = true }
+        .onChange(of: showsPlayer, initial: true) { _, shown in
+            if shown { isPlayerPresented = true }
         }
         .fullScreenCover(isPresented: $showsPlayer, onDismiss: playerDidClose) {
             PlayerSheet(onClose: { showsPlayer = false }, systemDismiss: !reduceMotion, onShow: showRoute)
@@ -141,7 +144,7 @@ struct AppTabs: View {
 
     /// プレイヤーを閉じ終わった。閉じている最中にバーを押されていたら、ここで開く
     private func playerDidClose() {
-        isPlayerClosing = false
+        isPlayerPresented = false
         guard opensPlayerAfterClose else { return }
         opensPlayerAfterClose = false
         showsPlayer = true
