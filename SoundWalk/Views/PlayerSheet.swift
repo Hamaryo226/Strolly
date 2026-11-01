@@ -59,6 +59,9 @@ struct PlayerSheet: View {
     @State private var dragOffset: CGFloat = 0
     /// 下に引いて閉じる操作を、今の引き方で受けるか（引き始めに決める。描き直しは要らないので参照で持つ）
     @State private var dismissGate = DismissGate()
+    /// バーから広がって開いたとき、広がっている間と開ききった直後だけ、引いて閉じる操作をこちらで受ける。
+    /// この間はシステムの引いて閉じる動きが始まらないことがあるため。こちらで受けている間は、システムの動きが始まらない
+    @State private var catchesDismiss = false
     /// 一覧を開いている間に、引いて閉じられる上の範囲（曲名のあたりまで）
     private static let panelDismissZone: CGFloat = 110
     /// シークバーを指で動かしている間の位置（ミリ秒）。離したあとも、再生位置が追いつくまで少し残す
@@ -75,8 +78,9 @@ struct PlayerSheet: View {
     /// 広げ・縮めるので、広がり始めから出し、閉じ終わるまで残す（ミュージックアプリと同じ）。
     /// 下から出すとき（視差効果を減らす）は、出しきってから出し、閉じ始めたら消す
     private var showsChrome: Bool { systemDismiss || presentation.isVisible }
-    /// 反射・音量・AirPlay など、作るのに手間のかかる部品を作るか
-    private var buildsChrome: Bool { systemDismiss || presentation.hasAppeared }
+    /// 反射・音量・AirPlay など、作るのに手間のかかる部品を作るか。
+    /// バーから広がって開くときは、広がり始めてから作る（最初から作ると、タップしてから広がり始めるまでが遅れる）
+    private var buildsChrome: Bool { systemDismiss ? presentation.hasStarted : presentation.hasAppeared }
     #if DEBUG
     @State private var appearanceNow: NowPlaying?
     @State private var appearanceSnapshot: PlaybackSnapshot?
@@ -172,8 +176,19 @@ struct PlayerSheet: View {
             .ignoresSafeArea()
         }
         .background { PlayerPresentationReader(presentation: presentation).allowsHitTesting(false) }
-        // システムの引いて閉じる動きがあるときも、受け損ねたとき（開ききった直後など）の控えとして付ける
-        .simultaneousGesture(dismissDrag)
+        // システムの引いて閉じる動き（指について縮む）があるときは、広がっている間と開ききった直後の控えのときだけ付ける
+        .simultaneousGesture(dismissDrag, isEnabled: !systemDismiss || catchesDismiss)
+        .task(id: presentation.phase) {
+            guard systemDismiss, !presentation.isClosing else { catchesDismiss = false; return }
+            catchesDismiss = true
+            guard presentation.isVisible else { return }
+            try? await Task.sleep(for: .seconds(1.2))
+            // 引いている途中で外すと、下げたまま止まるので、離すまで待つ
+            while dismissGate.start != nil, !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(0.1))
+            }
+            catchesDismiss = false
+        }
 
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
@@ -517,31 +532,24 @@ struct PlayerSheet: View {
                     let downward = value.translation.height > abs(value.translation.width)
                     dismissGate.allowed = downward && (panel == nil || value.startLocation.y < Self.panelDismissZone)
                 }
-                guard dismissGate.allowed, !systemDismiss else { return }
+                guard dismissGate.allowed else { return }
                 dragOffset = max(0, value.translation.height)
             }
             .onEnded { value in
                 defer { dismissGate.start = nil }
                 guard dismissGate.allowed else { return }
                 let closes = value.translation.height > 140 || value.predictedEndTranslation.height > 420
-                if systemDismiss {
-                    // システムが引いて閉じる動きを始めていれば（閉じかけ）任せる。始めなかったときは、こちらで閉じる。
-                    // 始めても途中で戻ってしまったとき（開ききった直後に素早く払ったときなど）も、戻り終えてから閉じる
-                    guard closes else { return }
-                    if presentation.isVisible { onClose(); return }
+                if closes {
                     let presentation = presentation
                     Task { @MainActor in
-                        try? await Task.sleep(for: .seconds(0.6))
-                        if presentation.isVisible { onClose() }
-                    }
-                    return
-                }
-                if closes {
-                    presentation.update(.closing)
-                    onClose()
-                    // それでも閉じなかったとき（画面に残っている）は、下げた分を戻して見えるようにする。
-                    // 下げたまま残ると、透明な画面が地図を覆い、バーを押しても反応しなくなる
-                    Task { @MainActor in
+                        // 広がっている途中に引いたときは、開ききってから閉じる（途中では閉じる指示が効かない）
+                        for _ in 0..<10 where systemDismiss && !presentation.isVisible {
+                            try? await Task.sleep(for: .seconds(0.1))
+                        }
+                        presentation.update(.closing)
+                        onClose()
+                        // それでも閉じなかったとき（画面に残っている）は、下げた分を戻して見えるようにする。
+                        // 下げたまま残ると、透明な画面が地図を覆い、バーを押しても反応しなくなる
                         try? await Task.sleep(for: .seconds(0.8))
                         withAnimation(.spring(duration: 0.4, bounce: 0.2)) { dragOffset = 0 }
                         presentation.update(.visible)

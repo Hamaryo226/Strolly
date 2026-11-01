@@ -8,12 +8,18 @@ final class PlayerPresentation {
     enum Phase { case opening, visible, closing }
     private(set) var phase: Phase = .opening
     private(set) var hasAppeared = false
+    /// 出し始めた（UIKit が出す動きを始めた）。最初に作る部品を減らして、タップから動き始めるまでを短くするのに使う
+    private(set) var hasStarted = false
     var isVisible: Bool { phase == .visible }
     var isClosing: Bool { phase == .closing }
 
     func update(_ phase: Phase) {
         self.phase = phase
         if phase == .visible { hasAppeared = true }
+    }
+
+    func start() {
+        if !hasStarted { hasStarted = true }
     }
 }
 
@@ -32,6 +38,10 @@ struct PlayerPresentationReader: UIViewControllerRepresentable {
         override func loadView() {
             view = UIView()
             view.isUserInteractionEnabled = false
+        }
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            presentation.start()
         }
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
