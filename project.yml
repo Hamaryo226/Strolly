@@ -29,6 +29,9 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ryotahamaguchi.soundwalk
+        # できあがるアプリ・アーカイブ・ipa の名前。コードのモジュール名は SoundWalk のまま（ターゲット・バンドル ID も変えない）
+        PRODUCT_NAME: Strolly
+        PRODUCT_MODULE_NAME: SoundWalk
         # 実機で動かすための署名（Xcodeで選ぶと xcodegen generate のたびに消えるのでここに書く）
         DEVELOPMENT_TEAM: A9K5YN93F2
         CODE_SIGN_STYLE: Automatic
@@ -75,6 +78,7 @@ targets:
         # 開発用に書き出した移動ログ（書類の MovementLogs）を、ファイルアプリや Mac の Finder から取り出せるようにする
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+    # Xcode Cloud のワークフローが使っているスキーム（Strolly に切り替えたら消す）
     scheme: {}
 
   # ホーム画面・ロック画面のウィジェット
@@ -87,6 +91,9 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ryotahamaguchi.soundwalk.widgets
+        # アプリの中に入るウィジェットの名前（StrollyWidgets.appex）。モジュール名は前のまま
+        PRODUCT_NAME: StrollyWidgets
+        PRODUCT_MODULE_NAME: FootnoteWidgets
         DEVELOPMENT_TEAM: A9K5YN93F2
         CODE_SIGN_STYLE: Automatic
         TARGETED_DEVICE_FAMILY: "1"
@@ -104,5 +111,22 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
+
+# アーカイブの名前はスキームの名前になるので、Strolly のスキームも作る
+schemes:
+  Strolly:
+    build:
+      targets:
+        SoundWalk: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release
 
 # 判定ロジックのテストは Packages/SoundWalkCore で `swift test`（macOS上で実行）
