@@ -4,6 +4,34 @@ import XCTest
 final class LyricTimingTests: XCTestCase {
     typealias Word = LyricTiming.Word
 
+    func testBluetoothDelayIsNotSubtractedAgain() {
+        // ミュージックの再生位置は Bluetooth の遅れを見込み済み。差し引くと塗りが遅れる
+        XCTAssertEqual(LyricTiming.outputDelayMs(reportedSeconds: 0.475, isBluetooth: true), 0)
+        let word = LyricTiming.Span(start: 1000, end: 1500)
+        XCTAssertEqual(word.progress(at: Double(1250 - LyricTiming.outputDelayMs(reportedSeconds: 0.2, isBluetooth: true))), 0.5)
+        // ほかの出力は報告どおり、300ms まで
+        XCTAssertEqual(LyricTiming.outputDelayMs(reportedSeconds: 0.012, isBluetooth: false), 12)
+        XCTAssertEqual(LyricTiming.outputDelayMs(reportedSeconds: 0.475, isBluetooth: false), 300)
+    }
+
+    func testInvalidOutputDelayDoesNotProduceInvalidClock() {
+        for delay in [Double.nan, .infinity, -.infinity, -0.1, 0] {
+            XCTAssertEqual(LyricTiming.outputDelayMs(reportedSeconds: delay, isBluetooth: false), 0)
+            XCTAssertEqual(LyricTiming.outputDelayMs(reportedSeconds: delay, isBluetooth: true), 0)
+        }
+    }
+
+    func testOnlySourceWordTimesEnableWordSynchronization() throws {
+        XCTAssertFalse(LyricTiming.hasTimedWords([]))
+        XCTAssertFalse(LyricTiming.hasTimedWords([Word(startMs: -1, endMs: 100, text: "Hello")]))
+        XCTAssertFalse(LyricTiming.hasTimedWords([Word(startMs: 100, endMs: 50, text: "Hello")]))
+        XCTAssertFalse(LyricTiming.hasTimedWords([Word(startMs: 0, endMs: 100, text: " ")]))
+        let tagged = try XCTUnwrap(LyricTiming.parseWordTags("<00:01.00>Hello <00:01.50>world<00:02.00>",
+                                                           lineStartMs: 1000, fallbackEndMs: 3000))
+        XCTAssertTrue(LyricTiming.hasTimedWords(tagged.words))
+        XCTAssertEqual(try XCTUnwrap(LyricTiming.spans(text: tagged.text, words: tagged.words)).last?.end, 2000)
+    }
+
     func testJapaneseCharacterWordsMatchExactly() throws {
         let words = [Word(startMs: 1000, endMs: 1400, text: "君"), Word(startMs: 1400, endMs: 1600, text: "が"),
                      Word(startMs: 1600, endMs: 2600, text: "好"), Word(startMs: 2600, endMs: 2800, text: "き")]

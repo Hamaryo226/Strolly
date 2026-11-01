@@ -82,23 +82,58 @@ extension AppleMusicCatalog {
 
     /// 曲を「次に再生」（next）か「あとに再生」に入れる（何も鳴っていなければ、その曲を鳴らす）
     func enqueue(songID: String, next: Bool) async throws {
-        let player = ApplicationMusicPlayer.shared
-        let position: ApplicationMusicPlayer.Queue.EntryInsertionPosition = next ? .afterCurrentEntry : .tail
         // ライブラリだけの曲（プレイリストの中）は、読んだプレイリストの曲を使う
         if !MusicLinks.isCatalogID(songID), let track = loadedPlaylistTrack(id: songID) {
-            if player.queue.currentEntry == nil {
-                try await playInApp(ApplicationMusicPlayer.Queue(for: [track]), shuffle: nil)
-            } else {
-                try await player.queue.insert(track, position: position)
-            }
+            try await enqueue([track], ids: [songID], next: next)
             return
         }
-        let song = try await song(id: songID)
-        if player.queue.currentEntry == nil {
-            try await playInApp(ApplicationMusicPlayer.Queue(for: [song]), shuffle: nil)
-        } else {
-            try await player.queue.insert(song, position: position)
+        try await enqueue([song(id: songID)], ids: [songID], next: next)
+    }
+
+    /// アルバムの全部の曲を、アルバムの順に「次に再生」か「あとに再生」に入れる
+    func enqueueAlbum(id: String, next: Bool) async throws {
+        guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
+        var request = MusicCatalogResourceRequest<Album>(matching: \.id, equalTo: MusicItemID(id))
+        request.properties = [.tracks]
+        guard let tracks = try await request.response().items.first?.tracks, !tracks.isEmpty else {
+            throw AppleMusicError.notInCatalog
         }
+        let items = Array(tracks)
+        try await enqueue(items, ids: items.map(\.id.rawValue), next: next)
+    }
+
+    /// 曲を並びに入れる。「次に再生」は、先に「次に再生」に入れた曲のあとに入れる（先に入れた順に鳴る）。
+    /// MusicKit の「次に」（afterCurrentEntry）は今の曲のすぐあとに入れるので、そのままだとあとに入れた曲から鳴ってしまう
+    private func enqueue<Item: PlayableMusicItem>(_ items: [Item], ids: [String], next: Bool) async throws {
+        let player = ApplicationMusicPlayer.shared
+        if player.queue.currentEntry == nil {
+            try await playInApp(ApplicationMusicPlayer.Queue(for: items), shuffle: nil)
+            PlayNextOrder.ids = []
+            return
+        }
+        guard next else {
+            try await player.queue.insert(items, position: .tail)
+            return
+        }
+        // 今の曲のあとに続いている、前に「次に再生」に入れた曲の数
+        let entries = player.queue.entries
+        let list = Array(entries)
+        var waiting = 0
+        if let current = player.queue.currentEntry, let index = list.firstIndex(where: { $0.id == current.id }) {
+            for entry in list[(index + 1)...] {
+                guard let id = PlayNextOrder.itemID(entry), PlayNextOrder.ids.contains(id) else { break }
+                waiting += 1
+            }
+            if waiting > 0 {
+                let at = entries.index(entries.startIndex, offsetBy: index + 1 + waiting)
+                player.queue.entries.insert(contentsOf: items.map { MusicPlayer.Queue.Entry($0) }, at: at)
+                PlayNextOrder.ids.formUnion(ids)
+                return
+            }
+        }
+        // 待っている曲がなければ、今の曲のすぐあと（ここから新しく覚え直す）
+        try await player.queue.insert(items, position: .afterCurrentEntry)
+        PlayNextOrder.ids = Set(ids)
     }
 
     /// 曲を並べたプレイリストをライブラリに作る（歩いた日の曲など）。作ったプレイリストを開くリンクを返す
@@ -128,5 +163,20 @@ extension AppleMusicCatalog {
                            composer: song.composerName, work: song.workName, genres: song.genreNames.filter { $0 != "ミュージック" },
                            releaseDate: song.releaseDate, isrc: song.isrc,
                            durationMs: song.duration.map { Int($0 * 1000) })
+    }
+}
+
+/// 「次に再生」に入れた曲（先に入れた順に鳴らすため、次に入れる場所を探すのに使う）
+@MainActor
+enum PlayNextOrder {
+    /// 入れた曲の ID（並びを入れ替えて鳴らし始めたら空にする）
+    static var ids: Set<String> = []
+
+    /// 並びの1曲の ID（入れたばかりでまだ読み終えていない曲は、入れたものの ID）
+    static func itemID(_ entry: MusicPlayer.Queue.Entry) -> String? {
+        if let item = entry.item { return item.id.rawValue }
+        if let song = entry.transientItem as? Song { return song.id.rawValue }
+        if let track = entry.transientItem as? Track { return track.id.rawValue }
+        return nil
     }
 }

@@ -53,7 +53,7 @@ enum OnboardingWalk {
             ("Ginkgo Lane", "Sample Band", 236),
             ("Slow Return", "The Placeholders", 188),
             ("Last Light", "デモ・アーティスト", 221),
-            ("Footnotes", "Sample Band", 216),
+            ("Strolling", "Sample Band", 216),
         ]
         // 歩く速さは一定として、曲の長さの割合でルートを分ける
         let total = catalog.reduce(0) { $0 + $1.2 }

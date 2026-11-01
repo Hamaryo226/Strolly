@@ -88,7 +88,7 @@ struct HistoryView: View {
                         SettingLabel("開発者向け", symbol: "hammer.fill", tint: .gray)
                     }
                 } footer: {
-                    Text("移動ログの書き出し・診断（デバッグビルドでは、非公式の歌詞の取得元・疑似再生・デモの記録も）。テスト用のビルドだけに出ます。")
+                    Text("移動ログの書き出し・診断（デバッグビルドでは、疑似再生・デモの記録も）。テスト用のビルドだけに出ます。")
                 }
             }
 
@@ -146,13 +146,21 @@ private struct AppleMusicSettingsView: View {
             } footer: {
                 Text("アプリの中で再生した曲を記録します（「ミュージック」アプリで鳴らしている曲は記録しません）。アプリの中で曲を再生するには、Apple Musicのメンバーシップが必要です。Apple Accountは、iPhoneでサインインしているものを使います。")
             }
+            Section {
+                NavigationLink {
+                    AppleMusicConnectionSettingsView()
+                } label: {
+                    SettingLabel("歌詞・動画と認証", symbol: "key.fill", tint: .pink)
+                }
+            }
         }
         .navigationTitle("Apple Music")
         .settingsPage()
     }
 }
 
-/// 設定 > 記録とルート（常時記録・クロスフェード・位置情報・ルートの補正）
+/// 設定 > 記録とルート。上から、記録のオン・オフ（自宅で休む）・位置情報の許可・曲の判定（クロスフェード）・
+/// ルートの補正・記録できる場面の説明。1つの区切りに1つの話だけを置き、説明はその区切りの下に短く書く
 private struct RecordingSettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openURL) private var openURL
@@ -166,26 +174,46 @@ private struct RecordingSettingsView: View {
                     set: { enabled in Task { await model.setAutoRecording(enabled) } })) {
                     SettingLabel("常時記録", symbol: "record.circle", tint: .red)
                 }
+                NavigationLink {
+                    HomeRecordingSettings()
+                } label: {
+                    SettingLabel("自宅で記録を休む", symbol: "house.fill", tint: .teal) {
+                        Text(HomePresence.shared.status)
+                    }
+                }
+            } header: {
+                Text("記録")
+            } footer: {
+                Text("アプリを開いていなくても、曲を聴きながら移動した道を記録します。")
+            }
+
+            Section {
+                // 許可はiOSの設定でしか変えられないので、押すとこのアプリの設定を開く
+                Button(action: openSystemSettings) {
+                    SettingLabel("位置情報", symbol: "location.fill", tint: .blue) {
+                        HStack(spacing: 4) {
+                            Text(locationStatus)
+                            Image(systemName: "arrow.up.forward").font(.footnote.weight(.semibold))
+                        }
+                    }
+                }
+                .foregroundStyle(.primary)
+                .accessibilityHint("iOSの設定を開く")
+            } footer: {
+                Text("「常に」にすると、iOSにアプリを終了されても、移動したときに記録が再開します。Dynamic Islandの位置情報の表示も出ません。")
+            }
+
+            Section {
                 Stepper(value: $crossfade, in: 0...12) {
                     SettingLabel("クロスフェード", symbol: "waveform", tint: .pink) {
                         Text("\(Int(crossfade))秒")
                     }
                 }
                 .onChange(of: crossfade) { Task { await model.restartRecording() } }
-                LabeledContent {
-                    Text(locationStatus)
-                } label: {
-                    SettingLabel("位置情報", symbol: "location.fill", tint: .blue)
-                }
-                NavigationLink {
-                    RecordingLimitsView().settingsPage()
-                } label: {
-                    SettingLabel("記録できる場面・できない場面", symbol: "questionmark.circle", tint: .indigo)
-                }
             } header: {
-                Text("記録")
+                Text("曲の判定")
             } footer: {
-                Text("アプリを開いていなくても記録を続けます。位置情報を「常に」にすると、iOSにアプリを終了されても移動したときに記録が再開し、Dynamic Islandの位置情報の表示も出ません。クロスフェードはミュージックアプリと同じ秒数にしてください（変えると、そのとき再生中の曲は記録されません）。")
+                Text("ミュージックアプリのクロスフェードと同じ秒数にしてください。変えると、そのとき再生中の曲は記録されません。")
             }
 
             Section {
@@ -210,20 +238,36 @@ private struct RecordingSettingsView: View {
                     .disabled(!model.isRoadMatchingEnabled || model.motionAuthorization == .denied
                               || model.motionAuthorization == .restricted)
                     if model.motionAuthorization == .denied {
-                        Button("設定で「モーションとフィットネス」を許可") {
-                            if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
-                        }
-                        .font(.subheadline)
+                        Button("設定で「モーションとフィットネス」を許可", action: openSystemSettings)
+                            .font(.subheadline)
                     }
                 }
             } header: {
                 Text("ルートの補正")
             } footer: {
-                Text("GPSの揺れでずれたルートを道に、電車に乗っていた区間を線路に沿わせます。線路は、アプリに入れた日本の鉄道のデータを使い、どこにも問い合わせません（出典：国土数値情報（鉄道データ）（国土交通省）を加工して作成）。オフにするとGPSのままのルートに戻ります。歩数と動きで補正すると、iPhoneが記録している歩いた距離・止まっていた時間・乗り物に乗っていた時間から、通った道をより正確に選びます（このiPhoneの中だけで使います）。")
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("GPSの揺れでずれたルートを道に、電車に乗っていた区間を線路に沿わせます。オフにするとGPSのままのルートに戻ります。どの補正も、このiPhoneの中だけで行います。")
+                    if model.isMotionAvailable {
+                        Text("歩数と動きで補正すると、iPhoneが記録している歩いた距離・止まっていた時間・乗り物に乗っていた時間から、通った道をより正確に選びます。")
+                    }
+                    Text("線路は、アプリに入れた日本の鉄道のデータを使います（出典：国土数値情報（鉄道データ）（国土交通省）を加工して作成）。")
+                }
+            }
+
+            Section {
+                NavigationLink {
+                    RecordingLimitsView().settingsPage()
+                } label: {
+                    SettingLabel("記録できる場面・できない場面", symbol: "questionmark.circle", tint: .indigo)
+                }
             }
         }
         .navigationTitle("記録とルート")
         .settingsPage()
+    }
+
+    private func openSystemSettings() {
+        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
     }
 
     private var locationStatus: String {
@@ -266,7 +310,7 @@ private struct NotificationSettingsView: View {
                     if !enabled { WalkActivity.end() }
                 }
             } footer: {
-                Text("アプリの中で曲を再生している間、ロック画面と Dynamic Island に、今の曲と今日の曲数・歩いた距離を出します。一時停止して10分たつと消えます。")
+                Text("アプリの中で曲を再生している間、ロック画面と Dynamic Island に、今の曲と今日の曲数・移動した距離を出します。一時停止して10分たつと消えます。")
             }
         }
         .navigationTitle("通知とライブアクティビティ")
@@ -282,7 +326,6 @@ private struct LyricsSettingsView: View {
     @AppStorage(LyricsSettings.sweepKey) private var sweepsLyrics = true
     @AppStorage(LyricsSettings.translationKey) private var showsLyricsTranslation = true
     @AppStorage(LyricsSettings.transliterationKey) private var showsLyricsTransliteration = false
-    @AppStorage(LyricsSettings.lrclibKey) private var usesLRCLIB = true
 
     var body: some View {
         List {
@@ -314,18 +357,7 @@ private struct LyricsSettingsView: View {
             }
             .disabled(!showsLyrics)
 
-            Section {
-                Toggle(isOn: $usesLRCLIB) {
-                    SettingLabel("LRCLIBでも歌詞を探す", symbol: "magnifyingglass", tint: .purple)
-                }
-                // 覚えている歌詞（LRCLIB で見つけたもの・見つからなかった曲）を忘れ、次から新しい設定で探す
-                .onChange(of: usesLRCLIB) { Task { await LyricsService.shared.clearCache() } }
-            } header: {
-                Text("取得元")
-            } footer: {
-                Text("オフにすると、Apple Musicの歌詞だけを使います（切り替えると、次の曲から反映されます）。")
-            }
-            .disabled(!showsLyrics)
+
         }
         .navigationTitle("歌詞")
         .settingsPage()

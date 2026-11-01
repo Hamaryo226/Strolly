@@ -53,7 +53,7 @@ enum MovementLogExport {
 
     /// 書き出したファイルの名前（例: SoundWalk-log-2026-10-22.json）
     static func fileName(for day: Date) -> String {
-        "Footnote-log-\(dayString(day)).json"
+        "Strolly-log-\(dayString(day)).json"
     }
 
     /// その日の分を書き出して、ファイルの場所を返す
@@ -357,7 +357,7 @@ struct MovementLogExportView: View {
                     ProgressView()
                 }
             } footer: {
-                Text("日付ごとに、位置・再生状態・曲ごとの判定とルート・その日の歩数と動きを1つのJSONファイルに書き出します。1日の流れと、補正がおかしいかもしれない所（時刻・場所の名前付き）も自動で書き込むので、どこがおかしかったかを伝えなくても大丈夫です（線路と場所の名前を調べるため、書き出すときに通信します）。ファイルはアプリの書類の「MovementLogs」に残り、ファイルアプリ（この iPhone 内 > Footnote）やMacのFinderから取り出せます。共有ボタンからAirDropなどで送ることもできます。")
+                Text("日付ごとに、位置・再生状態・曲ごとの判定とルート・その日の歩数と動きを1つのJSONファイルに書き出します。1日の流れと、補正がおかしいかもしれない所（時刻・場所の名前付き）も自動で書き込むので、どこがおかしかったかを伝えなくても大丈夫です（線路と場所の名前を調べるため、書き出すときに通信します）。ファイルはアプリの書類の「MovementLogs」に残り、ファイルアプリ（この iPhone 内 > Strolly）やMacのFinderから取り出せます。共有ボタンからAirDropなどで送ることもできます。")
             }
             if let errorText {
                 Text(errorText).font(.footnote).foregroundStyle(.red)

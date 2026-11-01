@@ -21,7 +21,9 @@ final class PlayerArtworkPlayback {
     @ObservationIgnored private var failureObserver: NSObjectProtocol?
     @ObservationIgnored private var displayLink: CADisplayLink?
     @ObservationIgnored private var timeout: Task<Void, Never>?
-    @ObservationIgnored private let context = CIContext(options: [.cacheIntermediates: false])
+    /// 動画のコマを縮めるときに初めて作る（作るのに時間がかかる。プレイヤーの `@State` の初期値は
+    /// 描き直すたびに作られるので、ここで作ると、開閉の最中に何度も手間がかかる）
+    @ObservationIgnored private lazy var context = CIContext(options: [.cacheIntermediates: false])
 
     func configure(trackID: String, videoURL: URL?, isPlaying: Bool) {
         let changed = self.trackID != trackID || movieURL != videoURL

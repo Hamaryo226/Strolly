@@ -17,6 +17,9 @@ enum AudioBadge: String, Sendable, Hashable, CaseIterable {
         }
     }
 
+    /// Dolby の印（二つの D の記号と、細い文字で出す）
+    var isDolby: Bool { self == .dolbyAtmos || self == .dolbyAudio }
+
     var symbol: String {
         switch self {
         case .dolbyAtmos, .spatialAudio, .dolbyAudio: return "spatial.audio"
@@ -49,16 +52,33 @@ enum AudioBadge: String, Sendable, Hashable, CaseIterable {
 struct AudioBadgeLabel: View {
     let badge: AudioBadge
     var opacity: Double = 0.6
+    /// ロスレスの記号の高さ（アルバムの画面と同じ記号を、この文字の大きさに合わせる）
+    @ScaledMetric(relativeTo: .caption2) private var glyphHeight: CGFloat = 8.5
 
     var body: some View {
-        Label(badge.label, systemImage: badge.symbol)
-            .labelStyle(AudioBadgeLabelStyle())
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(.white.opacity(opacity))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(.white.opacity(opacity * 0.18), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-            .accessibilityLabel(badge.label)
+        Label {
+            Text(badge.label)
+        } icon: {
+            switch badge {
+            case .lossless, .hiResLossless:
+                // SF Symbols にはないので、アルバムの画面と同じ記号を描く（`LosslessGlyph`）
+                LosslessGlyph()
+                    .stroke(style: StrokeStyle(lineWidth: glyphHeight * 0.1, lineCap: .round, lineJoin: .round))
+                    .frame(width: glyphHeight * 1.9, height: glyphHeight)
+            case .dolbyAtmos, .dolbyAudio:
+                DolbyGlyph()
+                    .frame(width: glyphHeight * DolbyGlyph.aspect, height: glyphHeight)
+            default:
+                Image(systemName: badge.symbol)
+            }
+        }
+        .labelStyle(AudioBadgeLabelStyle())
+        .font(.caption2.weight(badge.isDolby ? .regular : .semibold))
+        .foregroundStyle(.white.opacity(opacity))
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(.white.opacity(opacity * 0.18), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+        .accessibilityLabel(badge.label)
     }
 }
 
@@ -84,10 +104,15 @@ struct AudioBadgeInline: View {
                 LosslessGlyph()
                     .stroke(style: StrokeStyle(lineWidth: glyphHeight * 0.09, lineCap: .round, lineJoin: .round))
                     .frame(width: glyphHeight * 1.9, height: glyphHeight)
+            case .dolbyAtmos, .dolbyAudio:
+                DolbyGlyph()
+                    .frame(width: glyphHeight * DolbyGlyph.aspect, height: glyphHeight)
             default:
                 Image(systemName: badge.symbol).imageScale(.small)
             }
+            // 「Dolby Atmos」は、周りの太い文字より細く（ミュージックアプリと同じ）
             Text(badge.label)
+                .fontWeight(badge.isDolby ? .regular : nil)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(badge.label)
@@ -110,6 +135,37 @@ struct LosslessGlyph: Shape {
                 if i == 0 { path.move(to: point) } else { path.addLine(to: point) }
             }
         }
+        return path
+    }
+}
+
+/// Dolby の記号（ミュージックアプリの記号に似せて描く。SF Symbols にはない）:
+/// 平らな辺を外に向けて背中合わせにした、塗りつぶしの二つの D（左は右に丸く、右は左に丸い）
+struct DolbyGlyph: Shape {
+    /// 高さに対する幅
+    static let aspect: CGFloat = 1.75
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let r = rect.height / 2
+        // 二つの D の間のすき間
+        let gap = rect.height * 0.04
+        let width = (rect.width - gap) / 2
+        let flat = max(width - r, 0)
+        // 左の D: 左が平ら、右が半円
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.minX + flat, y: rect.minY))
+        path.addArc(center: CGPoint(x: rect.minX + flat, y: rect.midY), radius: r,
+                    startAngle: .degrees(-90), endAngle: .degrees(90), clockwise: false)
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+        path.closeSubpath()
+        // 右の D: 右が平ら、左が半円
+        path.move(to: CGPoint(x: rect.maxX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX - flat, y: rect.minY))
+        path.addArc(center: CGPoint(x: rect.maxX - flat, y: rect.midY), radius: r,
+                    startAngle: .degrees(-90), endAngle: .degrees(90), clockwise: true)
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        path.closeSubpath()
         return path
     }
 }

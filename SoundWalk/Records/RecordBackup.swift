@@ -27,8 +27,8 @@ enum RecordBackup {
 
         var errorDescription: String? {
             switch self {
-            case .unreadable: return "Footnote のバックアップのファイルではないか、壊れています。"
-            case .newerVersion: return "新しい版の Footnote で作ったバックアップです。アプリを新しくしてから読み込んでください。"
+            case .unreadable: return "Strolly のバックアップのファイルではないか、壊れています。"
+            case .newerVersion: return "新しい版の Strolly で作ったバックアップです。アプリを新しくしてから読み込んでください。"
             }
         }
     }
@@ -55,7 +55,7 @@ enum RecordBackup {
             let json = try JSONEncoder().encode(file)
             let compressed = try (json as NSData).compressed(using: .lzfse) as Data
             let day = Date().formatted(.iso8601.year().month().day().dateSeparator(.omitted))
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent("Footnote-backup-\(day).\(fileExtension)")
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("Strolly-backup-\(day).\(fileExtension)")
             try (magic + compressed).write(to: url, options: .atomic)
             let summary = Summary(plays: plays.count, sessions: sessions.count,
                                   locations: locations.count, snapshots: snapshots.count)

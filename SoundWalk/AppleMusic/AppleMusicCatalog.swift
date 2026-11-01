@@ -100,6 +100,8 @@ final class AppleMusicCatalog {
     var playlistTracks: [String: [Track]] = [:]
     /// 曲まで読んでいる途中のプレイリスト（先読みと、開いたときの読み込みを1回にまとめる）
     var playlistTasks: [String: Task<Playlist, Error>] = [:]
+    /// プレイリストに入っている曲のアーティスト（プレイリストのページのいちばん下に出す）
+    var playlistArtistsCache: [String: [MusicShelfItem]] = [:]
     var stations: [String: Station] = [:]
     /// 検索の「カテゴリーを探す」のジャンル（ジャンルのページでチャートを読むときに使う）
     var genres: [Genre] = []
@@ -151,7 +153,7 @@ final class AppleMusicCatalog {
         var request = MusicCatalogSearchRequest(term: "\(song.title) \(song.artistName)", types: [Song.self])
         request.limit = 5
         return try await request.response().songs.first {
-            LyricsQuery.matches($0.title, song.title) && LyricsQuery.matches($0.artistName, song.artistName)
+            MusicTextMatching.matches($0.title, song.title) && MusicTextMatching.matches($0.artistName, song.artistName)
         }
     }
 
@@ -208,7 +210,8 @@ final class AppleMusicCatalog {
             MusicAlbum.Track(id: track.id.rawValue, title: track.title, artist: track.artistName,
                                artists: track.artistName == album.artistName ? artists : [],
                                durationMs: Int((track.duration ?? 0) * 1000),
-                               number: track.trackNumber ?? 0, disc: track.discNumber ?? 1)
+                               number: track.trackNumber ?? 0, disc: track.discNumber ?? 1,
+                               isPlayable: track.playParameters != nil)
         }
         let result = MusicAlbum(id: album.id.rawValue, name: album.title, artist: album.artistName,
                                   artists: artists, kind: Self.kind(of: album),
@@ -219,7 +222,8 @@ final class AppleMusicCatalog {
                                   notes: (album.editorialNotes?.standard ?? album.editorialNotes?.short).flatMap(Self.plainText),
                                   copyright: album.copyright,
                                   isAppleDigitalMaster: album.isAppleDigitalMaster ?? false,
-                                  artworkBackground: album.artwork?.backgroundColor.flatMap(Self.rgb))
+                                  artworkBackground: album.artwork?.backgroundColor.flatMap(Self.rgb),
+                                  isUpcoming: album.releaseDate.map { $0 > Date() } ?? false)
         return result
     }
 
@@ -325,7 +329,8 @@ final class AppleMusicCatalog {
         if artist.albums == nil { artist = try await artist.with([.topSongs, .albums]) }
         let topTracks = artist.topSongs.map { songs in
             songs.map { song in
-                TopTrack(track: Self.trackInfo(song), year: song.releaseDate.map { Self.dateString($0).prefix(4) }.map(String.init))
+                TopTrack(track: Self.trackInfo(song), year: song.releaseDate.map { Self.dateString($0).prefix(4) }.map(String.init),
+                         isExplicit: song.contentRating == .explicit)
             }
         }
         // 作品は一度に一部しか返ってこないので、続きも読む（作品がとても多いアーティストでも、読みすぎないよう数回まで）
@@ -342,12 +347,15 @@ final class AppleMusicCatalog {
                 AlbumSummary(id: album.id.rawValue, name: album.title, kind: Self.kind(of: album),
                                     releaseDate: album.releaseDate.map(Self.dateString),
                                     artworkURL: album.artwork?.url(width: 600, height: 600),
-                                    totalTracks: album.trackCount)
+                                    totalTracks: album.trackCount, isExplicit: album.contentRating == .explicit)
             }
             .sorted { ($0.releaseDate ?? "") > ($1.releaseDate ?? "") }
         }
         return ArtistPageContent(id: id, name: artist.name, imageURL: artist.artwork?.url(width: 1500, height: 1500),
-                                 topTracks: topTracks, albums: albums)
+                                 topTracks: topTracks, albums: albums,
+                                 genres: (artist.genreNames ?? []).filter { $0 != "ミュージック" && $0 != "Music" },
+                                 notes: (artist.editorialNotes?.standard ?? artist.editorialNotes?.short).flatMap(Self.plainText),
+                                 artworkBackground: artist.artwork?.backgroundColor.flatMap(Self.rgb))
     }
 
     // MARK: - 歌詞・短い映像（Apple Music API を MusicKit の MusicDataRequest で直に読む）
@@ -358,98 +366,32 @@ final class AppleMusicCatalog {
         case ttml(String)
         /// この曲には歌詞がない・カタログにない
         case none
-        /// 読めなかった（このアプリには歌詞を読む許可がない・通信できない）。ほかの所で探す
+        /// 認証・権限または通信の問題で取得できなかった
         case unavailable
     }
 
-    /// 歌詞の窓口に断られた（401・403）。このアプリには許可がないので、起動している間はもう問い合わせない
-    private var lyricsDenied = false
-    /// 開発者向けの画面に出す、最後に歌詞を読んだときの様子
+    /// 最後に歌詞を読んだときの状態（認証情報は含まない）。
     private(set) var lastLyricsStatus = "まだ読んでいません"
-    private var motionVideos: [String: URL?] = [:]
 
-    /// 曲の歌詞（音節ごとの時刻付きを先に、なければ行ごとの時刻）。
-    /// Apple Music の歌詞の窓口は、Apple が許可したアプリでないと断られることがある。そのときは .unavailable
     func lyrics(trackID: String) async -> LyricsResult {
-        #if DEBUG
-        if ResearchMusicSettings.lyricsEnabled {
-            if let ttml = await ResearchMusicClient.shared.lyrics(trackID: trackID) {
-                lastLyricsStatus = "研究用：TTML取得成功"
-                return .ttml(ttml)
-            }
-            lastLyricsStatus = ResearchMusicClient.shared.lyricsStatus
-            return .unavailable
+        guard AppleMusicPayload.isCatalogID(trackID), AppleMusicWebSettings.lyricsEnabled else { return .none }
+        if let ttml = await AppleMusicWebClient.shared.lyrics(trackID: trackID) {
+            lastLyricsStatus = "TTML取得成功"
+            return .ttml(ttml)
         }
-        #endif
-        guard Self.isAuthorized, trackID.allSatisfy(\.isNumber) else { return .unavailable }
-        guard !lyricsDenied else { return .unavailable }
-        guard let song = try? await song(id: trackID) else { return .unavailable }
-        if song.hasLyrics == false {
-            lastLyricsStatus = "歌詞のない曲（\(song.title)）"
-            return .none
-        }
-        guard let storefront = try? await MusicDataRequest.currentCountryCode else { return .unavailable }
-        // 訳・読みの付いた版（ttmlLocalizations）を、アプリの言語で頼む。断られたら付けずに読み直す
-        let language = Locale.preferredLanguages.first.map { Locale(identifier: $0).language.languageCode?.identifier ?? $0 } ?? "ja"
-        let localized = "?l%5Blyrics%5D=\(language)&extend=ttmlLocalizations"
-        for kind in ["syllable-lyrics", "lyrics"] {
-            for query in [localized, ""] {
-                guard let url = URL(string: "https://api.music.apple.com/v1/catalog/\(storefront)/songs/\(trackID)/\(kind)\(query)") else { continue }
-                do {
-                    let response = try await MusicDataRequest(urlRequest: URLRequest(url: url)).response()
-                    if let ttml = Self.ttml(in: response.data) {
-                        lastLyricsStatus = "読めました（\(kind)\(query.isEmpty ? "" : "・訳付き")・\(song.title)）"
-                        return .ttml(ttml)
-                    }
-                    break
-                } catch let error as MusicDataRequest.Error {
-                    lastLyricsStatus = "\(kind): \(error.status) \(error.code)"
-                    if error.status == 401 || error.status == 403 {
-                        lyricsDenied = true
-                        return .unavailable
-                    }
-                    // 訳付きの頼み方を断られた（400）ときだけ、付けずに読み直す
-                    if error.status != 400 { break }
-                } catch {
-                    lastLyricsStatus = "\(kind): \(error.localizedDescription)"
-                    return .unavailable
-                }
-            }
-        }
+        lastLyricsStatus = AppleMusicWebClient.shared.lyricsStatus
         return .unavailable
     }
 
-    /// 歌詞の応答の中の TTML（data[0].attributes。訳・読みの付いた ttmlLocalizations を先に、なければ ttml）
-    private static func ttml(in data: Data) -> String? {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let first = (json["data"] as? [[String: Any]])?.first,
-              let attributes = first["attributes"] as? [String: Any] else { return nil }
-        let localized = (attributes["ttmlLocalizations"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        return localized ?? (attributes["ttml"] as? String)
-    }
-
-    /// アーティストのページの上で流す短い映像（ミュージックアプリと同じもの。HLS の URL）。なければ nil
+    /// アーティスト本人に設定された見出し動画。個人の認証情報は使わない。
     func artistMotionVideo(id: String) async -> URL? {
-        guard Self.isAuthorized, id.allSatisfy(\.isNumber) else { return nil }
-        if let known = motionVideos[id] { return known }
-        guard let storefront = try? await MusicDataRequest.currentCountryCode,
-              let url = URL(string: "https://api.music.apple.com/v1/catalog/\(storefront)/artists/\(id)?extend=editorialVideo"),
-              let response = try? await MusicDataRequest(urlRequest: URLRequest(url: url)).response() else { return nil }
-        let video = Self.motionVideo(in: response.data,
-                                     keys: ["motionArtistSquare1x1", "motionArtistFullscreen16x9", "motionArtistWide16x9"])
-        motionVideos[id] = video
-        return video
+        await artistHeroArtwork(id: id)?.videoURL
     }
 
-    /// 応答の data[0].attributes.editorialVideo の中から、keys の順に最初に見つかった映像
-    private static func motionVideo(in data: Data, keys: [String]) -> URL? {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let first = (json["data"] as? [[String: Any]])?.first,
-              let videos = (first["attributes"] as? [String: Any])?["editorialVideo"] as? [String: Any] else { return nil }
-        for key in keys {
-            if let link = (videos[key] as? [String: Any])?["video"] as? String, let url = URL(string: link) { return url }
-        }
-        return nil
+    func artistHeroArtwork(id: String) async -> ArtistMotionArtworkClient.Artwork? {
+        guard AppleMusicPayload.isCatalogID(id) else { return nil }
+        let country = Self.isAuthorized ? (try? await MusicDataRequest.currentCountryCode) : nil
+        return await ArtistMotionArtworkClient.shared.artwork(id: id, storefront: country?.lowercased() ?? "jp")
     }
 
     /// ミュージックで曲を開くリンク
@@ -484,30 +426,57 @@ final class AppleMusicCatalog {
     /// 今の曲内位置（ミリ秒）を、プレイヤーから直に読む（2秒ごとの読み取りから時計で進めるより正確）。
     /// プレイヤーへの問い合わせは重いので、0.25秒に1回だけ読み、その間は時計で進める。
     /// 鳴っている曲が trackID でなければ nil
+    ///
+    /// プレイヤーへの問い合わせは、答えが返るまでメインスレッドを止める。iPhone を長くスリープさせたあとなどは、
+    /// 音楽の仕組みの立ち上げ直しで1回に長くかかることがあり、画面の再生位置・歌詞・背景が毎フレーム問い合わせると
+    /// 画面が固まる。前面にいないときは問い合わせず、問い合わせが遅かったときはしばらく時計で進める
     func livePositionMs(trackID: String) -> Int? {
         let now = Date()
-        if let last = livePosition, now.timeIntervalSince(last.at) < 0.25 {
+        let mayAsk = now >= livePositionPausedUntil && UIApplication.shared.applicationState == .active
+        if let last = livePosition, now.timeIntervalSince(last.at) < 0.25 || !mayAsk {
             guard last.trackID == trackID else { return nil }
             return last.ms + (last.playing ? Int(now.timeIntervalSince(last.at) * 1000) : 0)
         }
+        guard mayAsk else { return nil }
         let id: String?
         if case .song(let song)? = appPlayer.queue.currentEntry?.item { id = song.id.rawValue } else { id = nil }
         let seconds = appPlayer.playbackTime
         let playing = appPlayer.state.playbackStatus == .playing
+        playingAudioBadge = appPlayer.state.audioVariant.flatMap(AudioBadge.init)
+        // 問い合わせに時間がかかった（ふだんは数ミリ秒）。少しの間は問い合わせずに時計で進める
+        let took = Date().timeIntervalSince(now)
+        if took > 0.05 {
+            livePositionPausedUntil = Date().addingTimeInterval(min(10, max(2, took * 20)))
+            AppEventLog.record("slowPlayerQuery", "ms=\(Int(took * 1000))")
+        }
         guard let id, seconds.isFinite else { livePosition = nil; return nil }
         livePosition = (id, max(0, Int(seconds * 1000)), now, playing)
         return id == trackID ? livePosition?.ms : nil
     }
 
+    /// これより前は、再生位置をプレイヤーに問い合わせない（問い合わせが遅かったとき）
+    private var livePositionPausedUntil = Date.distantPast
+
     /// 今鳴っている音の形式の印（Dolby Atmos・ロスレスなど。ふつうのステレオなら nil）
-    var playingAudioBadge: AudioBadge? {
-        appPlayer.state.audioVariant.flatMap(AudioBadge.init)
-    }
+    /// 再生位置のバーが 0.25 秒ごとに読むので、問い合わせは再生位置を読むときにまとめる（`livePositionMs`）
+    private(set) var playingAudioBadge: AudioBadge?
 
     /// 音が実際に聞こえるまでの遅れ（ミリ秒。Bluetooth のイヤホンなどで長くなる）
+    /// 歌詞は毎フレームこれを読むので、音の仕組みへの問い合わせは2秒に1回にして覚えておく
+    /// （問い合わせは答えが返るまでメインスレッドを止める。スリープのあとなどは長くかかることがある）
     static var outputLatencyMs: Int {
-        min(max(Int(AVAudioSession.sharedInstance().outputLatency * 1000), 0), 300)
+        let now = Date()
+        if let cached = cachedOutputLatency, now.timeIntervalSince(cached.at) < 2 { return cached.ms }
+        let session = AVAudioSession.sharedInstance()
+        let bluetooth = session.currentRoute.outputs.contains {
+            [.bluetoothA2DP, .bluetoothHFP, .bluetoothLE].contains($0.portType)
+        }
+        let ms = LyricTiming.outputDelayMs(reportedSeconds: session.outputLatency, isBluetooth: bluetooth)
+        cachedOutputLatency = (ms, now)
+        return ms
     }
+
+    private static var cachedOutputLatency: (ms: Int, at: Date)?
 
     // MARK: - メンバーシップ
 
@@ -555,6 +524,8 @@ final class AppleMusicCatalog {
         playRequest &+= 1
         let request = playRequest
         appPlayer.queue = queue
+        // 並びを入れ替えたので、前の「次に再生」の曲は覚え直す
+        PlayNextOrder.ids = []
         if let shuffle { appPlayer.state.shuffleMode = shuffle ? .songs : .off }
         do {
             try await appPlayer.prepareToPlay()
@@ -632,6 +603,16 @@ final class AppleMusicCatalog {
             }
         }
         return list
+    }
+
+    /// アプリの中のプレイヤーで今鳴っている曲を、問い合わせずに分かる分だけで（ジャケットは覚えている分だけ）。
+    /// 前面に戻ったとき・ホームに戻ったときに、記録の側が読み直すまで前の曲を出さないために使う
+    func currentTrackPreview() -> TrackInfo? {
+        guard case .song(let song)? = appPlayer.queue.currentEntry?.item else { return nil }
+        if let known = tracks[song.id.rawValue] { return known }
+        var track = Self.trackInfo(song)
+        if !Self.isWebURL(track.artworkURL) { track.artworkURL = nil }
+        return track
     }
 
     /// 「次に再生」をすぐ出す分（問い合わせない。ジャケットは覚えている分だけで、ほかは音符の絵）。

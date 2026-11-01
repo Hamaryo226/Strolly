@@ -25,7 +25,7 @@ final class PlaceMemories {
     static let categoryID = "placeMemory"
     static let playActionID = "play"
 
-    private struct Spot {
+    private struct Spot: Sendable {
         let key: String
         let center: GeoPoint
         let trackID: String
@@ -81,7 +81,14 @@ final class PlaceMemories {
         guard Settings.isEnabled, Date().timeIntervalSince(lastRefresh) > 6 * 3600,
               let here = CLLocationManager().location, let context = container?.mainContext else { return }
         lastRefresh = Date()
-        loadSpots(context: context)
+        Task {
+            await loadSpots(context: context)
+            watchNearest(here)
+        }
+    }
+
+    /// 今いる所の近くの場所（20km 以内の近い順）を見張る
+    private func watchNearest(_ here: CLLocation) {
         let nearest = spots.values
             .map { ($0, here.distance(from: CLLocation(latitude: $0.center.latitude, longitude: $0.center.longitude))) }
             .filter { $0.1 < 20_000 }
@@ -126,7 +133,13 @@ final class PlaceMemories {
 
     private func entered(_ key: String) {
         guard Settings.isEnabled else { return }
-        if spots.isEmpty, let context = container?.mainContext { loadSpots(context: context) }
+        if spots.isEmpty, let context = container?.mainContext {
+            Task {
+                await loadSpots(context: context)
+                if !spots.isEmpty { entered(key) }
+            }
+            return
+        }
         guard let spot = spots[key] else { return }
         var notified = UserDefaults.standard.dictionary(forKey: Self.notifiedKey) as? [String: Double] ?? [:]
         let now = Date().timeIntervalSince1970
@@ -155,28 +168,36 @@ final class PlaceMemories {
     // MARK: - 場所
 
     /// 曲を聴いた場所（1年以内）を升目でまとめる
-    private func loadSpots(context: ModelContext) {
+    /// 過去1年の記録から、場所ごとに最後に聴いた曲を集める。
+    /// ルートを読み解くのは重い（記録が何千曲もあると数秒かかる）ので、メインスレッドでは記録の生のデータを集めるだけにし、
+    /// 読み解くのは裏で行う（前面に戻ったときに画面が固まらないように。長くスリープしたあとに開くと、ちょうどここを通る）
+    private func loadSpots(context: ModelContext) async {
         let since = Date().addingTimeInterval(-365 * 24 * 3600)
         let processed = TrackPlayStatus.processed.rawValue
         let plays = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
             predicate: #Predicate { $0.statusRaw == processed && $0.observedAt >= since }))) ?? []
-        var latest: [String: Spot] = [:]
-        var days: [String: Set<Date>] = [:]
-        let calendar = Calendar.current
-        for play in plays {
-            guard let points = play.route?.segments.flatMap(\.points), !points.isEmpty else { continue }
-            let middle = points[points.count / 2].coordinate
-            // 約150mの升目
-            let key = "\(Int((middle.latitude * 750).rounded())):\(Int((middle.longitude * 600).rounded()))"
-            let heardAt = play.startedAt ?? play.observedAt
-            days[key, default: []].insert(calendar.startOfDay(for: heardAt))
-            if let current = latest[key], current.heardAt >= heardAt { continue }
-            latest[key] = Spot(key: key, center: middle, trackID: play.trackID, title: play.title,
-                               artist: play.artist, heardAt: heardAt)
+        let rows = plays.map { play in
+            (routeData: play.routeData, trackID: play.trackID, title: play.title, artist: play.artist,
+             heardAt: play.startedAt ?? play.observedAt)
         }
         let quietSince = Date().addingTimeInterval(-Self.quietDays)
-        spots = latest.filter { key, spot in
-            spot.heardAt < quietSince && (days[key]?.count ?? 0) < Self.frequentDays
-        }
+        let frequentDays = Self.frequentDays
+        spots = await Task.detached(priority: .utility) {
+            var latest: [String: Spot] = [:]
+            var days: [String: Set<Date>] = [:]
+            let calendar = Calendar.current
+            for row in rows {
+                guard let middle = PlaceNames.middle(of: row.routeData) else { continue }
+                // 約150mの升目
+                let key = "\(Int((middle.latitude * 750).rounded())):\(Int((middle.longitude * 600).rounded()))"
+                days[key, default: []].insert(calendar.startOfDay(for: row.heardAt))
+                if let current = latest[key], current.heardAt >= row.heardAt { continue }
+                latest[key] = Spot(key: key, center: middle, trackID: row.trackID, title: row.title,
+                                   artist: row.artist, heardAt: row.heardAt)
+            }
+            return latest.filter { key, spot in
+                spot.heardAt < quietSince && (days[key]?.count ?? 0) < frequentDays
+            }
+        }.value
     }
 }

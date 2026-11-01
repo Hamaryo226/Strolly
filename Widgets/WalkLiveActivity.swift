@@ -26,7 +26,7 @@ struct WalkLiveActivity: Widget {
                 }
                 DynamicIslandExpandedRegion(.center) {
                     VStack(spacing: 1) {
-                        Text(state.title ?? "Footnote").font(.subheadline.weight(.semibold)).lineLimit(1)
+                        Text(state.title ?? "Strolly").font(.subheadline.weight(.semibold)).lineLimit(1)
                         if let artist = state.artist {
                             Text(artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }

@@ -20,8 +20,8 @@ struct TodayWidget: Widget {
                                    startPoint: .topLeading, endPoint: .bottomTrailing)
                 }
         }
-        .configurationDisplayName("今日の Footnote")
-        .description("今日記録した曲と歩いた距離、今の曲を出します")
+        .configurationDisplayName("今日の Strolly")
+        .description("今日記録した曲と移動した距離、今の曲を出します")
         .supportedFamilies([.systemSmall, .systemMedium, .accessoryRectangular, .accessoryCircular, .accessoryInline])
     }
 }

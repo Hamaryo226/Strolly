@@ -43,6 +43,7 @@ final class AppModel {
     private let context: ModelContext
 
     init(container: ModelContainer) {
+        AppleMusicWebSettings.migrateIfNeeded()
         let queue = ProcessingQueue(context: container.mainContext)
         processingQueue = queue
         context = container.mainContext
@@ -57,6 +58,7 @@ final class AppModel {
                                            source: source,
                                            processingQueue: queue,
                                            locationRecorder: LocationRecorder())
+        HomePresence.shared.refreshMonitoring()
         // 前回の強制終了などで取り残された再生を片付ける
         queue.recoverLeftovers()
         Self.removeSpotifyLeftovers()
@@ -83,7 +85,7 @@ final class AppModel {
     /// 起動時・前面に戻ったとき・許可が変わったときに呼ぶ。条件がそろっていれば記録を始める
     func resumeRecordingIfNeeded() async {
         #if DEBUG
-        if DemoSettings.isPlayerAppearanceDemo {
+        if DemoSettings.isAppearanceDemo {
             recordingBlocker = nil
             return
         }
@@ -143,7 +145,7 @@ final class AppModel {
     func requestMusicAccess() async {
         let status = await MusicAuthorization.request()
         if status == .denied || status == .restricted {
-            authError = "ミュージックへのアクセスが許可されていません。設定 > Footnote でオンにしてください。"
+            authError = "ミュージックへのアクセスが許可されていません。設定 > Strolly でオンにしてください。"
         }
         await refreshAccount()
     }
@@ -342,6 +344,13 @@ final class AppModel {
     /// アーティストのページの中身。写真・人気の曲・作品は、それぞれ読めたものだけ出す
     func artistPage(id: String) async throws -> ArtistPageContent {
         #if DEBUG
+        if DemoSettings.artistAppearance?.id == id {
+            guard let artwork = await ArtistMotionArtworkClient.shared.artwork(id: id, storefront: "jp") else {
+                throw AppleMusicError.unsupported
+            }
+            return ArtistPageContent(id: id, name: artwork.name ?? "アーティスト", imageURL: artwork.imageURL,
+                                     topTracks: [], albums: [])
+        }
         if DemoSettings.isPlaybackEnabled { throw AppleMusicError.unsupported }
         #endif
         guard MusicLinks.isCatalogID(id) else { throw AppleMusicError.unsupported }
@@ -354,9 +363,15 @@ final class AppModel {
         return await appleMusic.artistMotionVideo(id: id)
     }
 
+    func artistHeroArtwork(id: String) async -> ArtistMotionArtworkClient.Artwork? {
+        guard MusicLinks.isCatalogID(id) else { return nil }
+        return await appleMusic.artistHeroArtwork(id: id)
+    }
+
     /// 曲を並べて、そのうちの1曲から再生する（アーティストの人気の曲）
-    func play(tracks: [TrackInfo], from index: Int) async throws {
-        try await appleMusic.play(trackIDs: tracks.map(\.id), from: index)
+    /// - Parameter shuffle: nil ならシャッフルはそのまま。true・false なら切り替えてから再生する
+    func play(tracks: [TrackInfo], from index: Int, shuffle: Bool? = nil) async throws {
+        try await appleMusic.play(trackIDs: tracks.map(\.id), from: index, shuffle: shuffle)
         try? await Task.sleep(for: .milliseconds(350))
         coordinator.restartPlayback()
     }
@@ -415,6 +430,14 @@ final class AppModel {
         if DemoSettings.isPlaybackEnabled { return DemoPlayer.shared.upNext }
         #endif
         return await appleMusic.upNext()
+    }
+
+    /// 今鳴っている曲（プレイヤーから直に。記録の側の nowPlaying が追いつく前に使う）。疑似再生のときは nil
+    func currentTrackPreview() -> TrackInfo? {
+        #if DEBUG
+        if DemoSettings.isPlaybackEnabled { return nil }
+        #endif
+        return MusicAuthorization.currentStatus == .authorized ? appleMusic.currentTrackPreview() : nil
     }
 
     /// 「次に再生」の、問い合わせずにすぐ出せる分（ジャケットは覚えている分だけ）

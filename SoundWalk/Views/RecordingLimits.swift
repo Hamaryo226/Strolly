@@ -70,7 +70,7 @@ struct RecordingLimitsView: View {
                 Text("iPhoneは、アプリが自分で記録しなかった過去の位置を読めません。位置が届かない場所や時間のルートは、あとから正確に戻すことができません。")
             }
         }
-        .navigationTitle("記録できる場面")
+        .navigationTitle("記録できる場面・できない場面")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -80,7 +80,6 @@ struct RecordingLimitsView: View {
 /// 今それを使っているか（設定でオフにできるものはその状態）
 struct ExternalServicesView: View {
     @AppStorage(LyricsSettings.key) private var showsLyrics = true
-    @AppStorage(LyricsSettings.lrclibKey) private var usesLRCLIB = true
 
     private struct Service: Identifiable {
         let name: String
@@ -93,24 +92,14 @@ struct ExternalServicesView: View {
     }
 
     private var services: [Service] {
-        var list = [
+        [
             Service(name: "Apple Music", symbol: "music.note", tint: .pink, status: "常に",
-                    sends: "曲・アルバム・アーティストの ID、検索の言葉",
-                    purpose: "曲の情報・ジャケット・歌詞を読む。アプリの中で曲を再生する"),
+                    sends: "曲・アルバム・アーティストの ID、検索の言葉、保存した認証情報",
+                    purpose: "曲の情報・ジャケット・歌詞を読む。アプリの中で曲を再生する。認証情報はAppleへの認証付き通信だけに使い、この端末のKeychainに保存する"),
             Service(name: "Appleの地図サービス", symbol: "map.fill", tint: .blue, status: "常に",
                     sends: "ルートの区切りの地点、場所の名前を調べる地点、地図に表示している範囲",
                     purpose: "ルートを道に合わせる。「渋谷区」などの場所の名前を付ける。地図を表示する"),
-            Service(name: "LRCLIB（lrclib.net）", symbol: "quote.bubble.fill", tint: .purple,
-                    status: showsLyrics && usesLRCLIB ? "オン" : "オフ",
-                    sends: "曲名・アーティスト名・曲の長さ",
-                    purpose: "Apple Musicに歌詞がない曲の、時刻付きの歌詞を探す"),
         ]
-        if LyricsSettings.isPetitLyricsAvailable {
-            list.append(Service(name: "プチリリ（非公式）", symbol: "hammer.fill", tint: .gray, status: "開発用",
-                                sends: "曲名・アーティスト名",
-                                purpose: "LRCLIBで見つからない曲の歌詞を探す。テスト用のビルドだけで使います"))
-        }
-        return list
     }
 
     var body: some View {
@@ -168,7 +157,7 @@ struct ExternalServicesView: View {
             } header: {
                 Text("送り先")
             } footer: {
-                Text("どの送り先にも、通信のしくみ上 IP アドレスは伝わります。LRCLIBは、設定の「歌詞」でオフにできます。ルートの補正は「記録とルート」でオフにできます。")
+                Text("どの送り先にも、通信のしくみ上 IP アドレスは伝わります。歌詞・動画の取得は、設定の「Apple Music」でオフにできます。ルートの補正は「記録とルート」でオフにできます。")
             }
         }
         .navigationTitle("外部に送る情報")

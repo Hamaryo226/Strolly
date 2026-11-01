@@ -83,7 +83,7 @@ enum MovementLogAnalysis {
     }
 
     static let readme = [
-        "Footnote の移動ログ（開発用）。時刻はすべて端末の時間帯。",
+        "Strolly の移動ログ（開発用）。時刻はすべて端末の時間帯。",
         "timeline: 1日の流れ。kind は stay（止まっていた）/walk（歩いた）/train（線路に合わせた電車）/vehicle（電車ではない乗り物）/noData（位置の記録なし。何も再生していない間は記録しない）。",
         "issues: 補正がおかしいかもしれない所を自動で拾ったもの。まずここを見る。during はそのときの timeline の kind（電車の途中で起きたかなど）。",
         "rides: 電車かもしれない範囲ごとの見分けの結果。outcome が rail 以外なら、medianOffset/p80Offset（線路からの離れ方 m）が理由の手がかり。電車とみなす基準は中央値50m・8割100m（乗り物と分かっていれば60m・120m）。",

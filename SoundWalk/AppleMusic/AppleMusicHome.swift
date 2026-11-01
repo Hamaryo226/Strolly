@@ -14,6 +14,14 @@ struct MusicShelfItem: Identifiable, Hashable, Codable {
     let subtitle: String?
     /// ライブラリの項目の画像は musicKit:// の URL なので、MusicKit の `ArtworkImage` で描く
     let artwork: MusicKit.Artwork?
+    /// 新着のいちばん上の横長のカードにだけ使う: 種類の代わりの見出し（「ニューシングル」「更新プレイリスト」）
+    var heroLabel: String?
+    /// 絵の上に重ねる短い紹介文（Apple Music が書いたもの）
+    var note: String?
+    /// 横長の特集の絵（Apple Music が用意していれば。なければジャケットを横長に切り抜く）
+    var wideArtworkURL: URL?
+    /// ドルビーアトモスの空間オーディオがあるか（前に覚えたホームにはない項目なので、省けるよう nil も許す）
+    var isSpatial: Bool?
 
     /// 種類の名前（検索の結果で「曲 · アーティスト名」のように出す）
     var kindLabel: String {
@@ -45,6 +53,10 @@ struct MusicHomeSection: Identifiable, Hashable, Codable {
         /// 画面の幅いっぱいの横長のカードを横に送る（ミュージックアプリの「新着」のいちばん上。
         /// 上に種類・名前・作った人、その下に大きな絵）
         case hero
+        /// 順位なしの曲の一覧（4曲ずつの列を横に送る。新着の「ベストニューソング」「注目ソング」）
+        case songs
+        /// ジャケットを2段に並べて横に送る（新着の「最新リリース」）
+        case grid
     }
 
     let id: String
@@ -144,7 +156,9 @@ extension AppleMusicCatalog {
             if !recentIDs.isEmpty, shelf.filter({ recentIDs.contains($0.id) }).count * 2 >= shelf.count { continue }
             // おすすめの最初の段（「トップピック」）は、ミュージックアプリと同じくいちばん上に大きなカードで
             let isFirst = !sections.contains { $0.style == .large }
-            let section = MusicHomeSection(id: recommendation.id.rawValue, title: recommendation.title ?? "おすすめ",
+            // ミュージックアプリでは、いちばん上の段の見出しは「あなたへのピックアップ」
+            let title = isFirst ? "あなたへのピックアップ" : (recommendation.title ?? "おすすめ")
+            let section = MusicHomeSection(id: recommendation.id.rawValue, title: title,
                                            items: shelf, style: isFirst ? .large : .shelf)
             if isFirst { sections.insert(section, at: 0) } else { sections.append(section) }
         }
@@ -160,30 +174,58 @@ extension AppleMusicCatalog {
         return sections
     }
 
-    /// 新着: Apple Music の今日のトップ（プレイリスト）・トップソング・人気のアルバム・人気のプレイリスト
-    /// （Apple Music API に公開の「新着」の窓口はないので、チャートと「New Music Daily」などの Apple Music のプレイリストで作る）
+    /// 新着。並びはミュージックアプリの「新着」に合わせる:
+    /// いちばん上の横長のカード・ベストニューソング・最新リリース・空間オーディオ・注目ソング・都市のトップ25・人気のアルバム・プレイリスト。
+    /// Apple Music API に公開の「新着」の窓口はないので、Apple Music が作ったプレイリスト
+    /// （「ベストニューソング」「New Music Daily」など）とチャートから作る。インタビュー・エピソード・ミュージックビデオなど、
+    /// 公開の窓口で読めないもの・アプリの中で再生できないものは出さない
     func newMusicSections() async throws -> [MusicHomeSection] {
         guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
         var charts = MusicCatalogChartsRequest(kinds: [.dailyGlobalTop, .mostPlayed],
                                                types: [Song.self, Album.self, Playlist.self])
         charts.limit = 30
         async let chartResponse = try? charts.response()
-        var newSearch = MusicCatalogSearchRequest(term: "New Music", types: [Playlist.self])
-        newSearch.limit = 25
-        async let newResponse = try? newSearch.response()
+        async let newPlaylists = editorialPlaylists(term: "New Music")
+        async let bestNewSongs = editorialPlaylist(term: "ベストニューソング", names: ["ベストニューソング", "Best New Songs"])
+        async let newMusicDaily = editorialPlaylist(term: "New Music Daily", names: ["New Music Daily", "ニューミュージック・デイリー"])
+        async let spatial = editorialPlaylists(term: "空間オーディオ")
         async let cityCharts = cityChartSection()
 
         var sections: [MusicHomeSection] = []
-        // Apple Music が作った新曲のプレイリスト（New Music Daily など）
-        let editorial = (await newResponse?.playlists ?? []).filter { $0.curatorName?.hasPrefix("Apple Music") == true }
-        if !editorial.isEmpty {
-            sections.append(MusicHomeSection(id: "new-editorial", title: "最新ミュージック",
-                                             items: editorial.map { remember($0) }, style: .hero))
-        }
+        let editorial = await newPlaylists
+        let spatialPlaylists = await spatial
+        let dailyPlaylist = await newMusicDaily
+        let newAlbums = dailyPlaylist == nil ? [] : await albumsOfSongs(in: dailyPlaylist!, limit: 30)
         let response = await chartResponse
+        // いちばん上の横長のカード: 新しいシングル・アルバムと、最近更新した Apple Music のプレイリストを交互に
+        var updated: [Playlist] = []
+        var seenPlaylists = Set<MusicItemID>()
+        for playlist in editorial + spatialPlaylists + (response?.playlistCharts.flatMap { Array($0.items) } ?? [])
+        where playlist.curatorName?.hasPrefix("Apple Music") == true && seenPlaylists.insert(playlist.id).inserted {
+            updated.append(playlist)
+        }
+        updated.sort { ($0.lastModifiedDate ?? .distantPast) > ($1.lastModifiedDate ?? .distantPast) }
+        let hero = await heroItems(albums: Array(newAlbums.prefix(6)), playlists: Array(updated.prefix(6)))
+        if !hero.isEmpty {
+            sections.append(MusicHomeSection(id: "new-hero", title: "新着おすすめ", items: hero, style: .hero))
+        }
+        if let playlist = await bestNewSongs {
+            let songs = await playlistSongs(playlist, limit: 40)
+            if !songs.isEmpty {
+                sections.append(MusicHomeSection(id: "new-best-songs", title: "ベストニューソング", items: songs, style: .songs))
+            }
+        }
+        if !newAlbums.isEmpty {
+            sections.append(MusicHomeSection(id: "new-releases", title: "最新リリース",
+                                             items: newAlbums.map { remember($0) }, style: .grid))
+        }
+        if !spatialPlaylists.isEmpty {
+            sections.append(MusicHomeSection(id: "new-spatial", title: "空間オーディオ",
+                                             items: spatialPlaylists.map { remember($0) }))
+        }
         if let songs = response?.songCharts.first, !songs.items.isEmpty {
-            sections.append(MusicHomeSection(id: "new-songs", title: "トップソング",
-                                             items: songs.items.map { remember($0) }, style: .chart))
+            sections.append(MusicHomeSection(id: "new-songs", title: "注目ソング",
+                                             items: songs.items.map { remember($0) }, style: .songs))
         }
         if let city = await cityCharts { sections.append(city) }
         if let albums = response?.albumCharts.first, !albums.items.isEmpty {
@@ -194,6 +236,129 @@ extension AppleMusicCatalog {
                                              items: chart.items.map { remember($0) }))
         }
         return sections
+    }
+
+    /// 新着のいちばん上の横長のカード（アルバムとプレイリストを交互に）。
+    /// 横長の特集の絵・空間オーディオの有無は、Apple Music API（公開のもの）でまとめて読む。読めなければジャケットを使う
+    private func heroItems(albums: [Album], playlists: [Playlist]) async -> [MusicShelfItem] {
+        async let albumExtras = heroExtras(type: "albums", ids: albums.map(\.id.rawValue),
+                                           extend: "editorialArtwork,audioVariants")
+        async let playlistExtras = heroExtras(type: "playlists", ids: playlists.map(\.id.rawValue), extend: "editorialArtwork")
+        let albumInfo = await albumExtras, playlistInfo = await playlistExtras
+
+        let albumItems = albums.map { album in
+            var item = remember(album)
+            item.heroLabel = album.isSingle == true ? "ニューシングル" : "ニューアルバム"
+            item.note = (album.editorialNotes?.short ?? album.editorialNotes?.standard).flatMap(Self.plainNote)
+            item.wideArtworkURL = albumInfo[album.id.rawValue]?.wideArtwork
+            item.isSpatial = albumInfo[album.id.rawValue]?.isSpatial == true
+            return item
+        }
+        let playlistItems = playlists.map { playlist in
+            var item = remember(playlist)
+            item.heroLabel = "更新プレイリスト"
+            item.note = (playlist.shortDescription ?? playlist.standardDescription).flatMap(Self.plainNote)
+            item.wideArtworkURL = playlistInfo[playlist.id.rawValue]?.wideArtwork
+            return item
+        }
+        var items: [MusicShelfItem] = []
+        for index in 0..<max(albumItems.count, playlistItems.count) {
+            if albumItems.indices.contains(index) { items.append(albumItems[index]) }
+            if playlistItems.indices.contains(index) { items.append(playlistItems[index]) }
+        }
+        return items
+    }
+
+    private struct HeroExtra {
+        var wideArtwork: URL?
+        var isSpatial = false
+    }
+
+    /// 横長の特集の絵（editorialArtwork のうち横長のもの）と、空間オーディオの有無（audioVariants）
+    private func heroExtras(type: String, ids: [String], extend: String) async -> [String: HeroExtra] {
+        guard !ids.isEmpty, let storefront = try? await MusicDataRequest.currentCountryCode,
+              let url = URL(string: "https://api.music.apple.com/v1/catalog/\(storefront)/\(type)?ids=\(ids.joined(separator: ","))&extend=\(extend)"),
+              let data = try? await MusicDataRequest(urlRequest: URLRequest(url: url)).response().data,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let resources = json["data"] as? [[String: Any]] else { return [:] }
+        var result: [String: HeroExtra] = [:]
+        for resource in resources {
+            guard let id = resource["id"] as? String, let attributes = resource["attributes"] as? [String: Any] else { continue }
+            var extra = HeroExtra()
+            let variants = attributes["audioVariants"] as? [String] ?? []
+            extra.isSpatial = variants.contains("dolby-atmos")
+            if let artworks = attributes["editorialArtwork"] as? [String: [String: Any]] {
+                // 横長（幅が高さの1.3〜2倍）で、1.5倍にいちばん近いもの
+                let wide = artworks.values.compactMap { art -> (template: String, ratio: Double)? in
+                    guard let template = art["url"] as? String,
+                          let width = (art["width"] as? NSNumber)?.doubleValue,
+                          let height = (art["height"] as? NSNumber)?.doubleValue, height > 0 else { return nil }
+                    let ratio = width / height
+                    return (1.3...2.0).contains(ratio) ? (template, ratio) : nil
+                }
+                .min { abs($0.ratio - 1.5) < abs($1.ratio - 1.5) }
+                if let wide {
+                    let height = Int(1200 / wide.ratio)
+                    let filled = wide.template
+                        .replacingOccurrences(of: "{w}", with: "1200")
+                        .replacingOccurrences(of: "{h}", with: "\(height)")
+                        .replacingOccurrences(of: "{c}", with: "sr")
+                        .replacingOccurrences(of: "{f}", with: "jpg")
+                    extra.wideArtwork = URL(string: filled)
+                }
+            }
+            result[id] = extra
+        }
+        return result
+    }
+
+    /// 紹介文の HTML の飾りを取る（空なら nil）
+    private static func plainNote(_ text: String) -> String? {
+        let plain = text.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return plain.isEmpty ? nil : plain
+    }
+
+    /// Apple Music が作ったプレイリストを探す
+    private func editorialPlaylists(term: String) async -> [Playlist] {
+        var request = MusicCatalogSearchRequest(term: term, types: [Playlist.self])
+        request.limit = 25
+        let found = (try? await request.response().playlists) ?? []
+        return found.filter { $0.curatorName?.hasPrefix("Apple Music") == true }
+    }
+
+    /// Apple Music が作った、名前の決まったプレイリスト（「ベストニューソング」など）。見つからなければ nil
+    private func editorialPlaylist(term: String, names: [String]) async -> Playlist? {
+        await editorialPlaylists(term: term).first { playlist in
+            names.contains { playlist.name.localizedCaseInsensitiveContains($0) }
+        }
+    }
+
+    /// プレイリストの曲（初めの limit 曲）
+    private func playlistSongs(_ playlist: Playlist, limit: Int) async -> [MusicShelfItem] {
+        let id = remember(playlist).id
+        guard (try? await loadedPlaylist(id: id)) != nil else { return [] }
+        return (playlistTracks[id] ?? []).prefix(limit).map(Self.shelfItem)
+    }
+
+    /// プレイリストの曲の入っているアルバム（曲の順に、同じアルバムは1回だけ。limit 枚まで）
+    private func albumsOfSongs(in playlist: Playlist, limit: Int) async -> [Album] {
+        let id = remember(playlist).id
+        guard (try? await loadedPlaylist(id: id)) != nil else { return [] }
+        let ids = (playlistTracks[id] ?? []).map(\.id).filter { MusicLinks.isCatalogID($0.rawValue) }.prefix(100)
+        guard !ids.isEmpty else { return [] }
+        var request = MusicCatalogResourceRequest<Song>(matching: \.id, memberOf: Array(ids))
+        request.properties = [.albums]
+        guard let songs = try? await request.response().items else { return [] }
+        let albumOf = Dictionary(songs.map { ($0.id, $0.albums?.first) }, uniquingKeysWith: { first, _ in first })
+        var seen = Set<MusicItemID>()
+        var albums: [Album] = []
+        for songID in ids {
+            guard let album = albumOf[songID] ?? nil, seen.insert(album.id).inserted else { continue }
+            albums.append(album)
+            if albums.count >= limit { break }
+        }
+        return albums
     }
 
     /// ラジオ: Apple Music のライブラジオ（Apple Music 1 など）・自分のステーション・ステーション
@@ -279,13 +444,13 @@ extension AppleMusicCatalog {
             var request = MusicCatalogSearchRequest(term: "\(item.title) \(item.subtitle ?? "")", types: [Album.self])
             request.limit = 5
             guard let albums = try? await request.response().albums else { return nil }
-            let match = albums.first { LyricsQuery.matches($0.title, item.title) } ?? albums.first
+            let match = albums.first { MusicTextMatching.matches($0.title, item.title) } ?? albums.first
             return match.map { remember($0) }
         case .artist:
             var request = MusicCatalogSearchRequest(term: item.title, types: [Artist.self])
             request.limit = 5
             guard let artists = try? await request.response().artists else { return nil }
-            let match = artists.first { LyricsQuery.matches($0.name, item.title) } ?? artists.first
+            let match = artists.first { MusicTextMatching.matches($0.name, item.title) } ?? artists.first
             return match.map { remember($0) }
         default:
             return item
@@ -412,6 +577,89 @@ extension AppleMusicCatalog {
                                  canAddToLibrary: !id.hasPrefix("p.") && playlist.libraryAddedDate == nil)
     }
 
+    /// 読んであるプレイリストのアーティスト（読んでいなければ nil）
+    func cachedPlaylistArtists(id: String) -> [MusicShelfItem]? {
+        playlistArtistsCache[id]
+    }
+
+    /// プレイリストに入っている曲のアーティスト（多く入っている順に、12人まで）。
+    /// カタログの曲は、曲のアーティスト（写真付き。「A & B」の曲は1人ずつに分かれる）から集める。
+    /// ライブラリだけの曲はアーティスト名しか分からないので、名前を「&」「,」などで分けて数え、カタログで同じ名前の人を探す
+    /// （見つからない人は出さない）
+    func playlistArtists(id: String) async -> [MusicShelfItem] {
+        if let known = playlistArtistsCache[id] { return known }
+        guard Self.isAuthorized, let tracks = playlistTracks[id], !tracks.isEmpty else { return [] }
+
+        var artistsOfSong: [MusicItemID: [Artist]] = [:]
+        let catalogIDs = tracks.map(\.id).filter { MusicLinks.isCatalogID($0.rawValue) }
+        for start in stride(from: 0, to: catalogIDs.count, by: 100) {
+            var request = MusicCatalogResourceRequest<Song>(matching: \.id,
+                                                            memberOf: Array(catalogIDs[start..<min(start + 100, catalogIDs.count)]))
+            request.properties = [.artists]
+            guard let songs = try? await request.response().items else { continue }
+            for song in songs { artistsOfSong[song.id] = Array(song.artists ?? []) }
+        }
+
+        // 名前（比べるための形）ごとに、入っている曲の数と、最初に出てきた順
+        var counts: [String: Int] = [:]
+        var order: [String] = []
+        var names: [String: String] = [:]
+        var found: [String: MusicShelfItem] = [:]
+        func tally(_ name: String) -> String? {
+            let key = MusicTextMatching.normalized(name)
+            guard !key.isEmpty else { return nil }
+            if counts[key] == nil { order.append(key); names[key] = name }
+            counts[key, default: 0] += 1
+            return key
+        }
+        for track in tracks {
+            if let artists = artistsOfSong[track.id], !artists.isEmpty {
+                for artist in artists {
+                    if let key = tally(artist.name), found[key] == nil { found[key] = remember(artist) }
+                }
+            } else {
+                for name in Self.splitArtistNames(track.artistName) { _ = tally(name) }
+            }
+        }
+        let top = order.enumerated()
+            .sorted { (counts[$0.element] ?? 0, -$0.offset) > (counts[$1.element] ?? 0, -$1.offset) }
+            .prefix(12)
+            .map(\.element)
+
+        // 写真の分からない人は、カタログで名前の同じ人を探す
+        let missing = top.filter { found[$0] == nil }.compactMap { key in names[key].map { (key, $0) } }
+        await withTaskGroup(of: (String, Artist?).self) { group in
+            for (key, name) in missing {
+                group.addTask {
+                    var request = MusicCatalogSearchRequest(term: name, types: [Artist.self])
+                    request.limit = 5
+                    let artists = (try? await request.response().artists) ?? []
+                    let match = artists.first { MusicTextMatching.normalized($0.name) == key }
+                        ?? artists.first { MusicTextMatching.matches($0.name, name) }
+                    return (key, match)
+                }
+            }
+            for await (key, artist) in group {
+                if let artist { found[key] = remember(artist) }
+            }
+        }
+        // 同じ人が2回出ないように（ライブラリの名前とカタログの名前が少し違うとき）
+        var seen = Set<String>()
+        let result = top.compactMap { found[$0] }.filter { seen.insert($0.id).inserted }
+        playlistArtistsCache[id] = result
+        return result
+    }
+
+    /// 「A & B」「A, B & C」「A feat. B」のようなアーティスト名を1人ずつに分ける
+    private static func splitArtistNames(_ name: String) -> [String] {
+        let separators = [" & ", ", ", "、", " feat. ", " Feat. ", " ft. ", " featuring ", " x ", " × "]
+        var parts = [name]
+        for separator in separators {
+            parts = parts.flatMap { $0.components(separatedBy: separator) }
+        }
+        return parts.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
     /// カタログのプレイリストをライブラリに足す
     func addPlaylistToLibrary(id: String) async throws {
         guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
@@ -456,8 +704,11 @@ extension AppleMusicCatalog {
 
     func remember(_ playlist: Playlist) -> MusicShelfItem {
         playlists[playlist.id.rawValue] = playlist
-        return MusicShelfItem(id: playlist.id.rawValue, kind: .playlist, title: playlist.name,
-                              subtitle: playlist.curatorName ?? "プレイリスト", artwork: playlist.artwork)
+        var item = MusicShelfItem(id: playlist.id.rawValue, kind: .playlist, title: playlist.name,
+                                  subtitle: playlist.curatorName ?? "プレイリスト", artwork: playlist.artwork)
+        // あなた向けのミックスでは、入っているアーティストの名前（「A、B、C、およびその他」）が入る
+        item.note = (playlist.shortDescription ?? playlist.standardDescription).flatMap(Self.plainNote)
+        return item
     }
 
     private func remember(_ station: Station) -> MusicShelfItem {

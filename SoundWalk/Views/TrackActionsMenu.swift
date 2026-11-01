@@ -45,6 +45,8 @@ final class TrackActions {
                     if on { favorites.insert(trackID) } else { favorites.remove(trackID) }
                     do {
                         try await catalog.setFavorite(songID: trackID, on)
+                        // ミュージックアプリと同じく、お気に入りにした曲はライブラリにも入れる
+                        if on { try await catalog.addSongToLibrary(id: trackID) }
                         show(on ? "お気に入りに追加しました" : "お気に入りから削除しました")
                     } catch {
                         if on { favorites.remove(trackID) } else { favorites.insert(trackID) }
@@ -83,6 +85,8 @@ struct TrackMenuItems<Extra: View>: View {
     let trackID: String
     let shareURL: URL?
     let actions: TrackActions
+    /// 共有の画像に描くもの（あれば、共有で画像を確かめる画面を出す。なければリンクだけ送る）
+    var share: MusicShareItem? = nil
     @ViewBuilder var extra: () -> Extra
 
     var body: some View {
@@ -92,7 +96,9 @@ struct TrackMenuItems<Extra: View>: View {
             Button(favorite ? "お気に入り解除" : "お気に入り", systemImage: favorite ? "star.slash" : "star") {
                 actions.perform(.favorite(!favorite), trackID: trackID)
             }
-            if let shareURL {
+            if let share, share.url != nil {
+                Button("共有", systemImage: "square.and.arrow.up") { MusicShareView.present(share) }
+            } else if let shareURL {
                 ShareLink(item: shareURL) { Label("共有", systemImage: "square.and.arrow.up") }
             }
         }

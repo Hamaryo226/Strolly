@@ -14,7 +14,7 @@ struct OnboardingMap: View {
     /// 地図の下の端の「マップ」と「法律に基づく情報」の表記の分の高さ（いつも同じにする。
     /// 変えると MapKit の距離と映る大きさの関係が変わり、収め直しが合わなくなる）
     private static let legalHeight: CGFloat = 30
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.reducesMotion) private var reduceMotion
     @State private var position: MapCameraPosition = .rect(OnboardingScene.intro.mapRect)
     /// カメラが動くたびに増やし、上に描くルートを地図に合わせて描き直す
     @State private var cameraTick = 0

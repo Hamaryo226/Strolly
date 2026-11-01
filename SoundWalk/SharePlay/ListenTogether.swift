@@ -14,7 +14,7 @@ struct ListenTogetherActivity: GroupActivity {
 
     var metadata: GroupActivityMetadata {
         var metadata = GroupActivityMetadata()
-        metadata.title = "Footnote で一緒に聴く"
+        metadata.title = "Strolly で一緒に聴く"
         metadata.type = .listenTogether
         return metadata
     }

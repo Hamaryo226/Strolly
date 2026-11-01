@@ -35,7 +35,7 @@ struct AlbumPage: View {
     /// ジャケットの下まで送ったら、上のバーにアルバム名を出す（ミュージックアプリと同じ）
     @State private var showsTitle = false
     /// このページから移る先（アーティスト）
-    @State private var next: MusicRoute?
+    @Remembered("next") private var next: MusicRoute? = nil
     /// 曲の「…」のメニューの操作
     @State private var trackActions = TrackActions()
     /// 紹介文を全部出すシート（「さらに表示」）
@@ -84,15 +84,25 @@ struct AlbumPage: View {
         .background(LinearGradient(colors: [background, AlbumTint.darker(background, by: 0.9)],
                                    startPoint: .top, endPoint: .bottom).ignoresSafeArea())
         .animation(.easeInOut(duration: 0.4), value: tint)
-        // 暗い背景に白い文字（ミュージックアプリと同じ）。上のバーの記号や状態バーも白くする
+        // 暗い背景に白い文字（ミュージックアプリと同じ）
         .environment(\.colorScheme, .dark)
-        .preferredColorScheme(.dark)
+        // 上のバー（記号・状態バー）だけを暗い見た目にする。アプリ全体を暗くする preferredColorScheme は使わない
+        // （開くたびにアプリ全体の見た目が切り替わり、後ろのページが組み直されて下へずれる。戻ったあとも暗いまま残る）
+        .toolbarColorScheme(.dark, for: .navigationBar)
         .navigationTitle(showsTitle ? (album?.name ?? "") : "")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if let album, let url = MusicLinks.albumURL(albumID: album.id, trackID: highlightTrackID) {
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
+                    // ジャケット・アルバム名・アーティストの共有の画像を確かめる画面を出し、画像とリンクを一緒に送る
+                    Button {
+                        MusicShareView.present(MusicShareItem(kind: .album, title: album.name, subtitle: album.artist,
+                                                              detail: [Self.kindLabel(album.kind), album.year.map { "\($0)年" }]
+                                                                  .compactMap { $0 }.joined(separator: " · "),
+                                                              artworkURL: album.artworkURL, url: url))
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
                         .tint(.white)
                         .accessibilityLabel("共有")
                     Menu {
@@ -113,7 +123,7 @@ struct AlbumPage: View {
                     .padding(.bottom, 8)
             }
         }
-        .navigationDestination(item: $next) { MusicPage(route: $0, onOpenPlayer: onOpenPlayer) }
+        .musicDestination($next, onOpenPlayer: onOpenPlayer)
         // 同じページのまま別の曲のアルバムへ移ったときも読み直す
         .task(id: source) {
             album = nil
@@ -199,12 +209,15 @@ struct AlbumPage: View {
             // 大きい表示なので角丸は8pt（ガイドライン）。画面の幅の3分の2ほど
             Artwork(url: album.artworkURL, size: 266, cornerRadius: 8)
                 .shadow(color: .black.opacity(0.3), radius: 14, y: 8)
+                // 長押しで、アルバムの操作のリスト（次に再生でアルバムの全部の曲を入れる）
+                .albumContextMenu(id: album.id, name: album.name, artist: album.artist, artworkURL: album.artworkURL)
                 .padding(.top, 8)
                 .padding(.bottom, 20)
             Text(album.name)
                 .font(.title2.bold())
                 .multilineTextAlignment(.center)
                 .contextMenu { Text(album.name) }
+
             // タップすると、アーティストのページへ移る（共演なら誰のページか選ぶ）
             artistName(album)
                 .padding(.top, 2)
@@ -268,10 +281,11 @@ struct AlbumPage: View {
         .frame(maxWidth: .infinity)
     }
 
-    /// 「R&B／ソウル · 2023年 · ∿ ロスレス」（シングルなどは種類も前に付ける）
+    /// 「R&B／ソウル · 2023年 · ∿ ロスレス」（シングルなどは種類も前に付ける）。
+    /// 発売前のアルバムは「近日リリースアルバム · ∿ ロスレス」（ミュージックアプリと同じ）
     private func metaLine(_ album: MusicAlbum) -> some View {
-        let parts = [album.kind == .album ? nil : Self.kindLabel(album.kind), album.genre, album.year.map { "\($0)年" }]
-            .compactMap { $0 }
+        let parts = album.isUpcoming ? ["近日リリース\(Self.kindLabel(album.kind))"]
+            : [album.kind == .album ? nil : Self.kindLabel(album.kind), album.genre, album.year.map { "\($0)年" }].compactMap { $0 }
         return HStack(spacing: 4) {
             Text(parts.joined(separator: " · "))
             ForEach(album.audioBadges, id: \.self) { badge in
@@ -323,63 +337,89 @@ struct AlbumPage: View {
         .accessibilityHint(truncated ? "紹介文を全部表示" : "")
     }
 
+    /// 曲の「…」と長押しのリストの中身（ミュージックアプリと同じ中身。その下に、この曲から再生・アーティストを見る・ミュージックで開く）
+    @ViewBuilder
+    private func trackMenuItems(_ track: MusicAlbum.Track, in album: MusicAlbum) -> some View {
+        TrackMenuItems(trackID: track.id, shareURL: MusicLinks.albumURL(albumID: album.id, trackID: track.id),
+                       actions: trackActions,
+                       share: MusicShareItem(kind: .song, title: track.title, subtitle: track.artist, detail: album.name,
+                                             artworkURL: album.artworkURL,
+                                             url: MusicLinks.albumURL(albumID: album.id, trackID: track.id),
+                                             trackID: track.id)) {
+            Button { play(track, in: album) } label: { Label("この曲から再生", systemImage: "play") }
+                .disabled(!canControl)
+            ForEach(track.artists) { artist in
+                Button { next = .artist(artist) } label: {
+                    Label(track.artists.count > 1 ? "\(artist.name)を見る" : "アーティストを見る",
+                          systemImage: "music.microphone")
+                }
+            }
+            if let url = MusicLinks.albumURL(albumID: album.id, trackID: track.id) {
+                Button { openURL(url) } label: { Label(MusicLinks.openLabel(album.id), systemImage: "arrow.up.right") }
+            }
+        }
+    }
+
     private func row(_ track: MusicAlbum.Track, in album: MusicAlbum) -> some View {
-        let isCurrent = nowPlaying?.track.id == track.id
+        let isCurrent = nowPlaying?.isSameSong(id: track.id, title: track.title, artist: track.artist) == true
         // ミュージックアプリと同じ並び: 番号（今流れている曲は番号の代わりに弾む棒）・曲名・「…」。
-        // 区切りの線は曲名の左から
-        return HStack(spacing: 0) {
-            Group {
-                if playingID == track.id {
-                    ProgressView().controlSize(.mini)
-                } else if isCurrent {
-                    // Dynamic Island の再生中の表示と同じ、弾む棒
-                    NowPlayingIndicator(isPlaying: nowPlaying?.isPlaying == true, color: accent ?? .white, height: 13)
-                } else {
-                    Text("\(track.number)")
-                        .font(.body.monospacedDigit())
-                        .foregroundStyle(tertiaryText)
+        // 区切りの線は曲名の左から。行は押している間だけ薄く光る（`TrackRowButtonStyle`）。「…」は行の上に重ねる
+        // まだ出ていない曲（発売前のアルバム）は、番号と曲名を薄く出し、押しても鳴らさない
+        return ZStack(alignment: .trailing) {
+            Button { if canControl { play(track, in: album) } } label: {
+                HStack(spacing: 0) {
+                    Group {
+                        if playingID == track.id {
+                            ProgressView().controlSize(.mini)
+                        } else if isCurrent {
+                            // Dynamic Island の再生中の表示と同じ、弾む棒
+                            NowPlayingIndicator(isPlaying: nowPlaying?.isPlaying == true, color: accent ?? .white, height: 13)
+                        } else {
+                            Text("\(track.number)")
+                                .font(.body.monospacedDigit())
+                                .foregroundStyle(tertiaryText)
+                        }
+                    }
+                    .frame(width: 24, alignment: .center)
+                    // お気に入りの曲は、番号の左に星（ミュージックアプリと同じ）
+                    .overlay(alignment: .leading) {
+                        if trackActions.isFavorite(track.id) {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(tertiaryText)
+                                .offset(x: -12)
+                                .accessibilityLabel("お気に入り")
+                        }
+                    }
+                    .padding(.trailing, 10)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(track.isPlayable || !track.title.isEmpty ? track.title : "Track \(track.number)")
+                            .font(.body)
+                            .foregroundStyle(track.isPlayable ? Color.white : tertiaryText)
+                            .lineLimit(1)
+                        // アルバムのアーティストと違う曲（客演など）だけ、曲のアーティストを出す
+                        if track.isPlayable, track.artist != album.artist {
+                            NowPlayingText.subtitle(track.artist, isCurrent: isCurrent,
+                                                    isPlaying: nowPlaying?.isPlaying == true, color: accent ?? .white)
+                                .font(.footnote).foregroundStyle(secondaryText).lineLimit(1)
+                        }
+                    }
+                    .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+                    // 「…」の分を空ける
+                    Spacer(minLength: 48)
                 }
+                .frame(minHeight: 50)
+                .contentShape(Rectangle())
             }
-            .frame(width: 24, alignment: .center)
-            // お気に入りの曲は、番号の左に星（ミュージックアプリと同じ）
-            .overlay(alignment: .leading) {
-                if trackActions.isFavorite(track.id) {
-                    Image(systemName: "star.fill")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(tertiaryText)
-                        .offset(x: -12)
-                        .accessibilityLabel("お気に入り")
-                }
-            }
-            .padding(.trailing, 10)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(track.title)
-                    .font(.body)
-                    .lineLimit(1)
-                // アルバムのアーティストと違う曲（客演など）だけ、曲のアーティストを出す
-                if track.artist != album.artist {
-                    Text(track.artist).font(.footnote).foregroundStyle(secondaryText).lineLimit(1)
-                }
-            }
-            .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
-            Spacer(minLength: 8)
+            .buttonStyle(TrackRowButtonStyle(leading: 14, trailing: 10))
+            .disabled(!track.isPlayable)
+            // 長押しでも、「…」と同じリスト
+            .contextMenu { trackMenuItems(track, in: album) }
+            .accessibilityHint(track.isPlayable ? "アルバムのこの曲から再生" : "まだ発売されていない曲")
             Menu {
                 // ミュージックアプリと同じ中身（追加・お気に入り・共有・プレイリストに追加・次に再生など）。
                 // その下に、この曲から再生・アーティストを見る・ミュージックで開く
-                TrackMenuItems(trackID: track.id, shareURL: MusicLinks.albumURL(albumID: album.id, trackID: track.id),
-                               actions: trackActions) {
-                    Button { play(track, in: album) } label: { Label("この曲から再生", systemImage: "play") }
-                        .disabled(!canControl)
-                    ForEach(track.artists) { artist in
-                        Button { next = .artist(artist) } label: {
-                            Label(track.artists.count > 1 ? "\(artist.name)を見る" : "アーティストを見る",
-                                  systemImage: "music.microphone")
-                        }
-                    }
-                    if let url = MusicLinks.albumURL(albumID: album.id, trackID: track.id) {
-                        Button { openURL(url) } label: { Label(MusicLinks.openLabel(album.id), systemImage: "arrow.up.right") }
-                    }
-                }
+                trackMenuItems(track, in: album)
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.subheadline.weight(.bold))
@@ -392,11 +432,6 @@ struct AlbumPage: View {
             .accessibilityLabel("その他")
         }
         .foregroundStyle(.white)
-        .frame(minHeight: 50)
-        .contentShape(Rectangle())
-        .onTapGesture { if canControl { play(track, in: album) } }
-        .accessibilityAddTraits(.isButton)
-        .accessibilityHint("アルバムのこの曲から再生")
         .listRowInsets(EdgeInsets(top: 0, leading: 14, bottom: 0, trailing: 10))
     }
 
@@ -424,12 +459,14 @@ struct AlbumPage: View {
             Button {
                 if let url = MusicLinks.albumURL(albumID: album.id, trackID: highlightTrackID) { openURL(url) }
             } label: {
+                // Apple Music の新しいロゴ（りんごと「music」。アーティストのページの下と同じ）
                 HStack(spacing: 6) {
-                    AppleMusicMark(size: 21)
-                    Text(MusicLinks.openLabel(album.id))
+                    AppleMusicWordmark(size: 15)
+                    Image(systemName: "arrow.up.right").font(.caption.weight(.bold))
                 }
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(MusicLinks.openLabel(album.id))
             .padding(.top, 14)
         }
         .font(.subheadline)
@@ -476,7 +513,7 @@ struct AlbumPage: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 12) {
                     ForEach(items) { item in
-                        Button {
+                        MusicZoomButton(key: "\(title)-\(item.id)") {
                             next = item.kind == .playlist ? .playlist(item.id) : .album(item.id)
                         } label: {
                             MusicCard(item: item, size: 150)
@@ -639,8 +676,9 @@ enum AlbumTint {
 
     /// 背景の色（暗くしたもの）と、再生中の印に使う明るい色（Dynamic Island の再生中の表示と同じく、ジャケットの色）
     static func colors(for url: URL) async -> (background: Color, accent: Color)? {
-        guard let (data, _) = try? await URLSession.shared.data(from: url),
-              let image = CIImage(data: data) else { return nil }
+        guard let thumbnail = await ArtworkCache.shared.image(url, pixels: 64),
+              let cgImage = thumbnail.cgImage else { return nil }
+        let image = CIImage(cgImage: cgImage)
         return await Task.detached(priority: .utility) { average(of: image) }.value
     }
 
@@ -657,6 +695,14 @@ enum AlbumTint {
         var hue: CGFloat = 0, saturation: CGFloat = 0, brightness: CGFloat = 0, alpha: CGFloat = 0
         UIColor(red: red, green: green, blue: blue, alpha: 1).getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
         return Color(hue: hue, saturation: min(saturation * 1.5, 1), brightness: min(max(brightness * 0.68, 0.12), 0.32))
+    }
+
+    /// アーティストのページの背景の色。写真の背景の色から作る。アルバムの画面より明るく、色味も強い
+    /// （ミュージックアプリのアーティストの画面に合わせる）
+    static func artistBackground(red: Double, green: Double, blue: Double) -> Color {
+        var hue: CGFloat = 0, saturation: CGFloat = 0, brightness: CGFloat = 0, alpha: CGFloat = 0
+        UIColor(red: red, green: green, blue: blue, alpha: 1).getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
+        return Color(hue: hue, saturation: min(saturation * 1.4, 0.85), brightness: min(max(brightness * 0.8, 0.16), 0.4))
     }
 
     /// 同じ色味で暗くした色

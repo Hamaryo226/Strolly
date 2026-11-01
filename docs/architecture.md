@@ -23,7 +23,7 @@ SoundWalk/
   Views/                       MapScreen（メイン）・PlayDetailSheet（シークバー連動）・HistoryView（判定結果一覧・設定）
   Records/                     記録の一覧・ルートの再生・週の振り返り・場所の思い出・ウィジェットへの受け渡し・Siri と Spotlight
   SharePlay/                   SharePlay で一緒に聴く
-  Lyrics/                      歌詞（Apple Music の TTML・LRCLIB）と、その表示
+  Lyrics/                      歌詞（Apple Music の TTML）と、その表示
   Debug/                       開発者向けのページ・移動ログ・電池の記録（MetricKit）
 Shared/                        アプリとウィジェットで共通（受け渡すデータ・再生のボタン）
 Widgets/                       ホーム画面・ロック画面のウィジェット（FootnoteWidgets）

@@ -71,5 +71,5 @@
 ## Siri・Spotlight（`SongSearch.swift`）
 
 - **Spotlight**: 記録した新しい500曲を、曲名・アーティスト・聴いた日時・場所の名前で探せるようにする（`PlayedSongEntity` を `IndexedEntity` にして `CSSearchableIndex.indexAppEntities`。iOS 18 から）。起動したときと、曲を記録し終えたときに載せ直す。選ぶと、その日の地図を開く（`OpenPlayedSongIntent`）
-- **Siri・ショートカット**: 「Footnote で昨日聴いた曲」「Footnote の今日の曲」で、その日に記録した曲を答える（`SongsHeardIntent`。5曲まで読み上げ、曲の一覧も返す）
+- **Siri・ショートカット**: 「Strolly で昨日聴いた曲」「Strolly の今日の曲」で、その日に記録した曲を答える（`SongsHeardIntent`。5曲まで読み上げ、曲の一覧も返す）
 - **場所の名前**: ルートの真ん中の地点を約1kmの升目ごとに地図で調べて、端末に覚える（`PlaceNames`。Application Support の PlaceNames.json。地図の問い合わせは数に限りがあるので、載せ直すたびに20か所まで）
