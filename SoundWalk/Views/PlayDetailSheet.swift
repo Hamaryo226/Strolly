@@ -59,11 +59,11 @@ struct PlayDetailSheet: View {
 
     private var header: some View {
         HStack(spacing: 12) {
-            AsyncImage(url: overlay.artworkURL) { image in
-                image.resizable().scaledToFill()
-            } placeholder: {
-                overlay.color.opacity(0.25)
-                    .overlay(Image(systemName: "music.note").foregroundStyle(overlay.color))
+            SizedArtworkImage(url: overlay.artworkURL) { phase in
+                if let image = phase.image { image.resizable().scaledToFill() } else {
+                    overlay.color.opacity(0.25)
+                        .overlay(Image(systemName: "music.note").foregroundStyle(overlay.color))
+                }
             }
             .frame(width: 52, height: 52)
             .clipShape(RoundedRectangle(cornerRadius: ArtworkStyle.cornerRadius))

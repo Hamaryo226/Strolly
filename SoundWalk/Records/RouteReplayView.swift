@@ -9,7 +9,7 @@ struct RouteReplayView: View {
     let items: [ReplayItem]
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.reducesMotion) private var reduceMotion
     @State private var timeline: ReplayTimeline
     @State private var progress: Double = 0
     @State private var isPlaying = false

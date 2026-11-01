@@ -49,7 +49,7 @@ targets:
       path: SoundWalk/Info.plist
       properties:
         # 画面に出るアプリの名前（ターゲット・バンドル ID は SoundWalk のまま）
-        CFBundleDisplayName: Footnote
+        CFBundleDisplayName: Strolly
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         # 暗号は HTTPS だけ（輸出規制の対象外）。TestFlight に上げるたびに聞かれないようにする
@@ -99,7 +99,7 @@ targets:
     info:
       path: Widgets/Info.plist
       properties:
-        CFBundleDisplayName: Footnote
+        CFBundleDisplayName: Strolly
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:

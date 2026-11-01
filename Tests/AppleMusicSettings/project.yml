@@ -1,0 +1,47 @@
+name: AppleMusicSettingsRegression
+options:
+  bundleIdPrefix: local.soundwalk.auth-tests
+  deploymentTarget:
+    iOS: '18.0'
+packages:
+  SoundWalkCore:
+    path: ../../Packages/SoundWalkCore
+settings:
+  base:
+    SWIFT_VERSION: '5.0'
+    GENERATE_INFOPLIST_FILE: YES
+    CODE_SIGN_IDENTITY: '-'
+targets:
+  AppleMusicSettingsRegression:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - ../../SoundWalk/AppleMusic/AppleMusicConnectionSettingsView.swift
+      - ../../SoundWalk/AppleMusic/AppleMusicWebClient.swift
+      - ../../SoundWalk/AppleMusic/AppleMusicWebSettings.swift
+    dependencies:
+      - package: SoundWalkCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.soundwalk.auth-tests.fixture
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+  SettingsUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: AppleMusicSettingsRegression
+  SettingsUnitTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - UnitTests
+      - ../../SoundWalk/AppleMusic/AppleMusicWebSettings.swift
+schemes:
+  AppleMusicSettingsRegression:
+    build:
+      targets:
+        AppleMusicSettingsRegression: all
+    test:
+      targets: [SettingsUnitTests, SettingsUITests]

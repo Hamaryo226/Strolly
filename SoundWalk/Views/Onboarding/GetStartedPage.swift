@@ -82,7 +82,7 @@ struct GetStartedPage: View {
         case .authorized:
             "接続しました。再生中の曲と再生位置、ジャケットなどの曲の情報を読み取ります。"
         case .denied, .restricted:
-            "アクセスが許可されていません。設定アプリの「Footnote」で「メディアとApple Music」をオンにしてください。"
+            "アクセスが許可されていません。設定アプリの「Strolly」で「メディアとApple Music」をオンにしてください。"
         default:
             "再生中の曲と再生位置、ジャケットなどの曲の情報を読み取ります。アプリの中で曲を再生するには、Apple Musicのメンバーシップが必要です。"
         }
@@ -172,7 +172,7 @@ struct GetStartedPage: View {
         case .authorized:
             "iPhoneが記録している歩数と動きから、通った道や止まっていた時間を補います。"
         case .denied:
-            "許可されていません。なくても記録できます。あとで設定アプリの「Footnote」から許可できます。"
+            "許可されていません。なくても記録できます。あとで設定アプリの「Strolly」から許可できます。"
         case .restricted:
             "制限で、このiPhoneでは使えません。位置情報だけで記録します。"
         default:

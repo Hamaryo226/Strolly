@@ -1,6 +1,6 @@
-# SoundWalk（Footnote）
+# SoundWalk（Strolly）
 
-歩きながら聴いた曲が、地図上のどこで再生されていたかを記録する iOS アプリ（iOS 17+ / SwiftUI / SwiftData / MapKit / MusicKit）。画面に出る名前は Footnote。
+歩きながら聴いた曲が、地図上のどこで再生されていたかを記録する iOS アプリ（iOS 17+ / SwiftUI / SwiftData / MapKit / MusicKit）。画面に出る名前は Strolly（2026-11-01 に Footnote から変更）。コードの型名（`FootnoteLogo` など）・ウィジェットの種類の ID・バックアップの拡張子 `.footnote`・バンドル ID は、前の名前のまま（入れ直したウィジェットや前のバックアップが使えなくならないように）。
 
 **記録ルール**: 0秒から最後まで、スキップや大きなシークなしで聴き切った曲だけを記録する。一時停止と5秒以内の小さなシークはよい。クロスフェードによる早めの曲送りは完走扱い、1曲リピートは完走ごとに別の再生として記録する。対象はアプリの中のプレイヤー（Apple Music）で鳴らした曲。
 
@@ -49,4 +49,6 @@ swift test
 | [docs/apple-music.md](docs/apple-music.md) | 再生・カタログ・歌詞・ミュージックのページ・Apple Music だけの機能 |
 | [docs/screens.md](docs/screens.md) | 設定・地図・1行の歌詞の画面 |
 | [docs/records.md](docs/records.md) | 記録の一覧・ルートの再生・振り返り・場所の思い出・ウィジェット・Siri と Spotlight |
+| [docs/app-icon-design.md](docs/app-icon-design.md) | アプリのアイコンの考え方（キャラクターのアイコンの3つのコツ） |
+| [docs/top-edge-blur.md](docs/top-edge-blur.md) | 上端のぼかし（iOS 27 の作り方の種類と、このアプリの決まり：`.soft` に統一） |
 | [docs/development.md](docs/development.md) | デモモード・シミュレータでの確かめ方・テストと CI |

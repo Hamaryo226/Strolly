@@ -8,6 +8,21 @@ import Foundation
 ///   合わない文字は前後の時刻から補う
 /// - 行ごとの時刻しかない歌詞は、行の始まりから終わりまでを、文字の読みの長さに合わせて割り振る
 public enum LyricTiming {
+    /// 行の時刻や推定した文字の時刻ではなく、取得元に実際の単語時刻があるか。
+    public static func hasTimedWords(_ words: [Word]) -> Bool {
+        words.contains { $0.startMs >= 0 && $0.endMs >= $0.startMs
+            && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    /// 歌詞を遅らせる、音の出口の遅れ（ミリ秒）。
+    /// Bluetooth では0。ミュージックの再生位置は、Bluetooth の遅れをすでに見込んだ値になっていて、
+    /// さらに差し引くと塗りが歌より遅れる（実機で、Bluetooth のときだけ塗りが遅れた）。
+    /// ほかの出力は、OS が報告した遅れを 300ms まで差し引く。非数・負数は0
+    public static func outputDelayMs(reportedSeconds: Double, isBluetooth: Bool) -> Int {
+        guard !isBluetooth, reportedSeconds.isFinite, reportedSeconds > 0 else { return 0 }
+        return Int((min(reportedSeconds, 0.3) * 1000).rounded())
+    }
+
     /// 1文字の塗りの時刻（ミリ秒）。空白や記号は start == end（一瞬で塗る）
     public struct Span: Equatable, Sendable, Codable {
         public var start: Double
@@ -220,7 +235,7 @@ public enum LyricTiming {
     // MARK: - 後ろで重ねて歌う声（括弧の中）
 
     /// 行の中の括弧（「( )」「（ ）」）の中を、後ろで重ねて歌う声として本文から分ける
-    /// （LRCLIB などの歌詞は、ミュージックアプリが本文の下に小さく出す声を「本文 (声)」と括弧で書く）。
+    /// （本文に「本文 (声)」と書かれている場合も扱う）。
     /// 単語の時刻があれば、単語も本文と声に分ける（括弧をまたぐ単語は、同じ時刻で両方に分ける）。
     /// 括弧がない・行全体が括弧の中（声だけの行は、そのまま本文として出す）なら nil
     public static func splitBackground(text: String, words: [Word])

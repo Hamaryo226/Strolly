@@ -29,6 +29,8 @@ final class LocationRecorder: NSObject {
 
     /// 眠っている間に大きく移動して起こされたとき（idle 中の位置の通知）
     var onWake: (() -> Void)?
+    /// 静止判定で省く前の位置（自宅の出入りを見逃さないため）
+    var onFix: ((CLLocation) -> Void)?
 
     /// この精度より悪いサンプルは捨てる（m）
     var maximumAccuracy: CLLocationAccuracy = 50
@@ -303,6 +305,7 @@ extension LocationRecorder: CLLocationManagerDelegate {
         MainActor.assumeIsolated {
             if !isActive { onWake?() }
             for location in locations where location.horizontalAccuracy >= 0 {
+                onFix?(location)
                 if isActive, isRecording {
                     guard observeMovement(location) else { continue }
                 } else if location.horizontalAccuracy > maximumAccuracy {

@@ -158,6 +158,8 @@ struct MapLyricsPill: View {
     @Environment(AppModel.self) private var model
     @AppStorage(LyricsSettings.key) private var showsLyrics = true
     @AppStorage(LyricsSettings.onMapKey) private var showsOnMap = true
+    @AppStorage(AppleMusicWebSettings.lyricsKey) private var retrievesLyrics = true
+    @AppStorage(AppleMusicWebSettings.revisionKey) private var lyricsRevision = 0
     @State private var lyrics: [LyricLine]?
     @State private var lyricsTrackID: String?
     /// 前奏・間奏の間か。地図では「…」を出さず、ガラスごと引っ込める（地図の上に中身のない飾りを残さない）
@@ -168,19 +170,16 @@ struct MapLyricsPill: View {
     var body: some View {
         let now = coordinator.nowPlaying
         // 曲が変わったら、新しい曲の歌詞が来るまで前の曲の歌詞は出さない
-        let visible = showsLyrics && showsOnMap && now?.isPlaying == true && lyricsTrackID == now?.track.id && !isInterlude
+        let visible = showsLyrics && showsOnMap && retrievesLyrics && now?.isPlaying == true && lyricsTrackID == now?.track.id && !isInterlude
         ZStack {
             if visible, let now, let lyrics {
                 LyricsLine(lines: lyrics, isPlaying: now.isPlaying,
                            positionMs: { positionMs(duration: max(now.track.durationMs, 1)) },
                            font: .system(.subheadline, design: .default).weight(.bold),
-                           backgroundFont: .system(.caption, design: .default).weight(.bold), lineLimit: nil)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    // 文字はガラスの形の内側だけに描く（長い行から短い行へ変わる間、消えかけの長い行がはみ出さない）
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .background { Color.clear.glassCard(cornerRadius: 16, tint: .black) }
-                    .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                           backgroundFont: .system(.caption, design: .default).weight(.bold), lineLimit: nil,
+                           // 後ろで重ねて歌う声は、本文のガラスの下に別の小さなガラスで出す
+                           chrome: LyricChrome(horizontal: 14, vertical: 7, cornerRadius: 16))
+                    .contentShape(Rectangle())
                     .onTapGesture(perform: onTap)
                     .accessibilityAddTraits(.isButton)
                     .accessibilityHint("プレイヤーを開く")
@@ -193,7 +192,7 @@ struct MapLyricsPill: View {
         .fixedSize(horizontal: false, vertical: true)
         .animation(.spring(duration: 0.45, bounce: 0), value: visible)
         .animation(.spring(duration: 0.45, bounce: 0), value: now?.track.id)
-        .task(id: showsLyrics && showsOnMap ? now?.track.id : nil) { await load() }
+        .task(id: "\(showsLyrics && showsOnMap && retrievesLyrics ? now?.track.id ?? "" : ""):lyrics:\(lyricsRevision)") { await load() }
         // 前奏・間奏に入ったか・抜けたかを見張る（行の切り替えと同じ決め方）
         .task(id: lyricsTrackID) {
             var current: LyricLine?
@@ -210,11 +209,14 @@ struct MapLyricsPill: View {
     }
 
     private func load() async {
-        guard showsLyrics, showsOnMap, let track = coordinator.nowPlaying?.track else {
+        guard showsLyrics, showsOnMap, retrievesLyrics, let track = coordinator.nowPlaying?.track else {
             lyrics = nil
             lyricsTrackID = nil
             return
         }
+        lyrics = nil
+        lyricsTrackID = nil
+        isInterlude = true
         #if DEBUG
         if model.isDemoPlayback {
             lyrics = DemoLyrics.lines

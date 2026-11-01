@@ -166,7 +166,7 @@ struct DayRecordView: View {
                 HStack {
                     stat("\(plays.count)", "曲")
                     Divider()
-                    stat(TimeText.distance(plays.compactMap(\.distanceMeters).reduce(0, +)), "歩いた距離")
+                    stat(TimeText.distance(plays.compactMap(\.distanceMeters).reduce(0, +)), "移動した距離")
                     Divider()
                     stat(timeSpan, "時間")
                 }
@@ -188,6 +188,11 @@ struct DayRecordView: View {
                     asksPlaylistName = true
                 }
                 .disabled(isCreatingPlaylist || !plays.contains { MusicLinks.isCatalogID($0.trackID) })
+                // 地図に曲ごとの色の線とジャケットを載せた1枚の画像（確かめる画面を出してから送る）
+                actionButton("画像で共有", symbol: "photo.on.rectangle.angled") {
+                    WalkShareView.present(WalkShareData(day: day, plays: plays, routes: routes ?? [], timeSpan: timeSpan == "—" ? nil : timeSpan))
+                }
+                .disabled(plays.isEmpty || routes == nil)
                 if let gpxURL {
                     ShareLink(item: gpxURL) {
                         Label("GPX で書き出す", systemImage: "square.and.arrow.up")
@@ -201,7 +206,13 @@ struct DayRecordView: View {
                         Artwork(url: play.artworkURL, size: 40, cornerRadius: 5)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(play.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                            Text(play.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            // 今鳴っている曲なら「再生中」も
+                            let now = model.coordinator.nowPlaying
+                            NowPlayingText.subtitle(play.artist,
+                                                    isCurrent: now?.isSameSong(id: play.trackID, title: play.title,
+                                                                               artist: play.artist) == true,
+                                                    isPlaying: now?.isPlaying == true, color: .pink)
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                         Spacer()
                         VStack(alignment: .trailing, spacing: 2) {
@@ -359,7 +370,7 @@ struct DayRecordView: View {
             defer { isCreatingPlaylist = false }
             do {
                 createdPlaylistURL = try await AppleMusicCatalog.shared.createPlaylist(
-                    name: name, description: "Footnote で記録した、\(RecordDay.title(day))に歩きながら聴いた曲",
+                    name: name, description: "Strolly で記録した、\(RecordDay.title(day))に歩きながら聴いた曲",
                     songIDs: plays.map(\.trackID))
                 message = "「\(name)」を保存しました"
             } catch {
@@ -395,9 +406,9 @@ struct DayRecordView: View {
                 tracks.append(GPXWriter.Track(name: source.name, route: route))
             }
             guard !tracks.isEmpty else { return (routes, nil) }
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent("Footnote-\(stamp).gpx")
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("Strolly-\(stamp).gpx")
             do {
-                try GPXWriter.gpx(name: "Footnote \(stamp)", tracks: tracks).write(to: url, atomically: true, encoding: .utf8)
+                try GPXWriter.gpx(name: "Strolly \(stamp)", tracks: tracks).write(to: url, atomically: true, encoding: .utf8)
                 return (routes, url)
             } catch {
                 return (routes, nil)

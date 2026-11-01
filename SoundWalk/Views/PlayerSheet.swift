@@ -11,6 +11,7 @@ import SwiftUI
 /// - 下の列: 歌詞、AirPlay（下に再生している機器の名前）、次に再生。歌詞・次に再生を開くとジャケットが上に縮んで一覧が出る
 ///
 /// - 時刻付きの歌詞が見つかった曲は、ジャケットの下の方に、今歌っている1行を暗いガラスに載せて出す（`LyricsLine`）
+///   曲が変わったときは、ジャケットのガラスが広がりきる頃に、その1行がガラスごと下から浮かび上がる（`LyricEntrance`）
 /// - 画面いっぱいに出し、下に引くと閉じる（引いている間は画面の角が丸くなって一緒に下がる）
 ///
 /// 再生位置のバーは表示だけで動かせない（大きくシークした曲は記録しないルールなので、うっかり動かさないように）。
@@ -20,14 +21,18 @@ struct PlayerSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.reducesMotion) private var reduceMotion
     /// 閉じる。環境の dismiss ではなく、出している側のフラグを戻して閉じる（「…」のメニューや
     /// キュー・歌詞の切り替えの最中に dismiss を呼ぶと、メニューのほうだけが閉じて、プレイヤーが
     /// 見えないまま残ることがある。出している側から閉じれば、上に重なったメニューもまとめて閉じる）
     var onClose: () -> Void = {}
+    /// 下に引いて閉じる動きをシステムが付けるか（バーから広げて出したとき。自分の引いて閉じる動きは付けない）
+    var systemDismiss = false
     /// 曲名・アーティスト名をタップしたとき（プレイヤーを閉じて、アルバム・アーティストのページへ移る）
     var onShow: (MusicRoute) -> Void = { _ in }
 
+    @State private var presentation = PlayerPresentation()
+    @Environment(\.displayScale) private var displayScale
     @State private var canControl = true
     @State private var isBusy = false
     /// 操作のボタンを押した回数（押したときの手応えに使う）
@@ -46,14 +51,32 @@ struct PlayerSheet: View {
     /// 今の曲のアーティストのページ（「…」メニューに出す。曲が変わったら取り直す）
     /// 曲のアーティスト（名前と ID。共演なら複数）
     @State private var artists: [ArtistRef] = []
+    /// 「…」のメニューの追加・お気に入り（今の曲がお気に入りかは、曲が変わったら読み直す）
+    @State private var trackActions = TrackActions()
     /// 今鳴らしている機器の名前（AirPlay のアイコンの下に出す）
     @State private var deviceName: String?
     /// 下に引いて閉じるときの引いた量
     @State private var dragOffset: CGFloat = 0
+    /// 下に引いて閉じる操作を、今の引き方で受けるか（引き始めに決める。描き直しは要らないので参照で持つ）
+    @State private var dismissGate = DismissGate()
+    /// 一覧を開いている間に、引いて閉じられる上の範囲（曲名のあたりまで）
+    private static let panelDismissZone: CGFloat = 110
+    /// シークバーを指で動かしている間の位置（ミリ秒）。離したあとも、再生位置が追いつくまで少し残す
+    @State private var scrubMs: Int?
+    /// シークバーに指を置いたときの位置（そこから指の動いた分だけ進める・戻す）
+    @State private var scrubStartMs: Int?
     /// 横向きでジャケットをタップしたときの没入表示（真ん中に高さいっぱいのジャケット、左右は反転の補い）
     @State private var landscapeImmersive = false
+    /// 縦長の画面の中身の幅の上限（これより広い画面では、真ん中に寄せる）
+    private static let maxColumnWidth: CGFloat = 560
 
     private var coordinator: RecordingCoordinator { model.coordinator }
+    /// ジャケット以外（曲名・操作・反射・歌詞）を出すか。バーから広がって開くときは、システムが画面ごと
+    /// 広げ・縮めるので、広がり始めから出し、閉じ終わるまで残す（ミュージックアプリと同じ）。
+    /// 下から出すとき（視差効果を減らす）は、出しきってから出し、閉じ始めたら消す
+    private var showsChrome: Bool { systemDismiss || presentation.isVisible }
+    /// 反射・音量・AirPlay など、作るのに手間のかかる部品を作るか
+    private var buildsChrome: Bool { systemDismiss || presentation.hasAppeared }
     #if DEBUG
     @State private var appearanceNow: NowPlaying?
     @State private var appearanceSnapshot: PlaybackSnapshot?
@@ -64,17 +87,29 @@ struct PlayerSheet: View {
         #endif
         return coordinator.nowPlaying
     }
-    /// 今の曲のテンポ（背景を拍に合わせて動かす）
-    @State private var tempo: SongTempo?
-    @AppStorage(ResearchMusicSettings.motionKey) private var usesResearchMotion = false
-    @AppStorage(ResearchMusicSettings.lyricsKey) private var usesResearchLyrics = false
-    @AppStorage(ResearchMusicSettings.revisionKey) private var researchRevision = 0
-    @State private var motionArtwork: (trackID: String, url: URL)?
+    @AppStorage(AppleMusicWebSettings.motionKey) private var usesMotionArtwork = true
+    @AppStorage(AppleMusicWebSettings.lyricsKey) private var usesAppleMusicLyrics = true
+    @AppStorage(AppleMusicWebSettings.revisionKey) private var musicSettingsRevision = 0
+    @State private var motionArtwork: (trackID: String, url: URL, revision: Int)?
     @State private var artworkPlayback = PlayerArtworkPlayback()
-    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    /// ジャケットが別の曲のものに切り替わったこと（ガラスの動き `ArtworkGlassTransition` で前のジャケットから入れ替える）
+    @State private var artworkChanges = ArtworkChangeTracker()
+    /// ガラスの動きを終えた変化の時刻（動画のジャケットは、そのあとで再生を始める）
+    @State private var glassFinishedAt: Date?
+    /// 画面に出しているジャケット。次の曲のジャケットが読み終わるまで（最大 `artworkWait` 秒）は前の曲のまま待ち、
+    /// 読み終わってからガラスの動き・歌詞の登場を始める（空の枠へガラスで入れ替えないように）
+    @State private var shownArtwork: ShownArtwork?
+    /// ジャケットを描いている大きさ（待つときに、同じ大きさの画像を読む。描き直しは起こさない）
+    @State private var artworkPixels = ArtworkPixelsBox()
+    static let artworkWait: Double = 3
 
     private var artworkVideoURL: URL? {
-        guard ResearchMusicSettings.motionEnabled, motionArtwork?.trackID == now?.track.id else { return nil }
+        guard presentation.hasAppeared, AppleMusicWebSettings.motionEnabled,
+              motionArtwork?.trackID == now?.track.id, motionArtwork?.revision == musicSettingsRevision else { return nil }
+        // 曲が変わったときのガラスの動きの間は、動画を始めない（上に重なって、ガラスが途中で消えてしまう）。
+        // 動き終えてから読み込み、最初のコマから再生する
+        if let now, isWaitingForArtwork(now)
+            || artworkChanges.isTransitioning(identity: shown(now).identity, finished: glassFinishedAt) { return nil }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--player-artwork-static") { return nil }
         #endif
@@ -83,8 +118,8 @@ struct PlayerSheet: View {
 
     private var artworkPlaybackKey: ArtworkPlaybackKey {
         ArtworkPlaybackKey(trackID: now?.track.id ?? "", url: artworkVideoURL,
-                           playing: now.map(shownPlaying) ?? false,
-                           active: scenePhase == .active && !reduceMotion && !lowPower)
+                           playing: presentation.isVisible && (now.map(shownPlaying) ?? false),
+                           active: scenePhase == .active && !reduceMotion)
     }
 
     /// 切り替えた直後の描画にも、前の曲・前の設定のフレームを持ち越さない。
@@ -103,9 +138,8 @@ struct PlayerSheet: View {
             // 横向きでは左右にも安全領域がある。その裏まで広げる
             let fullWidth = geo.size.width + geo.safeAreaInsets.leading + geo.safeAreaInsets.trailing
             ZStack(alignment: .top) {
-                ArtworkBackdrop(url: now?.track.artworkURL, playback: currentArtworkPlayback, tempo: tempo,
-                                isPlaying: (now.map(shownPlaying) ?? false) && scenePhase == .active && !lowPower,
-                                positionMs: { currentMs(at: Date(), duration: max(now?.track.durationMs ?? 1, 1)) })
+                ArtworkBackdrop(url: now.map { shown($0).url } ?? nil, playback: currentArtworkPlayback,
+                                isPlaying: presentation.isVisible && (now.map(shownPlaying) ?? false) && scenePhase == .active)
                 // 横向き（横に長い）なら、ミュージックアプリの横向きと同じく、左にジャケット・右に操作を並べる
                 if geo.size.width > geo.size.height, let now {
                     ZStack {
@@ -121,7 +155,10 @@ struct PlayerSheet: View {
                     .animation(.spring(duration: 0.5, bounce: 0.1), value: landscapeImmersive)
                     .transition(.opacity)
                 } else {
-                    content(width: geo.size.width, height: fullHeight - safeBottom - 8, safeTop: safeTop)
+                    // 広い縦長の画面（iPhone Duo の内側など）では、操作が横に伸びすぎないよう、真ん中の列に収める
+                    content(width: min(geo.size.width, Self.maxColumnWidth), height: fullHeight - safeBottom - 8,
+                            safeTop: safeTop)
+                        .frame(width: fullWidth)
                 }
             }
             .frame(width: fullWidth, height: fullHeight)
@@ -134,7 +171,9 @@ struct PlayerSheet: View {
             .offset(y: dragOffset)
             .ignoresSafeArea()
         }
-        .gesture(dismissDrag)
+        .background { PlayerPresentationReader(presentation: presentation).allowsHitTesting(false) }
+        // システムの引いて閉じる動きがあるときも、受け損ねたとき（開ききった直後など）の控えとして付ける
+        .simultaneousGesture(dismissDrag)
 
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
@@ -144,7 +183,7 @@ struct PlayerSheet: View {
         .animation(.snappy(duration: 0.35), value: isLoadingLyrics)
         .animation(.snappy(duration: 0.3), value: now?.track.id)
         .animation(.snappy(duration: 0.3), value: canControl)
-        .task { await refreshPermissions() }
+        .task(id: presentation.isVisible) { if presentation.isVisible { await refreshPermissions() } }
         #if DEBUG
         .task {
             guard DemoSettings.isPlayerAppearanceDemo else { return }
@@ -173,35 +212,41 @@ struct PlayerSheet: View {
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: orientation))
         }
         #endif
+        // 次の曲のジャケットを読み終えてから、出すジャケットを切り替える（`shownArtwork`）
+        .task(id: now.map(artworkIdentity)) { await followArtwork(now) }
+        // ジャケットが見えていない（一覧を開いているなど）ときも、ガラスの動きの長さが過ぎたら動画を始める
+        .task(id: artworkChanges.lastChange) {
+            guard let at = artworkChanges.lastChange else { return }
+            try? await Task.sleep(for: .seconds(max(0, 4 - Date().timeIntervalSince(at))))
+            if !Task.isCancelled, glassFinishedAt != at { glassFinishedAt = at }
+        }
         .task(id: artworkPlaybackKey) {
             let key = artworkPlaybackKey
             artworkPlayback.configure(trackID: key.trackID, videoURL: key.active ? key.url : nil, isPlaying: key.playing)
         }
         .onDisappear { artworkPlayback.stop() }
-        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
-            lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-        }
         // 許可の確認が終わったあと・曲が変わったときに、キューを取り直す
-        .task(id: RefreshKey(trackID: now?.track.id, canControl: canControl)) {
+        .task(id: "\(now?.track.id ?? ""):\(canControl):\(presentation.isVisible)") {
+            guard presentation.isVisible else { return }
             await refreshQueue()
         }
-        .task(id: "\(now?.track.id ?? ""):lyrics:\(usesResearchLyrics):\(researchRevision)") { await refreshLyrics() }
-        .task(id: "\(now?.track.id ?? ""):motion:\(usesResearchMotion):\(researchRevision)") {
+        // 歌詞は開き始めから探す（覚えている曲なら、広がる間から今の1行を出す）
+        .task(id: "\(now?.track.id ?? ""):lyrics:\(usesAppleMusicLyrics):\(musicSettingsRevision):\(presentation.isClosing)") {
+            guard !presentation.isClosing else { return }
+            await refreshLyrics()
+        }
+        .task(id: "\(now?.track.id ?? ""):motion:\(usesMotionArtwork):\(musicSettingsRevision):\(presentation.isVisible)") {
+            guard presentation.isVisible else { return }
+            if let motionArtwork, motionArtwork.trackID == now?.track.id,
+               motionArtwork.revision == musicSettingsRevision, usesMotionArtwork { return }
             motionArtwork = nil
-            #if DEBUG
-            guard usesResearchMotion, let id = now?.track.id else { return }
-            let video = await ResearchMusicClient.shared.motionArtwork(trackID: id)
+            guard usesMotionArtwork, let id = now?.track.id else { return }
+            let video = await AppleMusicWebClient.shared.motionArtwork(trackID: id)
             guard !Task.isCancelled, id == now?.track.id else { return }
-            if let video { motionArtwork = (id, video) }
-            #endif
+            if let video { motionArtwork = (id, video, musicSettingsRevision) }
         }
-        .task(id: now?.track.id) {
-            tempo = nil
-            guard let track = now?.track else { return }
-            let found = await SongTempoStore.shared.tempo(for: track)
-            if !Task.isCancelled, track.id == now?.track.id { tempo = found }
-        }
-        .task(id: now?.track.id) {
+        .task(id: "\(now?.track.id ?? ""):\(presentation.isVisible)") {
+            guard presentation.isVisible else { return }
             artists = []
             guard let id = now?.track.id else { return }
             // アルバムのページも先に読んでおく（曲名・アーティスト名のメニューから移ったとき、すぐ出せるように）
@@ -211,8 +256,14 @@ struct PlayerSheet: View {
             artists = links
             AppleMusicCatalog.shared.prefetchArtists(links.map(\.id))
         }
+        .task(id: "\(now?.track.id ?? ""):\(presentation.isVisible)") {
+            guard presentation.isVisible else { return }
+            guard let id = now?.track.id, MusicLinks.isCatalogID(id) else { return }
+            await trackActions.load(trackIDs: [id])
+        }
         // 開いている間は、鳴らしている機器を時々取り直す（曲が変わったときもすぐ取り直す）
-        .task(id: now?.track.id) {
+        .task(id: "\(now?.track.id ?? ""):\(presentation.isVisible)") {
+            guard presentation.isVisible else { return }
             while !Task.isCancelled {
                 await refreshDevice()
                 try? await Task.sleep(for: .seconds(15))
@@ -241,6 +292,8 @@ struct PlayerSheet: View {
             ZStack(alignment: .top) {
                 // 大きいときの反転の補い・ぼかし・歌詞（ジャケットの後ろと上に重ねる。動かさずにフェード）
                 heroDecoration(now, side: heroSide)
+                    .opacity(showsChrome ? 1 : 0)
+                    .animation(.easeOut(duration: 0.16), value: showsChrome)
                     .padding(.top, top + 15)
                     .opacity(showsPanel ? 0 : 1)
                     // 開くときはジャケットが動き出す前にすぐ消し、閉じるときはジャケットが戻ってから出す
@@ -254,8 +307,8 @@ struct PlayerSheet: View {
                         compactHeader(now, artworkSide: compactSide)
                             .padding(.top, 18)
                             .padding(.horizontal, 28)
-                            .transition(.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.22).delay(0.22)),
-                                                    removal: .opacity.animation(.easeIn(duration: 0.1))))
+                            .transition(.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.16).delay(0.12)),
+                                                    removal: .opacity.animation(.easeIn(duration: 0.08))))
                         // その場でフェードで出入りする（下から入れると、シークバーの上にはみ出して重なる）。
                         // 自分の場所の外には描かない
                         Group {
@@ -270,19 +323,21 @@ struct PlayerSheet: View {
                         .clipped()
                         .id(panel)
                         .transition(.asymmetric(
-                            insertion: .opacity.animation(.easeOut(duration: 0.25).delay(0.25)),
-                            removal: .opacity.animation(.easeIn(duration: 0.1))))
+                            insertion: .opacity.animation(.easeOut(duration: 0.18).delay(0.14)),
+                            removal: .opacity.animation(.easeIn(duration: 0.08))))
                     } else {
                         Color.clear.frame(height: heroSide)
                             .padding(.top, 10)
                         Spacer(minLength: 0)
                         titleRow(now)
+                            .modifier(PlayerChromeVisibility(visible: showsChrome))
                             .padding(.top, 14)
                             .padding(.horizontal, 28)
-                            .transition(.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.25).delay(0.2)),
-                                                    removal: .opacity.animation(.easeIn(duration: 0.12))))
+                            .transition(.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.18).delay(0.12)),
+                                                    removal: .opacity.animation(.easeIn(duration: 0.08))))
                     }
                     controlsBlock(now, compact: false)
+                        .modifier(PlayerChromeVisibility(visible: showsChrome))
                         .padding(.horizontal, 28)
                     notices
                         .padding(.horizontal, 28)
@@ -335,20 +390,24 @@ struct PlayerSheet: View {
                         .id(panel)
                         .transition(.opacity)
                     } else {
-                        playerArtwork(now, side: side, cornerRadius: 10)
-                            .shadow(color: .black.opacity(0.35), radius: 20, y: 10)
-                            .scaleEffect(paused ? 0.88 : 1)
-                            .overlay(alignment: .bottom) {
-                                lyricOverlay(now, hidden: false)
-                                    .padding(.bottom, 14)
-                            }
-                            // タップで没入表示（真ん中に大きなジャケット）
-                            .contentShape(Rectangle())
-                            .onTapGesture { landscapeImmersive = true }
-                            .accessibilityAddTraits(.isButton)
-                            .accessibilityHint("ジャケットを大きく表示")
-                            .id(now.track.id)
-                            .transition(.opacity)
+                        // 曲が変わったときはフェードせずに切り替える（ガラスの動きを重ねる）。一覧との切り替えはフェード
+                        ZStack {
+                            playerArtwork(now, side: side, cornerRadius: 10)
+                                .shadow(color: .black.opacity(0.35), radius: 20, y: 10)
+                                .scaleEffect(paused ? 0.88 : 1)
+                                .overlay(alignment: .bottom) {
+                                    lyricOverlay(now, hidden: !showsChrome)
+                                        .padding(.bottom, 14)
+                                }
+                                // タップで没入表示（真ん中に大きなジャケット）
+                                .contentShape(Rectangle())
+                                .onTapGesture { landscapeImmersive = true }
+                                .accessibilityAddTraits(.isButton)
+                                .accessibilityHint("ジャケットを大きく表示")
+                                .id(shown(now).identity)
+                                .transition(.identity)
+                        }
+                        .transition(.opacity)
                     }
                 }
                 .frame(width: side, height: side)
@@ -358,7 +417,9 @@ struct PlayerSheet: View {
                 VStack(spacing: 0) {
                     Spacer(minLength: 0)
                     titleRow(now)
+                            .modifier(PlayerChromeVisibility(visible: showsChrome))
                     controlsBlock(now, compact: true)
+                        .modifier(PlayerChromeVisibility(visible: showsChrome))
                     notices
                     Spacer(minLength: 0)
                 }
@@ -379,14 +440,17 @@ struct PlayerSheet: View {
     private func landscapeImmersiveContent(_ now: NowPlaying, width: CGFloat, height: CGFloat) -> some View {
         let side = min(height, width)
         let paused = !shownPlaying(now)
-        let url = now.track.artworkURL
+        let url = shown(now).url
+        let loading = isWaitingForArtwork(now)
         return ZStack {
             ZStack {
-                ReflectedArtwork(url: url, side: side, playback: currentArtworkPlayback)
+                ReflectedArtwork(url: url, side: side, playback: currentArtworkPlayback, isLoading: loading,
+                                 change: glassChange(now))
                     .opacity(paused ? 0 : 1)
                 playerArtwork(now, side: side, cornerRadius: paused ? 14 / 0.8 : 0)
                     .overlay {
-                        ReflectedArtwork(url: url, side: side, part: .landscapeBlend, playback: currentArtworkPlayback)
+                        ReflectedArtwork(url: url, side: side, part: .landscapeBlend, playback: currentArtworkPlayback,
+                                         isLoading: loading, change: glassChange(now))
                         .opacity(paused ? 0 : 1)
                     }
                     .shadow(color: .black.opacity(paused ? 0.35 : 0), radius: 24, y: 12)
@@ -394,12 +458,12 @@ struct PlayerSheet: View {
             }
             .frame(width: side, height: side)
             .overlay(alignment: .bottom) {
-                lyricOverlay(now, hidden: false)
+                lyricOverlay(now, hidden: !showsChrome)
                     .padding(.horizontal, 24)
                     .padding(.bottom, paused ? side * 0.14 : 22)
             }
-            .id(now.track.id)
-            .transition(.opacity)
+            .id(shown(now).identity)
+            .transition(.identity)
         }
         .frame(width: width, height: height)
         .clipped()
@@ -412,30 +476,24 @@ struct PlayerSheet: View {
 
     /// ジャケットの下の方に重ねる、今の1行の歌詞（暗いガラスに載せる）。歌詞を探している間は「歌詞を読み込み中」
     private func lyricOverlay(_ now: NowPlaying, hidden: Bool) -> some View {
-        let showsLine = lyricsShown && !hidden && (lyrics != nil || isLoadingLyrics)
+        // 歌詞は常に、文字に沿った暗いガラスに載せる（明るいジャケットでも白い文字が溶けない）。
+        // 後ろで重ねて歌う声は、本文のガラスの下に別の小さなガラスで出す（`LyricsLine` の chrome）
+        let chrome = LyricChrome(horizontal: 16, vertical: 8, cornerRadius: 18)
         return ZStack {
             if let lyrics, lyricsShown, !hidden {
                 LyricsLine(lines: lyrics, isPlaying: now.isPlaying,
-                           positionMs: { currentMs(at: Date(), duration: max(now.track.durationMs, 1)) })
-                    .transition(.lyricSwap)
+                           positionMs: { currentMs(at: Date(), duration: max(now.track.durationMs, 1)) },
+                           chrome: chrome)
+                    .transition(.opacity)
             } else if isLoadingLyrics, lyricsShown, !hidden {
                 LyricsLoadingLabel()
-                    .transition(.lyricSwap)
-            }
-        }
-        // 歌詞は常に、文字に沿った暗いガラスに載せる（明るいジャケットでも白い文字が溶けない）
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        // 文字はガラスの形の内側だけに描く（長い行から短い行へ変わる間、消えかけの長い行がガラスからはみ出さない）
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .background {
-            if showsLine {
-                Color.clear
-                    .glassCard(cornerRadius: 18, tint: .black)
+                    .lyricChrome(chrome)
                     .transition(.opacity)
             }
         }
-        .animation(.spring(duration: 0.45, bounce: 0), value: showsLine)
+        .animation(.spring(duration: 0.45, bounce: 0), value: lyricsShown && !hidden)
+        // 曲が変わったときは、ジャケットのガラスが広がりきる頃に、ガラスごと下から浮かび上がる
+        .lyricEntrance(change: glassChange(now))
         .padding(.horizontal, 12)
         // 高さを縮められて文字が小さくならないように
         .fixedSize(horizontal: false, vertical: true)
@@ -446,20 +504,47 @@ struct PlayerSheet: View {
         max(10, safeTop - 6)
     }
 
-    /// 下に引くと閉じる
+    /// 下に引くと閉じる。
+    /// 中の部品（「…」のメニューなど）を待たせないよう、中の操作と一緒に受ける（`simultaneousGesture`）。
+    /// その代わり、引き始めが下向きのときだけ閉じる操作にする（シークバー・音量のなぞりや、音量を固定する上向きの動きでは動かさない）。
+    /// 歌詞・「次に再生」を開いている間は、一覧のスクロールと重ならないよう、上の曲名のあたりから引いたときだけ
     private var dismissDrag: some Gesture {
         DragGesture(minimumDistance: 12)
             .onChanged { value in
+                if dismissGate.start != value.startLocation {
+                    // 新しく引き始めた: 向きと場所で、閉じる操作にするか決める
+                    dismissGate.start = value.startLocation
+                    let downward = value.translation.height > abs(value.translation.width)
+                    dismissGate.allowed = downward && (panel == nil || value.startLocation.y < Self.panelDismissZone)
+                }
+                guard dismissGate.allowed, !systemDismiss else { return }
                 dragOffset = max(0, value.translation.height)
             }
             .onEnded { value in
-                if value.translation.height > 140 || value.predictedEndTranslation.height > 420 {
+                defer { dismissGate.start = nil }
+                guard dismissGate.allowed else { return }
+                let closes = value.translation.height > 140 || value.predictedEndTranslation.height > 420
+                if systemDismiss {
+                    // システムが引いて閉じる動きを始めていれば（閉じかけ）任せる。始めなかったときは、こちらで閉じる。
+                    // 始めても途中で戻ってしまったとき（開ききった直後に素早く払ったときなど）も、戻り終えてから閉じる
+                    guard closes else { return }
+                    if presentation.isVisible { onClose(); return }
+                    let presentation = presentation
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(0.6))
+                        if presentation.isVisible { onClose() }
+                    }
+                    return
+                }
+                if closes {
+                    presentation.update(.closing)
                     onClose()
                     // それでも閉じなかったとき（画面に残っている）は、下げた分を戻して見えるようにする。
                     // 下げたまま残ると、透明な画面が地図を覆い、バーを押しても反応しなくなる
                     Task { @MainActor in
                         try? await Task.sleep(for: .seconds(0.8))
                         withAnimation(.spring(duration: 0.4, bounce: 0.2)) { dragOffset = 0 }
+                        presentation.update(.visible)
                     }
                 } else {
                     withAnimation(.spring(duration: 0.4, bounce: 0.2)) { dragOffset = 0 }
@@ -474,8 +559,14 @@ struct PlayerSheet: View {
                 .padding(.top, compact ? 10 : 22)
             controls(now)
                 .padding(.top, compact ? 8 : 18)
-            VolumeSlider()
+            Group {
+                // 音声の準備（音量を受け取る）は、開ききってから始める
+                if buildsChrome { VolumeSlider(isActive: presentation.hasAppeared) }
+                else { Color.clear }
+            }
                 .frame(height: 34)
+                // 長押ししたときの案内を、上の再生ボタンより手前に出す
+                .zIndex(1)
                 .padding(.top, compact ? 8 : 18)
             bottomRow(now)
                 .padding(.top, compact ? 8 : 18)
@@ -497,25 +588,31 @@ struct PlayerSheet: View {
     /// 一時停止中は出さない（ジャケットは縮んで角丸のカードになる）
     private func heroDecoration(_ now: NowPlaying, side: CGFloat) -> some View {
         let paused = !shownPlaying(now)
-        let url = now.track.artworkURL
+        let url = shown(now).url
         return ZStack {
-            ReflectedArtwork(url: url, side: side, playback: currentArtworkPlayback)
-                .opacity(paused ? 0 : 1)
+            if buildsChrome {
+                ReflectedArtwork(url: url, side: side, playback: currentArtworkPlayback, isLoading: isWaitingForArtwork(now),
+                                 change: glassChange(now))
+                    .opacity(paused ? 0 : 1)
+            }
         }
         .frame(width: side, height: side)
         .frame(maxWidth: .infinity)
         .animation(.spring(duration: 0.55, bounce: 0.2), value: paused)
-        .id(now.track.id)
-        .transition(.opacity)
+        .id(shown(now).identity)
+        .transition(.identity)
     }
 
     /// 反転の補い・ぼかしのフェード。開くときは短く先に、閉じるときはジャケットが戻ってから
     static func decorationFade(_ opening: Bool) -> Animation {
-        opening ? .easeOut(duration: 0.1) : .easeIn(duration: 0.25).delay(0.35)
+        opening ? .easeOut(duration: 0.08) : .easeIn(duration: 0.18).delay(0.24)
     }
 
-    /// 閉じるときの反転の補いのフェードが終わるまでの時間（遅れ0.35秒＋0.25秒）
-    static let decorationFadeEnd: Double = 0.6
+    /// 閉じるときの反転の補いのフェードが終わるまでの時間（遅れ0.24秒＋0.18秒）
+    static let decorationFadeEnd: Double = 0.42
+
+    /// 一覧の開閉でジャケットが動くばね（短めにして、押してすぐ切り替わるように）
+    static let panelSpring: Animation = .spring(duration: 0.36, bounce: 0.1)
 
     /// ジャケット本体。「次に再生」を開くと上の小さい位置へ、閉じると大きい位置へ動く。
     /// 大きいときは下の方をぼかして反転の補いへつなぎ、歌詞を重ねる
@@ -523,7 +620,7 @@ struct PlayerSheet: View {
                                heroTop: CGFloat, compactTop: CGFloat, width: CGFloat) -> some View {
         let paused = !shownPlaying(now)
         let compact = showsPanel
-        let url = now.track.artworkURL
+        let url = shown(now).url
         // 大きいときは画面の真ん中、小さいときは左の余白の位置
         // 画像は常に大きい大きさで描き、縮めて動かす（大きさを変えて描き直すと、動く途中で位置がずれる）
         let side = heroSide
@@ -535,9 +632,13 @@ struct PlayerSheet: View {
         return playerArtwork(now, side: side, cornerRadius: radius)
             .overlay {
                 // 上端と歌詞の辺りを、外側と同じ連続したぼかし面へ滑らかにつなぐ。
-                ReflectedArtwork(url: url, side: side, part: .portraitBlend, playback: currentArtworkPlayback)
+                if buildsChrome {
+                ReflectedArtwork(url: url, side: side, part: .portraitBlend, playback: currentArtworkPlayback,
+                                 isLoading: isWaitingForArtwork(now), change: glassChange(now))
                     .opacity(compact || paused ? 0 : 1)
                     .animation(Self.decorationFade(compact), value: compact)
+                    .opacity(showsChrome ? 1 : 0)
+                }
             }
             .shadow(color: .black.opacity(compact ? 0.25 : (paused ? 0.35 : 0)), radius: compact ? 8 / scale : 20,
                     y: compact ? 4 / scale : 10)
@@ -546,22 +647,27 @@ struct PlayerSheet: View {
                 // 今歌っている1行だけを、ジャケットが背景に溶けていく所に重ねて出す
                 // （曲名から離れた高さになる。時刻付きの歌詞がない曲では出さない）
                 // 歌詞を探している間は「歌詞を読み込み中」を同じ場所に出し、見つかればその場で歌詞に入れ替える
-                lyricOverlay(now, hidden: compact)
+                lyricOverlay(now, hidden: compact || !showsChrome)
                     .offset(y: 8)
             }
             .position(x: x, y: y)
             .frame(width: width, height: heroTop + heroSide, alignment: .topLeading)
             .animation(.spring(duration: 0.55, bounce: 0.2), value: paused)
             // 動き出しは、補いが消えるのを少し待つ
-            .animation(.spring(duration: 0.5, bounce: 0.12).delay(compact ? 0.06 : 0), value: compact)
+            .animation(Self.panelSpring.delay(compact ? 0.03 : 0), value: compact)
             .allowsHitTesting(false)
-            .id(now.track.id)
-            .transition(.opacity)
+            .id(shown(now).identity)
+            .transition(.identity)
     }
 
-    /// 曲が切り替わった直後には、前の曲の動画を表示しない。
+    /// 曲が切り替わった直後には、前の曲の動画を表示しない。切り替わったときは、ガラスの動きを重ねる
     private func playerArtwork(_ now: NowPlaying, side: CGFloat, cornerRadius: CGFloat) -> some View {
-        PlayerArtwork(url: now.track.artworkURL, playback: currentArtworkPlayback, side: side, cornerRadius: cornerRadius)
+        // 開いている間に曲が変わったときだけ（開いたときは動かさない）
+        let shown = shown(now)
+        artworkPixels.pixels = ArtworkCache.bucket(forPoints: side, scale: displayScale)
+        return PlayerArtwork(url: shown.url, playback: currentArtworkPlayback, side: side, cornerRadius: cornerRadius,
+                             glassChange: glassChange(now),
+                             onGlassFinished: { glassFinishedAt = $0 }, isLoading: isWaitingForArtwork(now))
     }
 
     /// 曲名の後ろを暗くする濃さ（ジャケットの下の方が明るい曲だけ）
@@ -577,7 +683,15 @@ struct PlayerSheet: View {
     /// 小さいジャケットの場所は空けておく（ジャケット本体は movingArtwork が上に重ねて描く）
     private func compactHeader(_ now: NowPlaying, artworkSide: CGFloat) -> some View {
         HStack(spacing: 14) {
+            // タップすると一覧を閉じて元の表示に戻る（ジャケットは上に重ねて描くが、タップはここで受ける）
             Color.clear.frame(width: artworkSide, height: artworkSide)
+                .contentShape(Rectangle())
+                .onTapGesture { closePanel() }
+                .accessibilityElement()
+                .accessibilityLabel("ジャケット")
+                .accessibilityHint("元の表示に戻る")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { closePanel() }
             titles(now, titleFont: .headline, artistFont: .subheadline)
             Spacer(minLength: 0)
             moreMenu(now)
@@ -606,7 +720,9 @@ struct PlayerSheet: View {
     /// 開いている間にメニューを描き直すと、中の並びがちらつく
     private func moreMenu(_ now: NowPlaying) -> some View {
         PlayerMoreMenu(trackID: now.track.id, title: now.track.title, artist: now.track.artist,
-                       canControl: canControl, artists: artists, isSharing: ListenTogether.shared.isActive,
+                       album: now.track.album, artworkURL: now.track.artworkURL, canControl: canControl, artists: artists, isSharing: ListenTogether.shared.isActive,
+                       isFavorite: trackActions.isFavorite(now.track.id),
+                       onAction: { trackActions.perform($0, trackID: now.track.id) },
                        onShowArtist: { onShow(.artist($0)) },
                        onOpenInMusic: { openInMusic(now.track.id) },
                        onSharePlay: {
@@ -680,20 +796,30 @@ struct PlayerSheet: View {
 
     // MARK: - 再生位置・操作
 
-    /// 再生位置。前回取れた位置から時計で進めて表示する（12秒ごとの取得の間もなめらかに動く）
+    /// 再生位置。前回取れた位置から時計で進めて表示する（12秒ごとの取得の間もなめらかに動く）。
+    /// バーを横になぞると曲の中を移る（ミュージックアプリと同じく、触った所へ飛ばず、指の動いた分だけ進める・戻す。
+    /// なぞっている間はバーを太くし、離したときにその位置へ移る）
     private func progress(_ now: NowPlaying) -> some View {
-        TimelineView(.animation(minimumInterval: 0.25, paused: !now.isPlaying)) { context in
-            let duration = max(now.track.durationMs, 1)
-            let ms = currentMs(at: context.date, duration: duration)
+        let duration = max(now.track.durationMs, 1)
+        let scrubbing = scrubStartMs != nil
+        return TimelineView(.animation(minimumInterval: 0.25, paused: !now.isPlaying || scrubbing)) { context in
+            let ms = scrubMs ?? currentMs(at: context.date, duration: duration)
             VStack(spacing: 8) {
                 GeometryReader { geo in
-                    Capsule().fill(.white.opacity(0.22))
-                        .overlay(alignment: .leading) {
-                            Capsule().fill(.white.opacity(0.75))
-                                .frame(width: geo.size.width * CGFloat(ms) / CGFloat(duration))
-                        }
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(.white.opacity(0.22))
+                        Capsule().fill(.white.opacity(scrubbing ? 0.95 : 0.75))
+                            .frame(width: geo.size.width * CGFloat(ms) / CGFloat(duration))
+                    }
+                    .frame(height: scrubbing ? 12 : 7)
+                    .frame(maxHeight: .infinity)
+                    // 細いバーでも指で掴めるよう、上下に広く受ける
+                    .contentShape(Rectangle())
+                    .gesture(scrubGesture(width: geo.size.width, duration: duration))
                 }
-                .frame(height: 7)
+                .frame(height: 28)
+                .padding(.vertical, -10.5)
+                .animation(.snappy(duration: 0.2), value: scrubbing)
                 HStack {
                     Text(TimeText.songPosition(ms))
                     Spacer()
@@ -709,8 +835,39 @@ struct PlayerSheet: View {
                 .foregroundStyle(.white.opacity(0.55))
             }
         }
+        .disabled(!canControl)
+        .sensoryFeedback(.selection, trigger: scrubbing)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("再生位置")
+        .accessibilityValue(TimeText.songPosition(currentMs(at: Date(), duration: duration)))
+        .accessibilityAdjustableAction { direction in
+            let step = direction == .increment ? 15_000 : -15_000
+            let target = min(max(currentMs(at: Date(), duration: duration) + step, 0), duration)
+            perform(.seek(ms: target))
+        }
+    }
+
+    /// シークバーをなぞる。離したときに1回だけ移る（なぞっている間に何度も移ると、音が途切れ途切れになる）
+    private func scrubGesture(width: CGFloat, duration: Int) -> some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                let start = scrubStartMs ?? currentMs(at: Date(), duration: duration)
+                if scrubStartMs == nil { scrubStartMs = start }
+                let moved = Double(value.translation.width / max(width, 1)) * Double(duration)
+                scrubMs = min(max(start + Int(moved), 0), duration)
+            }
+            .onEnded { value in
+                let target = scrubMs
+                scrubStartMs = nil
+                // 触っただけ（ほとんど動かしていない）なら移らない
+                guard let target, abs(value.translation.width) >= 2 else { scrubMs = nil; return }
+                perform(.seek(ms: target))
+                // 移った位置がプレイヤーから返ってくるまで、離した位置のまま出しておく（一瞬元の位置へ戻って見えないように）
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(700))
+                    if scrubStartMs == nil, scrubMs == target { scrubMs = nil }
+                }
+            }
     }
 
     /// 前の曲のボタンで、今の曲の頭へ戻すか前の曲へ移るかの境目（ミリ秒）
@@ -779,7 +936,10 @@ struct PlayerSheet: View {
                 .disabled(lyrics == nil && panel != .lyrics)
                 .opacity(lyrics == nil && panel != .lyrics ? 0.35 : 1)
             Spacer()
-            AirPlayButton()
+            Group {
+                if buildsChrome { AirPlayButton() }
+                else { Color.clear }
+            }
                 .frame(width: 44, height: 44)
                 // ミュージックアプリと同じく、アイコンの下に今鳴らしている機器の名前（アイコンの位置は動かさない）
                 .overlay(alignment: .top) {
@@ -824,13 +984,63 @@ struct PlayerSheet: View {
     /// 一覧を開く・閉じる・切り替える。ジャケットの移動はばねで。一覧・曲名の行は、各自の遅れ付きのフェードで出入りする
     private func togglePanel(_ target: Panel) {
         // 開くときはジャケットの上の歌詞をすぐ消す（閉じたときに出し直すのは、補いが出きってから）
-        if panel == nil { withAnimation(.easeIn(duration: 0.1)) { lyricsShown = false } }
-        withAnimation(.spring(duration: 0.5, bounce: 0.12)) { panel = panel == target ? nil : target }
+        if panel == nil { withAnimation(.easeIn(duration: 0.08)) { lyricsShown = false } }
+        withAnimation(Self.panelSpring) { panel = panel == target ? nil : target }
         // 「次に再生」は開くたびに取り直す
         if panel == .queue { Task { await refreshQueue() } }
     }
 
     private var showsPanel: Bool { panel != nil }
+
+    /// 一覧を閉じて、元のプレイヤーの表示に戻す（小さいジャケットをタップしたとき）
+    private func closePanel() {
+        guard let panel else { return }
+        togglePanel(panel)
+    }
+
+    /// ジャケットの表示を作り直す目印。同じジャケットの曲（同じアルバムの次の曲など）へ移ったときは
+    /// 作り直さず、読み込み直しもフェードもしない
+    private func artworkIdentity(_ now: NowPlaying) -> String {
+        now.track.artworkURL?.absoluteString ?? now.track.id
+    }
+
+    /// 画面に出しているジャケット（次の曲のジャケットを待っている間は、前の曲のもの）
+    private func shown(_ now: NowPlaying) -> ShownArtwork {
+        shownArtwork ?? ShownArtwork(url: now.track.artworkURL, identity: artworkIdentity(now))
+    }
+
+    /// 出しているジャケットが変わったこと（ジャケットのガラス・反射の入れ替え・歌詞の登場で同じものを使う。
+    /// 最初に描いた所で変化を見つけ、あとの所は同じ変化を受け取る）
+    private func glassChange(_ now: NowPlaying) -> ArtworkChange? {
+        let shown = shown(now)
+        return artworkChanges.observe(identity: shown.identity, url: shown.url)
+    }
+
+    /// 次の曲のジャケットを待っている間か
+    private func isWaitingForArtwork(_ now: NowPlaying) -> Bool {
+        shownArtwork.map { $0.identity != artworkIdentity(now) } ?? false
+    }
+
+    /// 次の曲のジャケットを読み終えたら（読めなくても `artworkWait` 秒で）、出すジャケットを切り替える。
+    /// 開いたときと、覚えているジャケット・ジャケットのない曲へは、待たずにすぐ切り替える
+    private func followArtwork(_ now: NowPlaying?) async {
+        guard let now else { return }
+        let target = ShownArtwork(url: now.track.artworkURL, identity: artworkIdentity(now))
+        let pixels = artworkPixels.pixels
+        guard let current = shownArtwork, current.identity != target.identity, let url = target.url,
+              ArtworkCache.shared.cached(url, pixels: pixels) == nil else {
+            shownArtwork = target
+            return
+        }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { _ = await ArtworkCache.shared.image(url, pixels: pixels) }
+            group.addTask { try? await Task.sleep(for: .seconds(Self.artworkWait)) }
+            await group.next()
+            group.cancelAll()
+        }
+        guard !Task.isCancelled else { return }
+        shownArtwork = target
+    }
 
     // MARK: - 歌詞（画面いっぱい）
 
@@ -935,6 +1145,16 @@ struct PlayerSheet: View {
         guard now != nil else { return }
         queue = model.queueNow()
         if let tracks = try? await model.queue(), !Task.isCancelled { queue = tracks }
+        guard !Task.isCancelled else { return }
+        #if DEBUG
+        // 読み込みが間に合わないときを確かめる間は、先に読まない（`--demo-artwork-delay`）
+        if DemoTracks.artworkDelay != nil { return }
+        #endif
+        // 次の曲のジャケットを先に読んでおく（切り替えた瞬間に、空の枠を出さない。ジャケットは大きい大きさで描く）
+        for url in queue.prefix(2).compactMap(\.artworkURL) {
+            guard !Task.isCancelled else { return }
+            _ = await ArtworkCache.shared.image(url, pixels: artworkPixels.pixels)
+        }
     }
 
     /// 再生中として見せるか（押した直後は押した方）
@@ -1010,31 +1230,48 @@ private struct PlayerJumpMenu: View, Equatable {
     }
 }
 
-/// 「…」のメニュー。いちばん上に共有、その下にアーティストを見る・ミュージックで開く。
+/// 「…」のメニュー。いちばん上に追加・お気に入り・共有、その下にアーティストを見る・ミュージックで開く。
 /// 中身が同じ間は描き直さない（`Equatable`。操作の処理は比べない）
 private struct PlayerMoreMenu: View, Equatable {
     let trackID: String
     let title: String
     let artist: String
+    /// 共有の画像に描くアルバム名とジャケット
+    let album: String?
+    let artworkURL: URL?
     let canControl: Bool
     let artists: [ArtistRef]
     /// SharePlay の最中か
     var isSharing = false
+    /// お気に入りか（お気に入りなら「お気に入り解除」を出す）
+    var isFavorite = false
+    /// 追加（ライブラリに入れる）・お気に入り（お気に入りにしてライブラリにも入れる）
+    let onAction: (TrackAction) -> Void
     let onShowArtist: (ArtistRef) -> Void
     let onOpenInMusic: () -> Void
     var onSharePlay: () -> Void = {}
 
     static func == (a: Self, b: Self) -> Bool {
-        a.trackID == b.trackID && a.title == b.title && a.artist == b.artist
+        a.trackID == b.trackID && a.title == b.title && a.artist == b.artist && a.artworkURL == b.artworkURL
             && a.canControl == b.canControl && a.artists == b.artists && a.isSharing == b.isSharing
+            && a.isFavorite == b.isFavorite
     }
 
     var body: some View {
         let url = MusicLinks.trackURL(trackID)
         Menu {
             ControlGroup {
-                if let url {
-                    ShareLink(item: url, subject: Text(title), message: Text("\(title) - \(artist)")) {
+                if url != nil {
+                    Button("追加", systemImage: "plus.circle") { onAction(.addToLibrary) }
+                    Button(isFavorite ? "お気に入り解除" : "お気に入り", systemImage: isFavorite ? "star.slash" : "star") {
+                        onAction(.favorite(!isFavorite))
+                    }
+                }
+                // 共有の画像（ジャケット・曲名・アーティスト）を確かめる画面を出し、画像とリンクを一緒に送る
+                if url != nil {
+                    Button {
+                        MusicShareView.present(.song(id: trackID, title: title, artist: artist, album: album, artworkURL: artworkURL))
+                    } label: {
                         Label("共有", systemImage: "square.and.arrow.up")
                     }
                 }
@@ -1071,15 +1308,15 @@ private struct PlayerMoreMenu: View, Equatable {
                 .frame(width: 44, height: 44)
                 .contentShape(Circle())
         }
-        // 上に開いても、並びを入れ替えない（共有がいちばん上）
+        // 上に開いても、並びを入れ替えない（追加・お気に入り・共有がいちばん上）
         .menuOrder(.fixed)
         .accessibilityLabel("その他")
     }
 }
 
-private struct RefreshKey: Hashable {
-    let trackID: String?
-    let canControl: Bool
+private final class DismissGate {
+    var start: CGPoint?
+    var allowed = false
 }
 
 private struct ArtworkPlaybackKey: Hashable {
@@ -1090,15 +1327,11 @@ private struct ArtworkPlaybackKey: Hashable {
 }
 
 /// ジャケットを大きくぼかした背景。ゆっくり回して動きを出す（ミュージックアプリと同じ雰囲気）。
-/// 再生中は曲のテンポ（`SongTempo`）に合わせて、拍ごとに明るく光り、流れる速さも拍に合わせて変わる
 private struct ArtworkBackdrop: View {
     let url: URL?
     let playback: PlayerArtworkPlayback?
-    var tempo: SongTempo?
     var isPlaying = false
-    /// 今の再生位置（ミリ秒）。拍の位置をここから決める（シーク・一時停止しても拍がずれない）
-    var positionMs: () -> Int = { 0 }
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.reducesMotion) private var reduceMotion
 
     var body: some View {
         // 大きく描いた画像は重ねるだけにして、背景の大きさは画面に合わせる
@@ -1108,8 +1341,6 @@ private struct ArtworkBackdrop: View {
                 Group {
                     if let playback, playback.isMotionReady {
                         PlayerArtworkAmbient(playback: playback)
-                    } else if let tempo, !reduceMotion {
-                        BeatBlur(url: url, tempo: tempo, isPlaying: isPlaying, positionMs: positionMs)
                     } else {
                         SpinningBlur(url: url, spins: isPlaying && !reduceMotion)
                     }
@@ -1179,10 +1410,9 @@ private struct BlurredArtwork: View {
     let url: URL?
 
     var body: some View {
-        AsyncImage(url: url) { image in
-            image.resizable().scaledToFill()
-        } placeholder: {
-            Color(white: 0.2)
+        SizedArtworkImage(url: url, pixels: 160) { phase in
+            if let image = phase.image { image.resizable().scaledToFill() }
+            else { Color(white: 0.2) }
         }
         .frame(width: 240, height: 240)
         .clipped()
@@ -1190,55 +1420,6 @@ private struct BlurredArtwork: View {
         .saturation(1.5)
         .drawingGroup()
         .scaleEffect(6)
-    }
-}
-
-/// 拍に合わせて動く背景。
-/// - 拍の頭でぱっと明るくなり、次の拍までに元へ戻る（小節の頭＝4拍ごとは強め）
-/// - 回る速さはテンポに比例し（110 BPM で1周90秒）、拍の頭で速まって次の拍までにゆるむ（流れが拍で押し出される）
-/// テンポがジャンルからの目安のときは、拍とずれて見えにくいよう光り方を弱める。
-/// ぼかした絵（drawingGroup）は描き直さず、毎フレーム変えるのは回転と明るさだけ。一時停止中は止める
-private struct BeatBlur: View {
-    let url: URL?
-    let tempo: SongTempo
-    let isPlaying: Bool
-    let positionMs: () -> Int
-    @State private var spin = SpinState()
-
-    /// 回した角度（フレームの間の時間と、そのときの速さから足していく。速さが変わっても角度が跳ばない）
-    private final class SpinState {
-        var angle: Double = 0
-        var last: Date?
-    }
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: !isPlaying)) { context in
-            let pulse = isPlaying ? self.pulse() : 0
-            BlurredArtwork(url: url)
-                .rotationEffect(.degrees(angle(at: context.date, pulse: pulse)))
-                .brightness(pulse * (tempo.isExact ? 0.16 : 0.1))
-                .saturation(1 + pulse * 0.15)
-        }
-        .onChange(of: isPlaying) { spin.last = nil }
-    }
-
-    /// 拍の明るさ（拍の頭で1、次の拍までに0へ）
-    private func pulse() -> Double {
-        let beats = Double(positionMs()) / 1000 * tempo.bpm / 60
-        guard beats >= 0 else { return 0 }
-        let phase = beats - beats.rounded(.down)
-        let accent = Int(beats) % 4 == 0 ? 1.0 : 0.6
-        return exp(-phase * 6) * accent
-    }
-
-    private func angle(at date: Date, pulse: Double) -> Double {
-        defer { spin.last = date }
-        guard let last = spin.last else { return spin.angle }
-        let dt = min(max(date.timeIntervalSince(last), 0), 0.1)
-        // 1秒あたりの角度。ふだんは 0.7 倍まで落ち、拍の頭では 1.9 倍まで速まる
-        let base = 4 * tempo.bpm / 110
-        spin.angle = (spin.angle + base * (0.7 + 1.2 * pulse) * dt).truncatingRemainder(dividingBy: 360)
-        return spin.angle
     }
 }
 
@@ -1255,12 +1436,33 @@ private struct TransportButtonStyle: ButtonStyle {
 /// 端末の音量。ミュージックアプリと同じく、つまみのない細いバーを指でなぞって変える。
 /// iOS の音量バー（MPVolumeView）は自分でスライダーを並べ直して高さがずれるので、見た目は自前で描き、
 /// 実際の音量の変更だけを見えない MPVolumeView のスライダー経由で行う（公開の方法では音量を変えられないため）。
-/// 本体のボタンで音量を変えたときも、バーが追いかける
+/// 本体のボタンで音量を変えたときも、バーが追いかける。
+///
+/// バーを長押しして、そのまま上へなぞると音量を固定する（もう一度同じ操作で解除。鍵のアイコンを押しても解除）。
+/// 固定している間は、バーをなぞっても本体のボタンを押しても、プレイヤーを開いている間は固定した音量に戻す
 private struct VolumeSlider: View {
+    /// 音量を受け取って動かせるか（プレイヤーが広がっている間は見た目だけ出し、音声の準備はしない）
+    var isActive = true
     @State private var volume = Double(AVAudioSession.sharedInstance().outputVolume)
     @State private var isDragging = false
     @State private var observation: NSKeyValueObservation?
     @State private var bridge = VolumeBridge()
+    /// 固定している音量（0〜1）。固定していなければ負の値。プレイヤーを閉じても覚えておく
+    @AppStorage("playerVolumeLock") private var lockedVolume = -1.0
+    /// 指を置いた時刻・場所（長押しかどうかを決める）
+    @State private var touchStart: (date: Date, x: CGFloat)?
+    /// 長押しが決まって、上へなぞると固定・解除できる状態
+    @State private var isArmed = false
+    /// 長押しのあと、上へなぞった量（0〜1。1 で固定・解除が決まる）
+    @State private var lockProgress: CGFloat = 0
+    @State private var armTask: Task<Void, Never>?
+
+    /// 長押しと見なす時間
+    private static let holdDuration: Duration = .milliseconds(450)
+    /// 固定・解除が決まる、上へなぞる距離
+    private static let lockDistance: CGFloat = 56
+
+    private var isLocked: Bool { lockedVolume >= 0 }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -1268,35 +1470,51 @@ private struct VolumeSlider: View {
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(.white.opacity(0.22))
-                    Capsule().fill(.white.opacity(isDragging ? 0.95 : 0.75))
+                    Capsule().fill(.white.opacity(isDragging && !isLocked ? 0.95 : isLocked ? 0.45 : 0.75))
                         .frame(width: geo.size.width * volume)
                 }
-                .frame(height: isDragging ? 10 : 7)
+                .frame(height: (isDragging && !isLocked) || isArmed ? 10 : 7)
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        isDragging = true
-                        let new = min(max(value.location.x / max(geo.size.width, 1), 0), 1)
-                        volume = new
-                        bridge.set(Float(new))
-                    }
-                    .onEnded { _ in isDragging = false })
+                .gesture(drag(width: geo.size.width))
+                .overlay(alignment: .center) { lockHint }
             }
-            Image(systemName: "speaker.wave.3.fill").font(.caption)
+            if isLocked {
+                Button(action: unlock) {
+                    Image(systemName: "lock.fill").font(.caption)
+                        .frame(width: 24, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("音量の固定を解除")
+                .transition(.scale.combined(with: .opacity))
+            } else {
+                Image(systemName: "speaker.wave.3.fill").font(.caption)
+                    .frame(width: 24)
+                    .transition(.scale.combined(with: .opacity))
+            }
         }
         .foregroundStyle(.white.opacity(0.55))
         .animation(.snappy(duration: 0.2), value: isDragging)
-        .background { VolumeBridgeView(bridge: bridge).frame(width: 1, height: 1).opacity(0.01) }
-        .accessibilityElement()
+        .animation(.snappy(duration: 0.2), value: isArmed)
+        .animation(.snappy(duration: 0.25), value: isLocked)
+        .sensoryFeedback(.impact(weight: .medium), trigger: isArmed) { _, armed in armed }
+        .sensoryFeedback(.selection, trigger: lockProgress >= 1) { _, reached in reached }
+        .sensoryFeedback(.success, trigger: isLocked)
+        .background { if isActive { VolumeBridgeView(bridge: bridge).frame(width: 1, height: 1).opacity(0.01) } }
+        .allowsHitTesting(isActive)
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("音量")
-        .accessibilityValue("\(Int(volume * 100))%")
+        .accessibilityValue(isLocked ? "\(Int(volume * 100))%、固定中" : "\(Int(volume * 100))%")
         .accessibilityAdjustableAction { direction in
+            guard !isLocked else { return }
             let step = direction == .increment ? 0.0625 : -0.0625
             volume = min(max(volume + step, 0), 1)
             bridge.set(Float(volume))
         }
-        .onAppear {
+        .accessibilityAction(named: isLocked ? "音量の固定を解除" : "音量を固定") { isLocked ? unlock() : lock() }
+        .onChange(of: isActive, initial: true) { _, active in
+            guard active, observation == nil else { return }
             // 音量の変化を受け取るには音声を有効にする必要がある。既定の設定（soloAmbient）のまま有効にすると、
             // アプリの中の Apple Music のプレイヤーもほかのアプリの再生も止まるので、一緒に鳴らす設定にしてから有効にする
             // （裏で鳴らせる種類にしておく。`PlaybackAudioSession`）。このアプリ自身は音を出さない
@@ -1304,12 +1522,103 @@ private struct VolumeSlider: View {
             let session = AVAudioSession.sharedInstance()
             try? session.setActive(true, options: [])
             volume = Double(AVAudioSession.sharedInstance().outputVolume)
+            // プレイヤーを閉じている間に本体のボタンで変えられていたら、固定した音量に戻す
+            if isLocked, abs(volume - lockedVolume) > 0.01 { restoreLockedVolume() }
             observation = AVAudioSession.sharedInstance().observe(\.outputVolume) { session, _ in
                 let value = Double(session.outputVolume)
-                Task { @MainActor in if !isDragging { withAnimation(.snappy) { volume = value } } }
+                Task { @MainActor in
+                    if isLocked, abs(value - lockedVolume) > 0.01 {
+                        restoreLockedVolume()
+                    } else if !isDragging {
+                        withAnimation(.snappy) { volume = value }
+                    }
+                }
             }
         }
-        .onDisappear { observation = nil }
+        .onDisappear {
+            observation = nil
+            armTask?.cancel()
+        }
+    }
+
+    /// 長押しのあと、指の上に出す案内（上へなぞるほど上がって濃くなる）
+    @ViewBuilder
+    private var lockHint: some View {
+        if isArmed {
+            Label(isLocked ? "上にスライドで固定を解除" : "上にスライドで音量を固定",
+                  systemImage: lockProgress >= 1 ? (isLocked ? "lock.open.fill" : "lock.fill") : "chevron.up")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(.black.opacity(0.35 + 0.25 * lockProgress), in: Capsule())
+                .fixedSize()
+                .offset(y: -30 - 24 * lockProgress)
+                .allowsHitTesting(false)
+                .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .bottom)))
+                .animation(.snappy(duration: 0.15), value: lockProgress >= 1)
+        }
+    }
+
+    /// なぞると音量を変える。動かさずに長押しすると「固定」の操作に切り替わり、そのあとは横の動きでは音量を変えない
+    private func drag(width: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                if touchStart == nil {
+                    touchStart = (Date(), value.startLocation.x)
+                    armTask = Task { @MainActor in
+                        try? await Task.sleep(for: Self.holdDuration)
+                        guard !Task.isCancelled, touchStart != nil else { return }
+                        isArmed = true
+                    }
+                }
+                if isArmed {
+                    lockProgress = min(max(-value.translation.height / Self.lockDistance, 0), 1)
+                    return
+                }
+                // 少しでも動いたら、長押しではなく音量の操作
+                if abs(value.translation.width) > 6 || abs(value.translation.height) > 6 { armTask?.cancel() }
+                guard !isLocked else { return }
+                // 指を置いただけでは変えず、動かし始めてから変える（長押しのつもりで音量が変わらないように）
+                guard armTask?.isCancelled == true else { return }
+                isDragging = true
+                setVolume(at: value.location.x, width: width)
+            }
+            .onEnded { value in
+                armTask?.cancel()
+                defer {
+                    touchStart = nil
+                    isArmed = false
+                    isDragging = false
+                    lockProgress = 0
+                }
+                if isArmed {
+                    if lockProgress >= 1 { isLocked ? unlock() : lock() }
+                    return
+                }
+                // 動かさずに短く押したときは、押した所の音量にする（固定中は変えない）
+                if !isLocked, !isDragging { setVolume(at: value.location.x, width: width) }
+            }
+    }
+
+    private func setVolume(at x: CGFloat, width: CGFloat) {
+        let new = min(max(x / max(width, 1), 0), 1)
+        volume = new
+        bridge.set(Float(new))
+    }
+
+    private func lock() {
+        lockedVolume = volume
+    }
+
+    private func unlock() {
+        lockedVolume = -1
+    }
+
+    private func restoreLockedVolume() {
+        guard isLocked else { return }
+        volume = lockedVolume
+        bridge.set(Float(lockedVolume))
     }
 }
 
@@ -1385,50 +1694,130 @@ private struct ReflectedArtwork: View {
     let side: CGFloat
     var part: Part = .surround
     var playback: PlayerArtworkPlayback?
+    /// 次の曲のジャケットを待っている間（反射の上にも、スケルトンの光の帯を通す）
+    var isLoading = false
+    /// 曲が変わったこと。ジャケットのガラスが広がるのに合わせて、前の曲の反射から入れ替える
+    /// （すぐ入れ替えると、ガラスより先に次の曲の反射が出てしまう）
+    var change: ArtworkChange?
 
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// 入れ替えを始めた変化（その変化の間は、次の曲の反射をフェードで出す）
+    @State private var revealed: Date?
+    /// 入れ替えを終えた変化（前の曲の反射を描くのをやめる）
+    @State private var settled: Date?
+    /// ガラスが玉から四角へ広がる間（`ArtworkGlassTransition` の 0.27〜0.45 秒）に合わせて入れ替える
+    private static let reveal: Animation = .easeInOut(duration: 0.4).delay(0.2)
+    private static let revealEnd: Double = 0.65
+    /// 入れ替えの途中の、前の曲の反射
+    private var previousImage: UIImage? {
+        guard let change, !reduceMotion, settled != change.at, change.from != url,
+              Date().timeIntervalSince(change.at) < 2, let from = change.from else { return nil }
+        return ArtworkCache.shared.cached(from, pixels: pixels)
+            ?? ArtworkCache.shared.cached(from, pixels: ArtworkCache.bucket(forPoints: side, scale: displayScale))
+    }
+    /// 次の曲の反射の濃さ（前の曲の反射があれば、入れ替えを始めるまで 0）
+    private var revealOpacity: Double {
+        guard let change, previousImage != nil else { return 1 }
+        return revealed == change.at ? 1 : 0
+    }
+    private var pixels: Int { ArtworkCache.bucket(forPoints: min(side, 192), scale: displayScale) }
     @State private var image: UIImage?
-    private var displayImage: UIImage? { playback?.isMotionReady == true ? playback?.motionFrame : image }
+    /// image がどの URL の画像か（URL が変わったら、覚えている画像をその場で使い、前の曲の画像は出さない）
+    @State private var imageURL: URL?
+    private var displayImage: UIImage? {
+        if playback?.isMotionReady == true { return playback?.motionFrame }
+        if let url, let hit = ArtworkCache.shared.cached(url, pixels: pixels) { return hit }
+        if imageURL == url, let image { return image }
+        // 主役のために既に読んだ画像があれば、小さい反射用画像の到着まで共有する。
+        // 新しく原寸を要求したり、別の大きいビットマップを生成したりはしない。
+        return url.flatMap { ArtworkCache.shared.cached($0, pixels: ArtworkCache.bucket(forPoints: side, scale: displayScale)) }
+    }
     private let blurRadius: CGFloat = 18
     private let reach: CGFloat = 0.55
     private let bottomReach: CGFloat = 0.2
 
     var body: some View {
-        Group {
-            switch part {
-            case .surround:
-                blurredPlane
+        let previous = previousImage
+        ZStack {
+            if let previous { shaped(previous) }
+            shaped(displayImage)
+                .opacity(revealOpacity)
+        }
+        .opacity(displayImage == nil && previous == nil ? 0 : 1)
+        // ジャケットがまだないときは、反射の場所にスケルトン（外側は同じ形で背景へ溶かす）
+        .background {
+            if part == .surround, displayImage == nil, url != nil {
+                ArtworkSkeleton(base: .white.opacity(0.06), highlight: 0.12)
+                    .frame(width: side * 3, height: side * 3)
                     .mask { envelope(before: reach, after: reach, horizontal: true) }
                     .mask { envelope(before: reach, after: bottomReach, horizontal: false) }
                     .frame(width: side, height: side)
-            case .portraitBlend, .landscapeBlend:
-                blurredPlane
-                    .frame(width: side, height: side)
-                    .clipped()
-                    .mask { innerMask }
+                    .transition(.opacity)
             }
         }
-        .opacity(displayImage == nil ? 0 : 1)
+        // 次の曲のジャケットを待っている間は、反射の上にも光の帯を通す（本体と同じ形で溶かす）
+        .overlay {
+            if isLoading, part == .surround {
+                ArtworkSkeleton(base: nil, highlight: 0.14)
+                    .frame(width: side * 3, height: side * 3)
+                    .mask { envelope(before: reach, after: reach, horizontal: true) }
+                    .mask { envelope(before: reach, after: bottomReach, horizontal: false) }
+                    .frame(width: side, height: side)
+                    .transition(.opacity)
+            }
+        }
         .animation(.easeOut(duration: 0.3), value: displayImage == nil)
+        .animation(.easeInOut(duration: 0.25), value: isLoading)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-        .task(id: url) {
-            image = nil
-            guard let url else { return }
-            let found = await ArtworkCache.shared.image(url, pixels: ArtworkCache.bucket(forPoints: side))
+        .task(id: change?.at) {
+            guard let at = change?.at else { return }
+            withAnimation(Self.reveal) { revealed = at }
+            try? await Task.sleep(for: .seconds(Self.revealEnd))
+            guard !Task.isCancelled else { return }
+            settled = at
+        }
+        .task(id: "\(url?.absoluteString ?? "")|\(pixels)") {
+            guard let url else { image = nil; imageURL = nil; return }
+            let pixels = pixels
+            if let hit = ArtworkCache.shared.cached(url, pixels: pixels) {
+                image = hit; imageURL = url
+                return
+            }
+            let found = await ArtworkCache.shared.image(url, pixels: pixels)
             guard !Task.isCancelled else { return }
             image = found
+            imageURL = url
+        }
+    }
+
+    /// 部分ごとの形に切り抜いた、ぼかした面
+    @ViewBuilder
+    private func shaped(_ image: UIImage?) -> some View {
+        switch part {
+        case .surround:
+            blurredPlane(image)
+                .mask { envelope(before: reach, after: reach, horizontal: true) }
+                .mask { envelope(before: reach, after: bottomReach, horizontal: false) }
+                .frame(width: side, height: side)
+        case .portraitBlend, .landscapeBlend:
+            blurredPlane(image)
+                .frame(width: side, height: side)
+                .clipped()
+                .mask { innerMask }
         }
     }
 
     /// タイルを個別にぼかすと、それぞれの端で色が途切れる。角の反射も含めて一度合成してからぼかす。
     /// 補助面だけを小さくラスタライズし、動画フレーム更新時の巨大なオフスクリーン描画を避ける。
-    private var blurredPlane: some View {
+    private func blurredPlane(_ image: UIImage?) -> some View {
         let tileSide = min(side, 192)
         return VStack(spacing: 0) {
             ForEach(-1...1, id: \.self) { row in
                 HStack(spacing: 0) {
                     ForEach(-1...1, id: \.self) { column in
-                        tile(size: tileSide, flipX: column != 0, flipY: row != 0)
+                        tile(image, size: tileSide, flipX: column != 0, flipY: row != 0)
                     }
                 }
             }
@@ -1441,9 +1830,9 @@ private struct ReflectedArtwork: View {
         .frame(width: side * 3, height: side * 3)
     }
 
-    private func tile(size: CGFloat, flipX: Bool, flipY: Bool) -> some View {
+    private func tile(_ image: UIImage?, size: CGFloat, flipX: Bool, flipY: Bool) -> some View {
         Group {
-            if let image = displayImage {
+            if let image {
                 Image(uiImage: image).resizable().scaledToFill()
             } else {
                 Color.clear
@@ -1457,13 +1846,14 @@ private struct ReflectedArtwork: View {
     /// 境界の内側まで十分な幅で覆う。境界上は完全にぼけた同じ画素、中央へ向かって滑らかに鮮明に戻す。
     private var innerMask: some View {
         ZStack {
+            // ジャケットの端を隠す幅は、つなぎ目が見えない程度に狭くする（絵をなるべく多く見せる）
             if part == .portraitBlend {
-                fade(from: .top, stops: Self.easedFade(over: 0.2))
+                fade(from: .top, stops: Self.easedFade(over: 0.11))
             } else {
-                fade(from: .leading, stops: Self.easedFade(over: 0.22))
-                fade(from: .trailing, stops: Self.easedFade(over: 0.22))
+                fade(from: .leading, stops: Self.easedFade(over: 0.14))
+                fade(from: .trailing, stops: Self.easedFade(over: 0.14))
             }
-            fade(from: .bottom, stops: Self.easedFade(over: 0.32))
+            fade(from: .bottom, stops: Self.easedFade(over: 0.22))
         }
     }
 
@@ -1499,4 +1889,53 @@ private struct ReflectedArtwork: View {
         return LinearGradient(stops: stops.map { .init(color: .black.opacity($0.1), location: $0.0) },
                               startPoint: start, endPoint: end)
     }
+}
+
+extension EnvironmentValues {
+    /// 再生中の曲のバー（タブバーの上のもの）と、プレイヤーをつなぐ名前空間。
+    /// あるときは、ミュージックアプリと同じく、バーからプレイヤーが広がって開き、下に引くとバーへ縮んで閉じる
+    /// （iOS 18 からの `navigationTransition(.zoom)`。引いて閉じる動きもシステムが付ける）
+    @Entry var playerZoomNamespace: Namespace.ID? = nil
+}
+
+/// 再生中の曲のバーを、プレイヤーが広がり始める場所にする
+struct PlayerZoomSource: ViewModifier {
+    @Environment(\.playerZoomNamespace) private var namespace
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *), let namespace {
+            content.matchedTransitionSource(id: PlayerZoom.sourceID, in: namespace)
+        } else {
+            content
+        }
+    }
+}
+
+/// プレイヤーを、再生中の曲のバーから広げて出す（名前空間がなければ、ふつうの全画面の出し方）
+struct PlayerZoomDestination: ViewModifier {
+    let namespace: Namespace.ID?
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *), let namespace {
+            content.navigationTransition(.zoom(sourceID: PlayerZoom.sourceID, in: namespace))
+        } else {
+            content
+        }
+    }
+}
+
+enum PlayerZoom {
+    static let sourceID = "nowPlayingBar"
+}
+
+
+/// プレイヤーに出しているジャケット（URL と、作り直しの目印）
+struct ShownArtwork: Equatable {
+    let url: URL?
+    let identity: String
+}
+
+/// プレイヤーのジャケットを描いている大きさ（px）。見張られないので、描くときに書き換えても描き直さない
+final class ArtworkPixelsBox {
+    var pixels = ArtworkCache.bucket(forPoints: 400)
 }

@@ -35,7 +35,7 @@ struct FootnoteLogo: View {
                     .frame(width: size, height: size)
             }
         }
-        .accessibilityLabel("Footnote")
+        .accessibilityLabel("Strolly")
     }
 }
 
@@ -55,11 +55,11 @@ struct FootnoteLockup: View {
         HStack(spacing: size * 0.35) {
             FootnoteLogo(style: .glyph, size: size * 1.55)
                 .foregroundStyle(Self.routeGradient)
-            Text("Footnote")
+            Text("Strolly")
                 .font(.system(size: size, weight: .semibold, design: .default))
                 .foregroundStyle(.primary)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Footnote")
+        .accessibilityLabel("Strolly")
     }
 }

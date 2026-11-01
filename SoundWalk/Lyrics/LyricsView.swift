@@ -1,15 +1,17 @@
+import AVFoundation
 import SoundWalkCore
 import SwiftUI
 
 /// 今歌っている1行だけを出す（ジャケットが背景に溶けていく所に重ねる）。曲名と見間違えないよう、見た目を変えている:
 /// - 中央揃え。入りきらなければ折り返す
-/// - 薄い文字を白く塗り進める（カラオケのように）。文字（単語）ごとの時刻が分かる歌詞は歌に合わせ、
-///   分からなければ、文字の読みの長さ（日本語はおおよその拍、英語などは音節）に合わせて割り振る（`LyricTiming`）。
+/// - 単語・音節の実際の時刻がある行だけ、歌に合わせて薄い文字を白く塗り進める。
+///   行ごとの時刻しかない歌詞は、今の行全体を一度に白くする。
 ///   塗りの先端は、文字の途中まで柔らかい境目で塗る（`LyricSweepText`）
 /// - 入りきらなければ折り返す（lineLimit が nil なら行の数を限らない）
 /// - 少し小さく、丸みのある書体
 /// - 前奏・間奏の間は「…」の3つの点を出し、次の歌い出しまでの時間に合わせて1つずつ明るくする（点の並びはゆっくり呼吸する）
 /// 行が変わると、ミュージックアプリと同じく、その場でぼかしながら少し縮んで消え、次の行がぼけた所から浮かび上がる
+/// - ガラスに載せるとき（`chrome`）は、後ろで重ねて歌う声を、本文とは別の小さなガラスに分けて本文の下に出す
 struct LyricsLine: View {
     let lines: [LyricLine]
     let isPlaying: Bool
@@ -19,6 +21,9 @@ struct LyricsLine: View {
     /// 後ろで重ねて歌う声の書体（本文より小さく）
     var backgroundFont: Font = .system(.subheadline, design: .default).weight(.bold)
     var lineLimit: Int? = 3
+    /// 暗いガラスに載せるときの形。渡すと、後ろで重ねて歌う声は本文のガラスの下に、別の小さなガラスで出す。
+    /// nil なら、ガラスは使う側で敷き、後ろの声は本文の下に小さく添える
+    var chrome: LyricChrome? = nil
 
     /// 実際に聞こえるまでの遅れ（ミリ秒）。再生位置は iPhone の中で直に読むので、音の出口（イヤホンなど）の遅れの分だけ
     /// 歌詞を遅らせる（遅らせないと、次の行がフライングして見える）
@@ -32,7 +37,7 @@ struct LyricsLine: View {
     static let backwardTolerance = 2000
 
     @State private var current: LyricLine?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.reducesMotion) private var reduceMotion
     @AppStorage(LyricsSettings.sweepKey) private var swept = true
 
     private var transition: AnyTransition {
@@ -42,9 +47,52 @@ struct LyricsLine: View {
     private var heardMs: Int { positionMs() - Self.outputLatencyMs }
 
     var body: some View {
-        // その場で入れ替える（行ごとに作り直し、ZStack の中で重ねて出入りさせる）
+        Group {
+            if let chrome {
+                // 後ろで重ねて歌う声は、本文のガラスの下に、別の小さなガラスで出す
+                VStack(spacing: 6) {
+                    mainLine(showsBackground: false)
+                        .lyricChrome(chrome)
+                    if let line = shownLine, !line.isInterlude, !line.background.isEmpty {
+                        backgroundLine(line)
+                            .lyricChrome(chrome.small)
+                            .transition(transition)
+                    }
+                }
+                .animation(.spring(duration: 0.45, bounce: 0), value: shownLine?.background)
+            } else {
+                mainLine(showsBackground: true)
+            }
+        }
+        // 横幅は文字に合わせる（後ろに敷くガラスが、文字に沿うように）
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("歌詞")
+        .accessibilityValue({
+            guard let line = current ?? lines.first, !line.text.isEmpty else { return "間奏" }
+            return line.background.isEmpty ? line.text : "\(line.text)（\(line.background)）"
+        }())
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification).receive(on: RunLoop.main)) { _ in
+            // イヤホン接続で補正が増えたときは、再生位置の揺れを抑える「前の行を保つ」判定を持ち越さない。
+            current = LyricSweep.currentLine(in: lines, heardMs: heardMs, previous: nil)
+        }
+        .task(id: lines) {
+            while !Task.isCancelled {
+                let now = LyricSweep.currentLine(in: lines, heardMs: heardMs, previous: current)
+                if now != current {
+                    withAnimation(.spring(duration: 0.45, bounce: 0)) { current = now }
+                }
+                try? await Task.sleep(for: .milliseconds(isPlaying ? 100 : 500))
+            }
+        }
+    }
+
+    private var shownLine: LyricLine? { current ?? lines.first }
+
+    /// 今の行（行ごとに作り直し、ZStack の中で重ねて出入りさせる）。
+    /// showsBackground が true なら、後ろで重ねて歌う声を本文の下に小さく添える（ミュージックアプリと同じ）
+    private func mainLine(showsBackground: Bool) -> some View {
         ZStack {
-            if let line = current ?? lines.first {
+            if let line = shownLine {
                 TimelineView(.animation(minimumInterval: 1 / 30, paused: !isPlaying || current == nil)) { context in
                     let active = current?.id == line.id
                     if line.isInterlude {
@@ -56,43 +104,70 @@ struct LyricsLine: View {
                                                                                  active: active, swept: swept))
                                 .font(font)
                                 .lineLimit(lineLimit)
-                            // 後ろで重ねて歌う声は、本文の下に小さく（ミュージックアプリと同じ）
-                            if !line.background.isEmpty {
-                                LyricSweepText(text: line.background,
-                                               styles: active ? LyricSweep.backgroundGlyphs(line, heardMs: heardMs, swept: swept)
-                                                              : Array(repeating: LyricGlyphStyle(), count: line.background.count))
-                                    .font(backgroundFont)
-                                    .lineLimit(2)
+                            if showsBackground, !line.background.isEmpty {
+                                backgroundText(line, active: active)
                             }
                         }
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                        // ジャケットの上に重ねても読めるように、文字の形に沿った柔らかい影
-                        .shadow(color: .black.opacity(0.55), radius: 8)
+                        .lyricTextStyle()
                     }
                 }
                 .id(line.id)
                 .transition(transition)
             }
         }
-        // 横幅は文字に合わせる（後ろに敷くガラスが、文字に沿うように）
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("歌詞")
-        .accessibilityValue({
-            guard let line = current ?? lines.first, !line.text.isEmpty else { return "間奏" }
-            return line.background.isEmpty ? line.text : "\(line.text)（\(line.background)）"
-        }())
-        .task(id: lines) {
-            while !Task.isCancelled {
-                let now = LyricSweep.currentLine(in: lines, heardMs: heardMs, previous: current)
-                if now != current {
-                    withAnimation(.spring(duration: 0.45, bounce: 0)) { current = now }
-                }
-                try? await Task.sleep(for: .milliseconds(isPlaying ? 100 : 500))
+    }
+
+    /// 後ろで重ねて歌う声だけ（別のガラスに載せるとき）。行が変わると、本文と同じようにその場で入れ替える
+    private func backgroundLine(_ line: LyricLine) -> some View {
+        ZStack {
+            TimelineView(.animation(minimumInterval: 1 / 30, paused: !isPlaying || current == nil)) { _ in
+                backgroundText(line, active: current?.id == line.id)
+                    .lyricTextStyle()
             }
+            .id(line.id)
+            .transition(transition)
         }
     }
+
+    private func backgroundText(_ line: LyricLine, active: Bool) -> some View {
+        LyricSweepText(text: line.background,
+                       styles: active ? LyricSweep.backgroundGlyphs(line, heardMs: heardMs, swept: swept)
+                                      : Array(repeating: LyricGlyphStyle(), count: line.background.count))
+            .font(backgroundFont)
+            .lineLimit(2)
+    }
 }
+
+/// 1行の歌詞を載せる、暗いガラス（余白と角の丸み）
+struct LyricChrome: Equatable {
+    var horizontal: CGFloat
+    var vertical: CGFloat
+    var cornerRadius: CGFloat
+
+    /// 後ろで重ねて歌う声を載せる、一回り小さなガラス
+    var small: LyricChrome {
+        LyricChrome(horizontal: horizontal * 0.8, vertical: vertical * 0.7, cornerRadius: cornerRadius * 0.8)
+    }
+}
+
+extension View {
+    /// 歌詞を暗いガラスに載せる。文字はガラスの形の内側だけに描く
+    /// （長い行から短い行へ変わる間、消えかけの長い行がガラスからはみ出さない）
+    func lyricChrome(_ chrome: LyricChrome) -> some View {
+        padding(.horizontal, chrome.horizontal)
+            .padding(.vertical, chrome.vertical)
+            .clipShape(RoundedRectangle(cornerRadius: chrome.cornerRadius, style: .continuous))
+            .background { Color.clear.glassCard(cornerRadius: chrome.cornerRadius, tint: .black) }
+    }
+
+    /// 歌詞の文字の並べ方と、ジャケットの上に重ねても読めるように、文字の形に沿った柔らかい影
+    fileprivate func lyricTextStyle() -> some View {
+        multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .shadow(color: .black.opacity(0.55), radius: 8)
+    }
+}
+
 
 /// 歌詞の行の切り替えと塗り（1行の表示と、画面いっぱいの表示で共通）
 enum LyricSweep {
@@ -123,20 +198,22 @@ enum LyricSweep {
     }
 
     /// 文字ごとの塗りの進み（0...1）。今の行でなければすべて0。
-    /// 文字ごとの塗りの時刻（`LyricLine.spans`。単語の時刻か、読みの長さで割り振ったもの）に合わせる。
+    /// 取得元の単語時刻から作った`LyricLine.spans`に合わせる。
     /// swept が false なら、塗り進めずに今の行全体を白にする（設定の「歌詞を塗り進める」）。
-    /// 行ごとの時刻しかない Apple Music の歌詞（`highlightsWholeLine`）も同じ
+    /// 行ごとの時刻しかない歌詞も、取得元を問わず同じ。
     static func brightness(_ line: LyricLine, in lines: [LyricLine], heardMs: Int, active: Bool,
                            swept: Bool = true) -> [CGFloat] {
         let count = line.text.count
         guard active else { return Array(repeating: 0, count: count) }
-        // 行ごとの時刻しかない Apple Music の歌詞は、ミュージックアプリと同じく行全体を一度に明るくする
-        guard swept, !line.highlightsWholeLine else { return Array(repeating: 1, count: count) }
-        // 時刻を決めずに作った行（見本の歌詞など）は、その場で割り振る
-        let spans = line.spans.count == count ? line.spans : LyricsService.spans(for: line, in: lines)
-        let ms = Double(heardMs)
+        guard swept, line.hasWordTiming else { return Array(repeating: 1, count: count) }
+        let spans = line.spans
+        let ms = Double(heardMs + sweepLeadMs)
         return spans.map { CGFloat($0.progress(at: ms)) }
     }
+
+    /// 単語・音節ごとの塗りは、歌よりこれだけ先に進める（ミリ秒）。歌い出しちょうどに塗り始めると、
+    /// 先端の柔らかい境目が文字の外から入ってくる分と、目が動きに気づくまでの分だけ、塗りが歌より遅れて見える
+    static let sweepLeadMs = 150
 
     /// 歌い終わりから次の行までがこれより短ければ、次の行が明るくなるまで今の行を明るいままにする（ミリ秒）
     static let holdGapMs = 1000
@@ -174,11 +251,12 @@ enum LyricSweep {
                        swept: Bool = true) -> [LyricGlyphStyle] {
         let fill = brightness(line, in: lines, heardMs: heardMs, active: active, swept: swept)
         // 今の行でなければ、浮いた形で止めておく（行が終わるとき、浮きの効きをばねで0にして下ろす）
-        guard active else { return fill.map { _ in LyricGlyphStyle(fill: 1, lift: 1) } }
-        guard swept, !line.highlightsWholeLine else { return fill.map { LyricGlyphStyle(fill: $0) } }
+        let animatesWords = swept && line.hasWordTiming
+        guard active else { return fill.map { _ in LyricGlyphStyle(fill: 1, lift: animatesWords ? 1 : 0) } }
+        guard animatesWords else { return fill.map { LyricGlyphStyle(fill: $0) } }
         var styles = fill.map { LyricGlyphStyle(fill: $0, lift: $0 * (2 - $0)) }
         guard line.isSyllableTimed, line.spans.count == styles.count else { return styles }
-        let ms = Double(heardMs)
+        let ms = Double(heardMs + sweepLeadMs)
         for group in emphasisGroups(line) {
             let duration = group.end - group.start
             let amplitude = min(0.55 + (duration - emphasisMinMs) / 2500, 1)
@@ -234,14 +312,16 @@ enum LyricSweep {
 
     /// 後ろで重ねて歌う声の文字ごとの描き方（塗りと浮き）
     static func backgroundGlyphs(_ line: LyricLine, heardMs: Int, swept: Bool = true) -> [LyricGlyphStyle] {
-        backgroundBrightness(line, heardMs: heardMs, swept: swept).map { LyricGlyphStyle(fill: $0, lift: swept ? $0 * (2 - $0) : 0) }
+        let animatesWords = swept && line.hasBackgroundWordTiming
+        return backgroundBrightness(line, heardMs: heardMs, swept: swept)
+            .map { LyricGlyphStyle(fill: $0, lift: animatesWords ? $0 * (2 - $0) : 0) }
     }
 
     /// 後ろで重ねて歌う声の塗りの進み（今の行の間だけ出すので、いつも今の行として塗る）
     static func backgroundBrightness(_ line: LyricLine, heardMs: Int, swept: Bool = true) -> [CGFloat] {
         let count = line.background.count
-        guard swept, !line.highlightsWholeLine, line.backgroundSpans.count == count else { return Array(repeating: 1, count: count) }
-        return line.backgroundSpans.map { CGFloat($0.progress(at: Double(heardMs))) }
+        guard swept, line.hasBackgroundWordTiming else { return Array(repeating: 1, count: count) }
+        return line.backgroundSpans.map { CGFloat($0.progress(at: Double(heardMs + sweepLeadMs))) }
     }
 
     /// 塗り終わった文字は白、先端の文字は途中の明るさ、残りは薄く
@@ -446,9 +526,10 @@ struct LyricsFullView: View {
     @State private var lastManualScroll: Date?
     /// 指で送る動きを最後に受けた時刻。送り終えて指を離したときに、指の下の行のタップとして扱わないために使う
     @State private var lastDragActivity: Date = .distantPast
-    /// 行の高さを測り終えるまでは動かさない（開いた瞬間に流れて見えないように）
+    /// 行の高さを測り終え、開く動き（プレイヤーの歌詞タブへの切り替え）が終わるまでは動かさない。
+    /// 開く途中で行が変わっても、切り替えの動きと行の動きが重ならないように
     @State private var ready = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.reducesMotion) private var reduceMotion
     @AppStorage(LyricsSettings.sweepKey) private var swept = true
     @AppStorage(LyricsSettings.translationKey) private var showsTranslation = true
     @AppStorage(LyricsSettings.transliterationKey) private var showsTransliteration = false
@@ -495,9 +576,14 @@ struct LyricsFullView: View {
             activeIDs = LyricSweep.activeLines(in: lines, heardMs: heardMs, current: current)
             anchorID = current?.id
         }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification).receive(on: RunLoop.main)) { _ in
+            current = LyricSweep.currentLine(in: lines, heardMs: heardMs, previous: nil)
+            activeIDs = LyricSweep.activeLines(in: lines, heardMs: heardMs, current: current)
+            if !isHolding { anchorID = current?.id }
+        }
         .task(id: lines) {
-            // 高さを測り終えてから動かし始める
-            try? await Task.sleep(for: .milliseconds(150))
+            // 高さを測り終え、開く動き（0.4秒ほど）が終わってから動かし始める
+            try? await Task.sleep(for: .milliseconds(450))
             ready = true
             while !Task.isCancelled {
                 let now = LyricSweep.currentLine(in: lines, heardMs: heardMs, previous: current)
@@ -532,9 +618,11 @@ struct LyricsFullView: View {
                 row(line)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { heights[line.id] = $0 }
                     .offset(y: -scroll)
-                    // 今の行より上はすぐ、下の行ほど少しずつ遅れて動く（波のように追いかける）
+                    // 今の行より上はすぐ、下の行ほど少しずつ遅れて動く（波のように追いかける）。
+                    // 波にするのは基準の行が変わったときだけ。場所の高さや行の高さが変わっただけのとき
+                    // （歌詞タブを開く途中など）は、行ごとにばねで揺らさずにそのまま合わせる
                     .animation(ready && !reduceMotion ? Self.lineSpring.delay(delay(index, anchor: anchorIndex)) : nil,
-                               value: scroll)
+                               value: anchorID)
             }
         }
         .padding(.horizontal, 28)
@@ -587,6 +675,8 @@ struct LyricsFullView: View {
         return value
     }
 
+    private var sweepInterval: Double { reduceMotion ? 1 / 30 : 1 / 60 }
+
     @ViewBuilder
     private func row(_ line: LyricLine) -> some View {
         let active = activeIDs.contains(line.id)
@@ -621,14 +711,15 @@ struct LyricsFullView: View {
                 // デュエットの2人目の行は右に寄せる。後ろで重ねて歌う声は、今の行の間だけ下に小さく出す（ミュージックアプリと同じ）
                 let edge: HorizontalAlignment = line.isSecondVoice ? .trailing : .leading
                 VStack(alignment: edge, spacing: 6) {
-                    TimelineView(.animation(minimumInterval: 1 / 60, paused: !(active && isPlaying))) { _ in
+                    // 動きを控えめにするとき（低電力モードなど）は、塗りの描き直しを1秒30回に落とす
+                    TimelineView(.animation(minimumInterval: sweepInterval, paused: !(active && isPlaying))) { _ in
                         LyricSweepText(line: line,
                                        styles: LyricSweep.glyphs(line, in: lines, heardMs: heardMs, active: active, swept: swept),
                                        activeness: active ? 1 : 0)
                     }
                     .font(.system(size: 30, weight: .bold, design: .default))
                     if active, !line.background.isEmpty {
-                        TimelineView(.animation(minimumInterval: 1 / 60, paused: !isPlaying)) { _ in
+                        TimelineView(.animation(minimumInterval: sweepInterval, paused: !isPlaying)) { _ in
                             LyricSweepText(text: line.background,
                                            styles: LyricSweep.backgroundGlyphs(line, heardMs: heardMs, swept: swept))
                         }
@@ -681,7 +772,7 @@ private struct LyricRowButtonStyle: ButtonStyle {
 
 /// 歌詞を探している間に、歌詞と同じ場所に出す。歌詞と同じ書体で、まだ塗られていない文字の薄さにして、ゆっくり明滅させる
 struct LyricsLoadingLabel: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.reducesMotion) private var reduceMotion
     @State private var dim = false
 
     var body: some View {

@@ -1,19 +1,18 @@
-#if DEBUG
 import Foundation
 import MusicKit
 import Observation
 import Security
 import SoundWalkCore
 
-/// Debug専用。Web認証を指定しなければMusicKitの認証で試す。401/403は手動リセットまで止める。
+/// Apple Music の歌詞・動画を取得する共通クライアント。認証情報は端末内の Keychain に保存する。
 @MainActor @Observable
-final class ResearchMusicClient {
-    static let shared = ResearchMusicClient()
+final class AppleMusicWebClient {
+    static let shared = AppleMusicWebClient()
     private(set) var lyricsStatus = "まだ試していません"
     private(set) var motionStatus = "まだ試していません"
     private(set) var lyricsDiagnostics: [String] = []
     private(set) var motionDiagnostics: [String] = []
-    private(set) var revision = ResearchMusicSettings.revision
+    private(set) var revision = AppleMusicWebSettings.revision
     private var denied: Set<String> = []
     private var retryAfter: [String: Date] = [:]
     private struct CachedMotion { let url: URL?; let status: String; let diagnostics: [String]; let expires: Date }
@@ -21,7 +20,7 @@ final class ResearchMusicClient {
     private var activeTraces: [String: UUID] = [:]
     @ObservationIgnored private var webToken: AppleMusicWebBootstrap.Token?
     @ObservationIgnored private var bootstrapTask: Task<AppleMusicWebBootstrap.Token, Error>?
-    private let redirectGuard = ResearchRedirectGuard()
+    private let redirectGuard = AppleMusicRedirectGuard()
     @ObservationIgnored private lazy var session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 10
@@ -31,7 +30,7 @@ final class ResearchMusicClient {
         config.urlCache = nil
         return URLSession(configuration: config, delegate: redirectGuard, delegateQueue: nil)
     }()
-    private let publicRedirectGuard = ResearchRedirectGuard(allowPublicWebRedirects: true)
+    private let publicRedirectGuard = AppleMusicRedirectGuard(allowPublicWebRedirects: true)
     @ObservationIgnored private lazy var publicSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 15
@@ -48,7 +47,9 @@ final class ResearchMusicClient {
 
     private func authenticationSummary(scope: String) -> String {
         if scope == "motion" { return "Web公開クライアント認証（自動）" }
-        let credentials = try? ResearchCredentials.load()
+        let credentials: AppleMusicCredentials?
+        do { credentials = try AppleMusicCredentials.load() }
+        catch { return "保存した認証情報を読み取れません" }
         if let credentials, !credentials.bearer.isEmpty {
             return scope == "lyrics" && !credentials.userToken.isEmpty ? "保存済みBearer＋ユーザートークン" : "保存済みBearer"
         }
@@ -57,24 +58,25 @@ final class ResearchMusicClient {
     }
 
     func saveCredentials(bearer: String, userToken: String) throws {
-        let value = ResearchCredentials(bearer: bearer.trimmingCharacters(in: .whitespacesAndNewlines),
+        let value = AppleMusicCredentials(bearer: bearer.trimmingCharacters(in: .whitespacesAndNewlines),
                                         userToken: userToken.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !(value.bearer.isEmpty && value.userToken.isEmpty),
-              !value.bearer.contains(where: \.isNewline), !value.userToken.contains(where: \.isNewline) else {
-            throw Failure.message("Bearerまたはユーザートークンを入力してください。改行は使えません。")
+              !value.bearer.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !value.userToken.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            throw Failure.message("Bearerまたはユーザートークンを入力してください。改行や制御文字は使えません。")
         }
         try value.save()
         reset()
     }
 
     func deleteCredentials() throws {
-        try ResearchCredentials.delete()
+        try AppleMusicCredentials.delete()
         reset()
     }
 
     func reset() {
         revision += 1
-        UserDefaults.standard.set(revision, forKey: ResearchMusicSettings.revisionKey)
+        UserDefaults.standard.set(revision, forKey: AppleMusicWebSettings.revisionKey)
         denied = []
         retryAfter = [:]
         motionCache = [:]
@@ -89,11 +91,12 @@ final class ResearchMusicClient {
     }
 
     func lyrics(trackID: String) async -> String? {
-        guard ResearchMusicSettings.lyricsEnabled, AppleMusicResearchPayload.isCatalogID(trackID) else { return nil }
+        guard AppleMusicWebSettings.lyricsEnabled, AppleMusicPayload.isCatalogID(trackID) else { return nil }
         let generation = revision
         let traceID = beginTrace(scope: "lyrics", trackID: trackID)
         lyricsStatus = "取得しています…"
         var catalogHasLyrics: Bool?
+        var failedStatuses: [Int] = []
         do {
             let storefront = try await storefront()
             if AppleMusicCatalog.isAuthorized, let song = try? await AppleMusicCatalog.shared.song(id: trackID) {
@@ -107,26 +110,30 @@ final class ResearchMusicClient {
             }
             for kind in ["syllable-lyrics", "lyrics"] {
                 guard !Task.isCancelled, generation == revision else { return nil }
-                guard let url = AppleMusicResearchPayload.url(storefront: storefront, kind: "songs", id: trackID, lyrics: kind) else { return nil }
+                guard let url = AppleMusicPayload.url(storefront: storefront, kind: "songs", id: trackID, lyrics: kind) else { return nil }
                 var plain = URLComponents(url: url, resolvingAgainstBaseURL: false)!
                 plain.queryItems = nil
                 for candidate in [url, plain.url!] {
                     do {
                         let payload = try await request(candidate, scope: "lyrics", traceID: traceID)
-                        guard generation == revision, ResearchMusicSettings.lyricsEnabled else { return nil }
+                        guard generation == revision, AppleMusicWebSettings.lyricsEnabled else { return nil }
                         if let ttml = payload.ttml {
                             if activeTraces["lyrics"] == traceID { lyricsStatus = "\(kind)：TTML取得成功" }
                             return ttml
                         }
                         break
-                    } catch Failure.badQuery { continue }
-                    catch Failure.notFound { break }
+                    } catch Failure.badQuery { failedStatuses.append(400); continue }
+                    catch Failure.notFound { failedStatuses.append(404); break }
                 }
             }
             if generation == revision, activeTraces["lyrics"] == traceID {
-                lyricsStatus = catalogHasLyrics == true
-                    ? "カタログに歌詞あり・TTML取得不可（認証経路を確認してください）"
-                    : "TTMLを取得できませんでした（歌詞の有無・権限は未確定）"
+                let catalog = catalogHasLyrics == true ? "カタログに歌詞あり・" : ""
+                if !failedStatuses.isEmpty, failedStatuses.allSatisfy({ $0 == 400 }) {
+                    lyricsStatus = catalog + "基本要求もHTTP 400で拒否（原因は通信診断で確認）"
+                    record("追加指定なしでもHTTP 400。権限不足・未対応の経路・要求形式のどれかはHTTP状態だけでは判定できません。", scope: "lyrics", traceID: traceID)
+                } else {
+                    lyricsStatus = catalog + "TTML取得不可（現在の経路では歌詞の不在・権限制限を判別できません）"
+                }
             }
         } catch {
             if generation == revision, activeTraces["lyrics"] == traceID, !Task.isCancelled { lyricsStatus = status(error) }
@@ -135,7 +142,7 @@ final class ResearchMusicClient {
     }
 
     func motionArtwork(trackID: String) async -> URL? {
-        guard ResearchMusicSettings.motionEnabled, AppleMusicResearchPayload.isCatalogID(trackID) else { return nil }
+        guard AppleMusicWebSettings.motionEnabled, AppleMusicPayload.isCatalogID(trackID) else { return nil }
         let generation = revision
         let traceID = beginTrace(scope: "motion", trackID: trackID)
         motionStatus = "取得しています…"
@@ -147,12 +154,12 @@ final class ResearchMusicClient {
                 motionDiagnostics += cached.diagnostics
                 return cached.url
             }
-            guard let url = AppleMusicResearchPayload.url(storefront: storefront, kind: "songs", id: trackID) else { return nil }
+            guard let url = AppleMusicPayload.url(storefront: storefront, kind: "songs", id: trackID) else { return nil }
             let song = try await request(url, scope: "motion", traceID: traceID)
             record("曲：\(motionSummary(song.motionInspection(resourceID: trackID)))", scope: "motion", traceID: traceID)
             var video = song.motionURL(resourceID: trackID)
             var albumIDs = song.albumIDs(songID: trackID)
-            var albumStates: [AppleMusicResearchPayload.MotionInspection] = []
+            var albumStates: [AppleMusicPayload.MotionInspection] = []
             if video == nil {
                 if albumIDs.isEmpty, AppleMusicCatalog.isAuthorized {
                     // 拡張応答にalbumsの関連付けが省略されたときだけ、公開MusicKitで同じ曲を解決する。
@@ -160,14 +167,14 @@ final class ResearchMusicClient {
                     lookup.properties = [.albums]
                     if let found = try? await lookup.response().items.first,
                        found.id.rawValue == trackID {
-                        albumIDs = (found.albums ?? []).map { $0.id.rawValue }.filter(AppleMusicResearchPayload.isCatalogID)
+                        albumIDs = (found.albums ?? []).map { $0.id.rawValue }.filter(AppleMusicPayload.isCatalogID)
                     }
                 }
                 record("関連アルバム：\(albumIDs.isEmpty ? "確認できません" : albumIDs.joined(separator: ", "))", scope: "motion", traceID: traceID)
                 for albumID in albumIDs.prefix(2) {
                     try Task.checkCancellation()
                     guard generation == revision,
-                          let albumURL = AppleMusicResearchPayload.url(storefront: storefront, kind: "albums", id: albumID) else { return nil }
+                          let albumURL = AppleMusicPayload.url(storefront: storefront, kind: "albums", id: albumID) else { return nil }
                     do {
                         let album = try await request(albumURL, scope: "motion", traceID: traceID)
                         let state = album.motionInspection(resourceID: albumID)
@@ -181,7 +188,7 @@ final class ResearchMusicClient {
                     }
                 }
             }
-            guard !Task.isCancelled, generation == revision, ResearchMusicSettings.motionEnabled else { return nil }
+            guard !Task.isCancelled, generation == revision, AppleMusicWebSettings.motionEnabled else { return nil }
             let resultStatus: String
             if video != nil {
                 resultStatus = "動画URL取得成功（再生可否は表示時に確認）"
@@ -206,21 +213,21 @@ final class ResearchMusicClient {
     }
 
     private func storefront() async throws -> String {
-        // MusicKitが利用できる場合はユーザーの地域。Web認証だけの場合は研究画面で明示した地域。
+        // MusicKitが利用できる場合はユーザーの地域。Web認証だけの場合は設定で選んだ地域。
         if AppleMusicCatalog.isAuthorized, let country = try? await MusicDataRequest.currentCountryCode {
             return country.lowercased()
         }
-        return UserDefaults.standard.string(forKey: "researchAppleStorefront") ?? "jp"
+        return AppleMusicWebSettings.storefront
     }
 
-    private func request(_ url: URL, scope: String, traceID: UUID) async throws -> AppleMusicResearchPayload {
+    private func request(_ url: URL, scope: String, traceID: UUID) async throws -> AppleMusicPayload {
         try Task.checkCancellation()
         guard !denied.contains(scope) else { throw Failure.message("認証が拒否されています。認証情報を更新して再試行してください。") }
         guard retryAfter[scope, default: .distantPast] <= .now else { throw Failure.message("通信を一時停止しています。1分後に再試行できます。") }
         let generation = revision
         do {
             let data: Data
-            let credentials = try ResearchCredentials.load()
+            let credentials = scope == "lyrics" ? try AppleMusicCredentials.load() : nil
             if scope == "motion" || credentials != nil {
                 record("GET \(url.host ?? "")\(url.path)\(url.query == nil ? "（基本要求）" : "（拡張要求）")", scope: scope, traceID: traceID)
                 var request = URLRequest(url: url)
@@ -236,10 +243,17 @@ final class ResearchMusicClient {
                 let (body, response) = try await session.data(for: request)
                 guard let http = response as? HTTPURLResponse else { throw Failure.message("HTTP応答を確認できませんでした") }
                 record("HTTP \(http.statusCode)", scope: scope, traceID: traceID)
+                // 本文やサーバーの自由文は記録せず、Appleの数値エラーコードだけを表示する。
+                if !(200..<300).contains(http.statusCode),
+                   let payload = try? JSONDecoder().decode(AppleMusicPayload.self, from: body) {
+                    for code in (payload.errors ?? []).prefix(5).compactMap({ $0.code.flatMap(Int.init) }) {
+                        record("Appleエラーコード \(code)", scope: scope, traceID: traceID)
+                    }
+                }
                 try check(http.statusCode, scope: scope, generation: generation)
                 data = body
             } else {
-                guard AppleMusicCatalog.isAuthorized else { throw Failure.message("MusicKitの許可、または研究用の認証情報が必要です") }
+                guard AppleMusicCatalog.isAuthorized else { throw Failure.message("MusicKitの許可、または保存した認証情報が必要です") }
                 var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
                 components.host = "api.music.apple.com"
                 record("MusicKit GET api.music.apple.com\(url.path)\(url.query == nil ? "（基本要求）" : "（拡張要求）")", scope: scope, traceID: traceID)
@@ -247,17 +261,22 @@ final class ResearchMusicClient {
                     data = try await MusicDataRequest(urlRequest: URLRequest(url: components.url!)).response().data
                     record("MusicKit要求成功", scope: scope, traceID: traceID)
                 } catch let error as MusicDataRequest.Error {
-                    record("HTTP \(error.status)", scope: scope, traceID: traceID)
+                    record("HTTP \(error.status)／Appleエラーコード \(error.code)", scope: scope, traceID: traceID)
+                    if case .parameter(let parameter) = error.source,
+                       ["extend", "l[lyrics]", "include", "ids"].contains(parameter) {
+                        record("Appleが示した対象パラメータ：\(parameter)", scope: scope, traceID: traceID)
+                    }
                     try check(error.status, scope: scope, generation: generation)
                     throw Failure.message("MusicKitから取得できませんでした")
                 }
             }
             try Task.checkCancellation()
             guard generation == revision else { throw CancellationError() }
-            let payload = try JSONDecoder().decode(AppleMusicResearchPayload.self, from: data)
+            let payload = try JSONDecoder().decode(AppleMusicPayload.self, from: data)
             if let error = payload.errors?.first {
                 let code = Int(error.status ?? "") ?? 0
-                record("応答内のAPIエラー：status \(code)", scope: scope, traceID: traceID)
+                let apiCode = error.code.flatMap(Int.init).map { "／Appleエラーコード \($0)" } ?? ""
+                record("応答内のAPIエラー：status \(code)\(apiCode)", scope: scope, traceID: traceID)
                 if !(200..<300).contains(code) { try check(code, scope: scope, generation: generation) }
                 throw Failure.message("応答にAPIエラーが含まれています")
             }
@@ -319,7 +338,7 @@ final class ResearchMusicClient {
         if scope == "lyrics" { lyricsDiagnostics.append(text) } else { motionDiagnostics.append(text) }
     }
 
-    private func motionSummary(_ state: AppleMusicResearchPayload.MotionInspection) -> String {
+    private func motionSummary(_ state: AppleMusicPayload.MotionInspection) -> String {
         switch state {
         case .available: return "動画URLあり"
         case .missingResource: return "要求IDに一致するデータなし"
@@ -361,7 +380,7 @@ final class ResearchMusicClient {
 }
 
 /// リダイレクト先に認証ヘッダーを転送しない。レスポンス本文・トークンはログに出さない。
-private final class ResearchRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+private final class AppleMusicRedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let allowPublicWebRedirects: Bool
     init(allowPublicWebRedirects: Bool = false) { self.allowPublicWebRedirects = allowPublicWebRedirects }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -373,9 +392,10 @@ private final class ResearchRedirectGuard: NSObject, URLSessionTaskDelegate, @un
     }
 }
 
-private struct ResearchCredentials: Codable {
+private struct AppleMusicCredentials: Codable {
     let bearer: String
     let userToken: String
+    // 研究版で保存した項目をそのまま継承するため service/account は変更しない。
     private static let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                                kSecAttrService as String: "com.ryotahamaguchi.soundwalk.research",
                                                kSecAttrAccount as String: "apple-music"]
@@ -404,6 +424,5 @@ private struct ResearchCredentials: Codable {
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw keychainError }
     }
-    private static var keychainError: Error { ResearchMusicClient.Failure.message("Keychainを更新・読み取りできませんでした") }
+    private static var keychainError: Error { AppleMusicWebClient.Failure.message("Keychainを更新・読み取りできませんでした") }
 }
-#endif

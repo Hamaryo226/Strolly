@@ -9,7 +9,7 @@ import SwiftUI
 /// 終えたら onboardingCompleted を立てる（設定の「使い方をもう一度見る」で外すと、また出る）
 struct OnboardingView: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.reducesMotion) private var reduceMotion
     @AppStorage("onboardingCompleted") private var completed = false
     @State private var scene: OnboardingScene = .intro
     @State private var sceneStart = Date()
@@ -168,7 +168,7 @@ private struct IntroPage: View {
 /// 2枚目: 曲を聴き始めた所にジャケット、再生位置の印が道の上を進む。下のプレイヤーの進みと地図の印が同じ動きをする
 private struct DiscoverPage: View {
     let sceneStart: Date
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.reducesMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -258,7 +258,7 @@ private struct OnboardingMiniPlayer: View {
 /// できないことも書く（誇張しない）
 private struct RecordingPage: View {
     let sceneStart: Date
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.reducesMotion) private var reduceMotion
     @State private var showsLimits = false
 
     var body: some View {

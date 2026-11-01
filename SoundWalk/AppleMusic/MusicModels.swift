@@ -14,6 +14,8 @@ struct MusicAlbum: Sendable, Equatable {
         let durationMs: Int
         let number: Int
         let disc: Int
+        /// 鳴らせる曲か（発売前のアルバムのまだ出ていない曲は鳴らせない。一覧では薄く「Track 1」のように出す）
+        var isPlayable = true
     }
 
     let id: String
@@ -40,6 +42,8 @@ struct MusicAlbum: Sendable, Equatable {
     var isAppleDigitalMaster = false
     /// ジャケットの背景の色（Apple Music が作品ごとに決めている色。赤・緑・青の 0〜1）。ページの背景の色の元にする
     var artworkBackground: [Double]? = nil
+    /// まだ発売されていない（近日リリース）
+    var isUpcoming = false
 
     var year: String? { releaseDate.map { String($0.prefix(4)) } }
     var hasManyDiscs: Bool { Set(tracks.map(\.disc)).count > 1 }
@@ -65,6 +69,12 @@ struct ArtistPageContent: Sendable, Equatable {
     let imageURL: URL?
     let topTracks: [TopTrack]?
     let albums: [AlbumSummary]?
+    /// ジャンル（「i」のシートに出す）
+    var genres: [String] = []
+    /// 紹介文（「i」のシートに出す。ないアーティストも多い）
+    var notes: String? = nil
+    /// Apple Music が写真ごとに決めている背景の色（sRGB の 0〜1）。ページの背景の色に使う
+    var artworkBackground: [Double]? = nil
 }
 
 /// アーティストのページに並べる作品（中身は開いたときに読む）
@@ -75,6 +85,10 @@ struct AlbumSummary: Sendable, Equatable, Identifiable, Hashable {
     let releaseDate: String?
     let artworkURL: URL?
     var totalTracks: Int?
+    /// 歌詞に露骨な表現を含む（名前の横に「E」の印）
+    var isExplicit = false
+    /// 参加作品では、ページを開いているアーティストではなく作品のアーティストを添える
+    var artistName: String? = nil
 
     var year: String? { releaseDate.map { String($0.prefix(4)) } }
 }
@@ -83,6 +97,8 @@ struct AlbumSummary: Sendable, Equatable, Identifiable, Hashable {
 struct TopTrack: Sendable, Equatable, Identifiable {
     let track: TrackInfo
     let year: String?
+    /// 歌詞に露骨な表現を含む（曲名の横に「E」の印）
+    var isExplicit = false
     var id: String { track.id }
 }
 

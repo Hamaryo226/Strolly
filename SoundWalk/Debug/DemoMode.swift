@@ -2,6 +2,7 @@
 import CoreLocation
 import Foundation
 import SoundWalkCore
+import UIKit
 import SwiftData
 
 /// 開発用のデモモード（デバッグビルドだけ）。実際に使ったときの見た目を、曲を鳴らさずに確かめる。
@@ -15,9 +16,16 @@ enum DemoSettings {
     static let playbackKey = "debugDemoPlayback"
     private static let sessionsKey = "debugDemoSessionIDs"
     static var isPlayerAppearanceDemo: Bool { ProcessInfo.processInfo.arguments.contains("--player-appearance-demo") }
+    static var artistAppearance: ArtistRef? {
+        let args = ProcessInfo.processInfo.arguments
+        guard let index = args.firstIndex(of: "--artist-appearance-demo"), index + 1 < args.count,
+              AppleMusicPayload.isCatalogID(args[index + 1]) else { return nil }
+        return ArtistRef(id: args[index + 1], name: "アーティスト")
+    }
+    static var isAppearanceDemo: Bool { isPlayerAppearanceDemo || artistAppearance != nil || PhotoVideoShareDemo.isEnabled }
 
     static var isPlaybackEnabled: Bool {
-        get { isPlayerAppearanceDemo || UserDefaults.standard.bool(forKey: playbackKey) }
+        get { isAppearanceDemo || UserDefaults.standard.bool(forKey: playbackKey) }
         set { UserDefaults.standard.set(newValue, forKey: playbackKey) }
     }
 
@@ -63,7 +71,8 @@ final class DemoPlayer {
                 TrackInfo(id: record.trackID, title: record.title, artist: record.artist, album: record.album,
                           durationMs: Int(Self.songLength * 1000), artworkURL: record.artworkURL, source: .appleMusic)
             }
-        if fromHistory.count >= 3 { tracks = Array(fromHistory) }
+        // 読み込みを遅らせて確かめるときは、色のジャケットの見本の曲を使う
+        if fromHistory.count >= 3, DemoTracks.artworkDelay == nil { tracks = Array(fromHistory) }
         index = 0
         songZero = Date()
         pausedAtMs = nil
@@ -159,7 +168,34 @@ enum DemoTracks {
         ("坂道と風", "サンプル楽団"), ("Night Avenue", "Sample Band"),
     ].enumerated().map { i, item in
         TrackInfo(id: "demo-\(i)", title: item.0, artist: item.1,
-                  durationMs: Int(DemoPlayer.songLength * 1000), artworkURL: nil, source: .appleMusic)
+                  durationMs: Int(DemoPlayer.songLength * 1000), artworkURL: slowArtwork(i), source: .appleMusic)
+    }
+
+    /// `--demo-artwork-delay <秒>` で起動したときだけ、見本の曲に色のジャケットを付け、読むのを遅らせる
+    /// （ジャケットの読み込みが間に合わないときのスケルトンを確かめる。`ArtworkCache` が待つ）
+    static var artworkDelay: Double? {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let index = arguments.firstIndex(of: "--demo-artwork-delay"), index + 1 < arguments.count else { return nil }
+        return Double(arguments[index + 1])
+    }
+
+    private static func slowArtwork(_ i: Int) -> URL? {
+        guard artworkDelay != nil else { return nil }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("demo-artwork-\(i).png")
+        if !FileManager.default.fileExists(atPath: url.path) {
+            let hues: [CGFloat] = [0.95, 0.58, 0.12, 0.75, 0.33, 0.05]
+            let image = UIGraphicsImageRenderer(size: CGSize(width: 600, height: 600)).image { context in
+                let colors = [UIColor(hue: hues[i % hues.count], saturation: 0.7, brightness: 0.95, alpha: 1).cgColor,
+                              UIColor(hue: hues[i % hues.count] + 0.08, saturation: 0.8, brightness: 0.45, alpha: 1).cgColor]
+                let gradient = CGGradient(colorsSpace: nil, colors: colors as CFArray, locations: [0, 1])!
+                context.cgContext.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 600, y: 600), options: [])
+                let text = "\(i + 1)" as NSString
+                text.draw(at: CGPoint(x: 220, y: 160), withAttributes: [.font: UIFont.boldSystemFont(ofSize: 260),
+                                                                      .foregroundColor: UIColor.white])
+            }
+            try? image.pngData()?.write(to: url)
+        }
+        return url
     }
 }
 
@@ -189,7 +225,17 @@ enum DemoLyrics {
     <p begin="25.500" end="28.000" itunes:key="L6" ttm:agent="v1">一時停止すると止まる（止まる）</p></div></body></tt>
     """
 
-    static let lines: [LyricLine] = LyricsService.parseTTML(ttml) ?? []
+    static let lines: [LyricLine] = {
+        if ProcessInfo.processInfo.arguments.contains("--lyrics-line-timing-demo") {
+            // LRCの行時刻だけで、推定の塗り・浮き・後ろの声の塗りが出ないことを確かめる。
+            return LyricsService.parse("""
+            [00:05.00]行全体を同じ明るさで表示
+            [00:20.00]文字の塗りは進めません（進めません）
+            [00:40.00]行の切り替えは時刻に同期
+            """) ?? []
+        }
+        return LyricsService.parseTTML(ttml) ?? []
+    }()
 }
 
 // MARK: - デモの記録

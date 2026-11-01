@@ -21,6 +21,8 @@ final class RecordingCoordinator {
 
     /// 再生中で位置を連続で取っているか（何も再生していない間は止めている）
     private(set) var isLocating = true
+    private(set) var isPausedAtHome = false
+    private var recordingCrossfade: TimeInterval = 0
     /// 今日歩いた軌跡（地図に薄く描く）。間が空いたところで分ける
     private(set) var trail: [[CLLocationCoordinate2D]] = []
     /// 地図に描く軌跡（trail の点を、見た目が変わらない程度に減らしたもの。地図の描き直しを軽くする）。
@@ -75,10 +77,15 @@ final class RecordingCoordinator {
         self.source = source
         self.processingQueue = processingQueue
         self.locationRecorder = locationRecorder
+        HomePresence.shared.onChange = { [weak self] in self?.homePresenceChanged() }
+        locationRecorder.onFix = { HomePresence.shared.observe($0) }
+
     }
 
     func start(crossfade: TimeInterval) {
         guard !isRecording else { return }
+        recordingCrossfade = crossfade
+        isPausedAtHome = HomePresence.shared.pausesRecording
         let now = Date()
         let session = RecordingSession(startedAt: now)
         context.insert(session)
@@ -94,6 +101,7 @@ final class RecordingCoordinator {
         loadTodayTrail()
 
         let locations = locationRecorder.start()
+        setLocating(!isPausedAtHome)
         locationTask = Task { [weak self] in
             for await location in locations {
                 self?.record(location)
@@ -188,7 +196,7 @@ final class RecordingCoordinator {
         AppEventLog.record("recordingStopped")
 
         let now = Date()
-        if let events = tracker?.finish(at: now) { apply(events) }
+        if !HomePresence.shared.pausesRecording, let events = tracker?.finish(at: now) { apply(events) }
         session?.endedAt = now
         if let sessionID = session?.id {
             processingQueue.flush(sessionID: sessionID)
@@ -239,9 +247,31 @@ final class RecordingCoordinator {
     // MARK: - 精度の切り替え
 
     private func setLocating(_ locating: Bool) {
+        let locating = locating && !HomePresence.shared.pausesRecording
+        guard isLocating != locating || locationRecorder.isActive != locating else { return }
         isLocating = locating
         locationRecorder.setActive(locating)
         AppEventLog.record("locating", locating ? "on" : "off")
+    }
+
+    /// 自宅の出入りで保存するセッションを分ける。在宅前後の位置が1本の線でつながらないようにする。
+    private func homePresenceChanged() {
+        let paused = HomePresence.shared.pausesRecording
+        guard isRecording, paused != isPausedAtHome else { return }
+        if !isPausedAtHome, let events = tracker?.finish(at: Date()) { apply(events) }
+        session?.endedAt = Date()
+        if let id = session?.id { processingQueue.flush(sessionID: id) }
+        let next = RecordingSession(startedAt: Date())
+        context.insert(next)
+        session = next
+        tracker = PlaybackTracker(recordingStartedAt: next.startedAt, config: TrackerConfig(crossfade: recordingCrossfade))
+        lastStoredSnapshot = nil
+        lastSnapshotWasIdle = false
+        lastTrailAt = nil
+        checkpointTask?.cancel()
+        isPausedAtHome = paused
+        setLocating(!paused)
+        save()
     }
 
     /// 前面に出たとき。裏で起こされて始めた位置の連続取得を、前面でかけ直す
@@ -251,7 +281,10 @@ final class RecordingCoordinator {
             displayTrailIsStale = false
         }
         guard isRecording else { return }
+        HomePresence.shared.requestFix()
         locationRecorder.restartInForeground()
+        // 裏にいた間に曲が変わっていても、次の読み取り（2秒ごと）を待たずにすぐ今の曲を読む
+        restartPlayback()
     }
 
     private func updatePrecision(with snapshot: PlaybackSnapshot) {
@@ -379,7 +412,7 @@ final class RecordingCoordinator {
 
     private func record(_ location: CLLocation) {
         activity.locations += 1
-        guard let session else { return }
+        guard !HomePresence.shared.pausesRecording, let session else { return }
         let sample = LocationSample(
             sessionID: session.id,
             timestamp: location.timestamp,
@@ -405,6 +438,12 @@ final class RecordingCoordinator {
         lastSnapshot = snapshot
         lastSnapshotReceivedAt = Date()
         updatePrecision(with: snapshot)
+        // 再生画面は使えるまま、在宅中の位置・再生履歴は保存しない
+        if HomePresence.shared.pausesRecording {
+            _ = tracker?.ingest(snapshot)
+            nowPlaying = tracker?.nowPlaying
+            return
+        }
         // 常時記録では何も再生していない時間が長いので、「何も再生していない」は切り替わりのときだけ残す
         let isIdle = snapshot.content == nil
         // 再生状態はこまめに届くので、残すのは状態が変わったときと、一定の間隔（12秒）ごとだけにする

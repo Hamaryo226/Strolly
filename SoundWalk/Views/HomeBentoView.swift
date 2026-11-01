@@ -5,9 +5,9 @@ import SwiftUI
 
 /// ホーム。アプリの今の様子を、大きさの違うタイルを組み合わせた並び（弁当グリッド）で手短に見せる:
 /// - 再生中の曲（タップでプレイヤー）
-/// - 今日の足跡の小さな地図（タップで地図のページ）・今日記録した曲数・歩いた距離
+/// - 今日の足跡の小さな地図（タップで地図のページ）・今日記録した曲数・移動した距離
 /// - 最近記録した曲（タップで記録の一覧）
-/// - 今週いちばん聴いたアーティスト（写真を背景に。タップでアーティストのページ）・
+/// - 今週いちばん聴いたアーティスト（写真を背景に。タップでリスニング分析のページ）・
 ///   Apple Music（最近聴いた曲のジャケットを並べた背景。タップで Apple Music のページ）
 struct HomeBentoView: View {
     var onOpenPlayer: () -> Void = {}
@@ -15,10 +15,10 @@ struct HomeBentoView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.showAppPage) private var showAppPage
     @Environment(\.zoomToAppPage) private var zoomToAppPage
-    @Environment(\.openMusicRoute) private var openMusicRoute
-    /// 今週いちばん聴いたアーティスト（Apple Music のカタログで見つかれば、写真と ID）
-    @State private var topArtistInfo: ArtistRef?
+    /// 今週いちばん聴いたアーティストの写真（Apple Music のカタログで見つかれば）
     @State private var topArtistImage: URL?
+    /// リスニング分析のページを開いているか
+    @Remembered("stats") private var showsStats = false
     /// タップしたタイルの枠（画面全体の座標）。移る先のページをここから広げる。
     /// スクロールのたびに変わるので、画面の描き直しを起こさない入れ物に覚えておく（`@State` の値に入れると、
     /// 送っている間ずっとホーム全体を描き直し、地図の線や記録の集計も毎回作り直して重くなる）
@@ -29,11 +29,32 @@ struct HomeBentoView: View {
     @State private var loadedPlays: [TrackPlayRecord] = []
     /// 読んだときの、記録を消した回数（`RecordChanges.deletions`）
     @State private var loadedDeletions = 0
+    /// 前面に戻ったとき・ホームに戻ったときに、プレイヤーから直に読んだ今の曲。
+    /// 記録の側の今の曲（2秒ごとに読む）が追いつくまで、前の曲の代わりにこれを出す
+    @State private var freshTrack: TrackInfo?
+    @Environment(\.scenePhase) private var scenePhase
+    /// iPhone Duo を開いたとき（内側の大きな画面）・iPad の幅。タイルを大きくし、横に広がりすぎないようにする
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    private var isWide: Bool { horizontalSizeClass == .regular }
+    /// 画面の大きさ（広い画面が縦長か横長か）
+    @State private var pageSize: CGSize = .zero
 
     private static let spacing: CGFloat = 12
     private static let corner: CGFloat = 22
 
     private var coordinator: RecordingCoordinator { model.coordinator }
+    /// 再生中のタイルに出す曲。記録の側がまだ前の曲なら、プレイヤーから直に読んだ曲（前の曲が一瞬出ないように）
+    private var shownTrack: TrackInfo? {
+        let now = coordinator.nowPlaying
+        return freshTrack.flatMap { fresh in now.map { $0.track.id == fresh.id ? $0.track : fresh } } ?? now?.track
+    }
+
+    /// プレイヤーから今の曲を直に読む。記録の側がもう同じ曲なら持たない（持つと、次の曲へ進んだときに残る）
+    private func readFreshTrack() {
+        let fresh = model.currentTrackPreview()
+        freshTrack = fresh?.id == coordinator.nowPlaying?.track.id ? nil : fresh
+    }
+
     /// 読んだ記録。ほかの画面で記録を消したあとは、読み直すまで空（消えた記録に触らない）
     private var plays: [TrackPlayRecord] {
         loadedDeletions == RecordChanges.shared.deletions ? loadedPlays : []
@@ -45,44 +66,69 @@ struct HomeBentoView: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: Self.spacing) {
-                nowPlayingTile
-                HStack(spacing: Self.spacing) {
-                    mapTile
+            Group {
+                if isWide && pageSize.width > pageSize.height {
+                    // 広い横長の画面（iPhone Duo を開いて横にしたとき）: 2列に並べて、1画面に収める
                     VStack(spacing: Self.spacing) {
-                        statTile(value: "\(today.count)", unit: "曲", label: "今日記録した曲",
-                                 symbol: "music.note.list", tint: .pink)
-                        statTile(value: distanceText.value, unit: distanceText.unit, label: "曲を聴きながら歩いた距離",
-                                 symbol: "figure.walk", tint: .blue)
+                        header
+                        HStack(alignment: .top, spacing: Self.spacing) {
+                            VStack(spacing: Self.spacing) {
+                                nowPlayingTile
+                                mapRow.frame(height: 300)
+                            }
+                            VStack(spacing: Self.spacing) {
+                                recentTile
+                                pickRow.frame(height: 260)
+                            }
+                        }
                     }
+                    .frame(maxWidth: 1200)
+                } else {
+                    VStack(spacing: Self.spacing) {
+                        header
+                        nowPlayingTile
+                        mapRow.frame(height: isWide ? 320 : 240)
+                        recentTile
+                        // ミュージックアプリの「あなたへのピックアップ」のカードのように縦長に
+                        pickRow.frame(height: isWide ? 300 : 230)
+                    }
+                    // 広い縦長の画面（iPhone Duo を開いたとき）では、横に伸びすぎないようにする
+                    .frame(maxWidth: isWide ? 960 : .infinity)
                 }
-                .frame(height: 240)
-                recentTile
-                HStack(spacing: Self.spacing) {
-                    topArtistTile
-                    appleMusicTile
-                }
-                // ミュージックアプリの「あなたへのピックアップ」のカードのように縦長に
-                .frame(height: 230)
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, isWide ? 24 : 16)
             .padding(.bottom, 16)
+            .frame(maxWidth: .infinity)
         }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { pageSize = $0 }
         .background(Color(uiColor: .systemGroupedBackground))
+        // 見出しと設定のボタンは中身の先頭に置き、ページと一緒に送る（上のバーは出さない）。
+        // 画面名は、移った先の戻るボタンの名前のために残す
         .navigationTitle("ホーム")
-        .navigationBarTitleDisplayMode(.large)
-        .toolbar {
-            // 設定と再生履歴（地図の画面から移した）
-            ToolbarItem(placement: .topBarTrailing) {
-                NavigationLink {
-                    HistoryView()
-                } label: {
-                    Image(systemName: "gearshape")
-                }
-                .accessibilityLabel("設定と再生履歴")
-            }
-        }
+        // 上のバーは隠していても、大きな見出しのままだと、下に引いたときに見えない見出しの分（約53pt）だけ
+        // 戻りが途中で止まり、あとから跳ねて戻る。小さな見出しにして、引いた分だけまっすぐ戻す
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .navigationBar)
         .task(id: RecordChanges.shared.version) { loadPlays() }
+        .scopedDestination(isPresented: $showsStats, "stats") { ListeningStatsView(onOpenPlayer: onOpenPlayer) }
+    }
+
+    /// ページの先頭: 見出しと、設定と再生履歴のボタン（地図の画面から移した）。ページと一緒に送られる
+    private var header: some View {
+        HStack(alignment: .center) {
+            PageHeading("ホーム")
+            NavigationLink {
+                HistoryView()
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 19, weight: .medium))
+                    .frame(width: 44, height: 44)
+                    .glassCircle()
+            }
+            .accessibilityLabel("設定と再生履歴")
+        }
+        .padding(.top, 8)
+        .padding(.bottom, -4)
     }
 
     /// この1週間の曲と、新しい200曲を読み、多い方を使う（どちらも新しい順なので、多い方がもう一方を含む）
@@ -102,14 +148,38 @@ struct HomeBentoView: View {
 
     // MARK: - タイル
 
+    /// 今日の地図と、今日の数字（曲数・移動した距離）
+    private var mapRow: some View {
+        HStack(spacing: Self.spacing) {
+            mapTile
+            VStack(spacing: Self.spacing) {
+                statTile(value: "\(today.count)", unit: "曲", label: "今日記録した曲",
+                         symbol: "music.note.list", tint: .pink)
+                statTile(value: distanceText.value, unit: distanceText.unit, label: "曲を聴きながら移動した距離",
+                         symbol: "figure.walk", tint: .blue)
+            }
+            // 広い画面では地図を広く取り、数字のタイルは決まった幅に
+            .frame(width: isWide ? 240 : nil)
+        }
+    }
+
+    /// 今週よく聴いたアーティストと Apple Music
+    private var pickRow: some View {
+        HStack(spacing: Self.spacing) {
+            topArtistTile
+            appleMusicTile
+        }
+    }
+
     /// 再生中の曲（大きく、ジャケットの上に）
     private var nowPlayingTile: some View {
         let now = coordinator.nowPlaying
+        let track = shownTrack
         return Button {
-            if now != nil { onOpenPlayer() } else { open(.music, from: "nowPlaying") }
+            if now != nil { onOpenPlayer() } else { showAppPage?(.music) }
         } label: {
             HStack(spacing: 16) {
-                Artwork(url: now?.track.artworkURL, size: 116, cornerRadius: 12)
+                Artwork(url: track?.artworkURL, size: 116, cornerRadius: 12)
                     .shadow(color: .black.opacity(0.15), radius: 8, y: 4)
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
@@ -120,10 +190,10 @@ struct HomeBentoView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.pink)
                     }
-                    Text(now?.track.title ?? "曲を流して歩きましょう")
+                    Text(track?.title ?? "曲を流して歩きましょう")
                         .font(.title3.bold())
                         .lineLimit(2)
-                    Text(now?.track.artist ?? "Apple Musicで曲を探す")
+                    Text(track?.artist ?? "Apple Musicで曲を探す")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -137,7 +207,13 @@ struct HomeBentoView: View {
         }
         .buttonStyle(TileButtonStyle())
         .accessibilityHint(now == nil ? "Apple Musicのページへ" : "プレイヤーを開く")
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { tileFrames.frames["nowPlaying"] = $0 }
+        .onAppear { readFreshTrack() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { readFreshTrack() }
+        }
+        // 記録の側の曲が変わったら、直に読んだ曲はもう古い（追いついた・さらに次の曲へ進んだ、のどちらでも）。
+        // 同じ曲のときだけ消すと、読んだあとに次の曲へ進んだとき、前に読んだ曲が出たままになる
+        .onChange(of: now?.track.id) { freshTrack = nil }
     }
 
     /// 今日の足跡の小さな地図（触っても動かない。タップで地図のページへ）
@@ -162,8 +238,7 @@ struct HomeBentoView: View {
                     .background(.regularMaterial, in: Capsule())
                     .padding(10)
             }
-            .clipShape(RoundedRectangle(cornerRadius: Self.corner, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: Self.corner, style: .continuous))
+            .cardShape(Self.corner)
         }
         .buttonStyle(TileButtonStyle())
         .accessibilityLabel("今日の地図")
@@ -238,11 +313,11 @@ struct HomeBentoView: View {
 
     /// 今週いちばん聴いたアーティスト。ミュージックアプリの「あなたへのピックアップ」のアルバムのカードと同じく、
     /// 写真をカードいっぱいに敷き、下の方は写真をぼかしながら写真の色へ溶かして、その上に小さな見出し・太い名前・曲数を置く。
-    /// 写真が読めなければ、そのアーティストの曲のジャケット。タップするとアーティストのページへ
+    /// 写真が読めなければ、そのアーティストの曲のジャケット。タップすると、記録から集計したリスニング分析のページへ
     private var topArtistTile: some View {
         let top = topArtist
         return Button {
-            if let artist = topArtistInfo { openMusicRoute?(.artist(artist)) }
+            showsStats = true
         } label: {
             ZStack(alignment: .bottomLeading) {
                 PhotoCardBackground(url: topArtistImage ?? top?.artworkURL, fallback: [.orange, .pink])
@@ -266,28 +341,22 @@ struct HomeBentoView: View {
             .cardShape(Self.corner)
         }
         .buttonStyle(TileButtonStyle())
-        .disabled(topArtistInfo == nil)
         .accessibilityElement(children: .combine)
-        .accessibilityHint(topArtistInfo == nil ? "" : "アーティストのページへ")
+        .accessibilityHint("リスニング分析のページへ")
         .task(id: top?.name) { await loadTopArtist(top) }
     }
 
     /// Apple Music のページへ。ミュージックアプリの「New Music」のカードと同じく、ぼけたピンクの面に、
-    /// 右上に公式のアイコン、真ん中に大きな白い名前、下に最近聴いたアーティストを並べる
+    /// 真ん中に白い Apple Music のロゴ、下に最近聴いたアーティストを並べる
     private var appleMusicTile: some View {
-        Button { open(.music, from: "appleMusic") } label: {
+        // 下のタブで「ミュージック」を選んだときと同じく、広げずにそのまま切り替える
+        Button { showAppPage?(.music) } label: {
             VStack(alignment: .leading, spacing: 2) {
-                    HStack {
-                        Spacer()
-                        AppleMusicMark(size: 24)
-                            .accessibilityHidden(true)
-                    }
                     Spacer(minLength: 0)
-                    Text("Apple\nMusic")
-                        .font(.system(size: 28, weight: .bold))
-                        .multilineTextAlignment(.center)
+                    // 新しい Apple Music のロゴ（りんごと「music」。`AppleMusicWordmark`）を真ん中に大きく
+                    AppleMusicWordmark(size: 30)
                         .foregroundStyle(.white)
-                        .minimumScaleFactor(0.7)
+                        .accessibilityHidden(true)
                         .frame(maxWidth: .infinity)
                     Spacer(minLength: 6)
                     Text(recentArtists.isEmpty ? "おすすめ・検索" : "最近聴いた")
@@ -307,7 +376,6 @@ struct HomeBentoView: View {
         }
         .buttonStyle(TileButtonStyle())
         .accessibilityLabel("Apple Music")
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { tileFrames.frames["appleMusic"] = $0 }
         .accessibilityHint("Apple Musicのページへ")
     }
 
@@ -331,12 +399,10 @@ struct HomeBentoView: View {
 
     /// いちばん聴いたアーティストの写真を Apple Music のカタログから読む（そのアーティストの曲から、曲のアーティストをたどる）
     private func loadTopArtist(_ top: (name: String, count: Int, trackID: String?, artworkURL: URL?)?) async {
-        topArtistInfo = nil
         topArtistImage = nil
         guard let top, let trackID = top.trackID, MusicLinks.isCatalogID(trackID) else { return }
         let artists = await AppleMusicCatalog.shared.artists(ofTrack: trackID)
-        guard let artist = artists.first(where: { LyricsQuery.matches($0.name, top.name) }) ?? artists.first else { return }
-        topArtistInfo = artist
+        guard let artist = artists.first(where: { MusicTextMatching.matches($0.name, top.name) }) ?? artists.first else { return }
         topArtistImage = try? await AppleMusicCatalog.shared.artistPage(id: artist.id).imageURL
     }
 
@@ -376,11 +442,17 @@ private final class TileFrames {
 }
 
 private extension View {
-    /// タイルの下地（グループの背景の上に浮かぶ、角の丸い面）
+    /// タイルの下地。Liquid Glass の角の丸い面（iOS 26 より前は、グループの背景の上に浮かぶ面）
+    @ViewBuilder
     func tile() -> some View {
-        background(Color(uiColor: .secondarySystemGroupedBackground),
-                   in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        if #available(iOS 26.0, *) {
+            glassEffect(.regular.interactive(), in: shape)
+                .contentShape(shape)
+        } else {
+            background(Color(uiColor: .secondarySystemGroupedBackground), in: shape)
+                .contentShape(shape)
+        }
     }
 }
 
@@ -398,7 +470,8 @@ private struct PhotoCardBackground: View {
             if let url {
                 // 写真の大きさでカードが広がらないよう、カードの大きさの面に重ねて切り抜く
                 Color.clear.overlay {
-                    AsyncImage(url: url) { image in
+                    SizedArtworkImage(url: url) { phase in
+                        if let image = phase.image {
                         image.resizable().scaledToFill()
                             // 下の方だけ、ぼかした写真を重ねる（だんだん強くぼける）
                             .overlay {
@@ -409,8 +482,7 @@ private struct PhotoCardBackground: View {
                                                          startPoint: .top, endPoint: .bottom))
                             }
                             .transition(.opacity)
-                    } placeholder: {
-                        Color.clear
+                        } else { Color.clear }
                     }
                 }
                 .clipped()
@@ -450,14 +522,23 @@ private struct AppleMusicCardBackground: View {
 }
 
 private extension View {
-    /// 写真のカードの形（角を丸め、ミュージックアプリのカードと同じく細い縁を付ける）
+    /// 写真・地図のカードの形。中身を少し内側で角丸に切り抜き、その周りを Liquid Glass の縁で包む
+    /// （中身がカードいっぱいだとガラスが隠れるので、縁の分だけ内側に入れる）。
+    /// iOS 26 より前は、角を丸めて細い縁を付けるだけ
+    @ViewBuilder
     func cardShape(_ corner: CGFloat) -> some View {
-        clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: corner, style: .continuous)
-                    .strokeBorder(.white.opacity(0.12), lineWidth: 0.5)
-            }
-            .contentShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+        let outer = RoundedRectangle(cornerRadius: corner, style: .continuous)
+        if #available(iOS 26.0, *) {
+            let inset: CGFloat = 5
+            clipShape(RoundedRectangle(cornerRadius: corner - inset, style: .continuous))
+                .padding(inset)
+                .glassEffect(.regular.interactive(), in: outer)
+                .contentShape(outer)
+        } else {
+            clipShape(outer)
+                .overlay { outer.strokeBorder(.white.opacity(0.12), lineWidth: 0.5) }
+                .contentShape(outer)
+        }
     }
 }
 

@@ -10,14 +10,13 @@ struct MotionArtwork: View {
     var isPlaying = true
     var onVideoReady: (Bool) -> Void = { _ in }
     @Environment(\.scenePhase) private var phase
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    @Environment(\.reducesMotion) private var reduceMotion
 
     var body: some View {
         Artwork(url: artworkURL, size: side, cornerRadius: cornerRadius)
             .overlay {
-                if let videoURL, !reduceMotion, !lowPower, phase == .active {
-                    ReadyMotionVideo(url: videoURL, isPlaying: isPlaying, onReady: onVideoReady)
+                if let videoURL, !reduceMotion, phase == .active {
+                    MotionArtworkVideo(url: videoURL, isPlaying: isPlaying, onReady: onVideoReady)
                         .id(videoURL)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
@@ -25,22 +24,20 @@ struct MotionArtwork: View {
             }
             .frame(width: side, height: side)
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
-                lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-            }
     }
 }
 
-private struct ReadyMotionVideo: View {
+struct MotionArtworkVideo: View {
     let url: URL
     let isPlaying: Bool
     let onReady: (Bool) -> Void
+    var fadeDuration: Double = 0.35
     @State private var ready = false
 
     var body: some View {
         MotionVideoSurface(url: url, isPlaying: isPlaying) { ready = $0; onReady($0) }
             .opacity(ready ? 1 : 0)
-            .animation(.easeInOut(duration: 0.35), value: ready)
+            .animation(.easeInOut(duration: fadeDuration), value: ready)
             .onDisappear { onReady(false) }
     }
 }
@@ -104,9 +101,11 @@ private struct MotionVideoSurface: UIViewRepresentable {
                 }
                 failureObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime,
                                                                          object: nil, queue: .main) { [weak self] notification in
-                    guard let self, let item = notification.object as? AVPlayerItem,
-                          self.player?.items().contains(where: { $0 === item }) == true else { return }
-                    self.fail()
+                    MainActor.assumeIsolated {
+                        guard let self, let item = notification.object as? AVPlayerItem,
+                              self.player?.items().contains(where: { $0 === item }) == true else { return }
+                        self.fail()
+                    }
                 }
                 timeout = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .seconds(15))

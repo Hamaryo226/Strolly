@@ -16,6 +16,8 @@ struct SoundWalkApp: App {
             let model = AppModel(container: container)
             _model = State(initialValue: model)
             AppDelegate.onTerminate = { model.applicationWillTerminate() }
+            // 画面が固まったときの手がかりを、開発用のログに残す
+            MainThreadHangMonitor.start()
             PlaybackAudioSession.start()
             EnergyMetrics.shared.start()
             ListenTogether.shared.startListening()
@@ -34,6 +36,7 @@ struct SoundWalkApp: App {
         WindowGroup {
             RootView()
                 .environment(model)
+                .modifier(ReducesMotionProvider())
         }
         .modelContainer(container)
     }
@@ -106,5 +109,25 @@ extension View {
     func portraitLocked() -> some View {
         onAppear { OrientationLock.lockPortrait() }
             .onDisappear { OrientationLock.unlock() }
+    }
+}
+
+extension EnvironmentValues {
+    /// 動きを控えめにするか。視差効果を減らす設定に加えて、低電力モードの間も控えめにする（電池を持たせるため）。
+    /// 画面ではこちらを見る（`accessibilityReduceMotion` を直接見ない）
+    @Entry var reducesMotion = false
+}
+
+/// 視差効果を減らす設定と低電力モードを見て、`reducesMotion` を下の画面に渡す
+private struct ReducesMotionProvider: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.reducesMotion, reduceMotion || lowPower)
+            .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: RunLoop.main)) { _ in
+                lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+            }
     }
 }

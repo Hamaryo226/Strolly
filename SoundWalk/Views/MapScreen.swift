@@ -11,10 +11,15 @@ struct MapScreen: View {
     @Environment(AppModel.self) private var model
     /// 横向き（高さが詰まっている）。シートの代わりに左に浮かべるパネルで曲を出し、再生中のバーも左に寄せる
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    /// 広い画面（iPhone Duo を開いたとき・iPad）。縦でも横でも、シートの代わりに左のパネルを使う
+    /// （広い画面ではシートが真ん中に浮かぶ形になり、地図を隠してしまう）
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     /// 横に送るページ（`AppPager`）の中で、今このページが出ているか。隠れたら選んでいる曲のシートを閉じる
     @Environment(\.isAppPageActive) private var isPageActive
     /// ほかのページからプレイヤーを出してほしいときの合図
     @Environment(\.playerRequest) private var playerRequest
+    /// 再生中の曲のバーからプレイヤーを広げて出す（タブバーのあるとき）
+    @Environment(\.playerZoomNamespace) private var playerZoom
     @Environment(\.showsNowPlayingBar) private var showsNowPlayingBar
     @Environment(\.openMusicRoute) private var openMusicRoute
 
@@ -59,7 +64,7 @@ struct MapScreen: View {
     @State private var browseBarHeight: CGFloat = 0
     @State private var mapVisibleHeight: CGFloat = 0
     /// プレイヤーから移った、アルバム・アーティストのページ
-    @State private var musicRoute: MusicRoute?
+    @Remembered("route") private var musicRoute: MusicRoute? = nil
     /// 再生中のバーをタップしたときのプレイヤー
     @State private var showsPlayer = false
     /// プレイヤーを開いている（開こうとしている）間。プレイヤーは縦に固定するので、横向きで曲を選んだまま開くと
@@ -109,13 +114,16 @@ struct MapScreen: View {
     @State private var bottomSafeArea: CGFloat = 0
 
     private var coordinator: RecordingCoordinator { model.coordinator }
+    /// 過去の記録を見ているか（「すべて」か記録閲覧モード）
+    private var isShowingHistory: Bool { showAllDays || isBrowsing }
     private var selected: PlayOverlay? { overlays.first { $0.id == selectedID } }
 
     var body: some View {
         MapReader { proxy in
             ZStack {
             Map(position: $position) {
-                UserAnnotation()
+                // 過去の記録（「すべて」・記録閲覧モード）を見ている間は、今いる所を出さない
+                if !isShowingHistory { UserAnnotation() }
                 trailContent
                 if isHeatmapShown {
                     heatContent
@@ -127,7 +135,7 @@ struct MapScreen: View {
             // iOS 27 の MapKit が上端に付ける帯を消す（代わりに TopEdgeBlur のなめらかなぼかしを出す）
             .background(MapEdgeEffectRemover().frame(width: 0, height: 0))
             .mapControls {
-                MapUserLocationButton()
+                if !isShowingHistory { MapUserLocationButton() }
                 MapCompass()
                 MapScaleView()
             }
@@ -188,7 +196,7 @@ struct MapScreen: View {
         }
         // プレイヤーの曲名・アーティスト名から移る、アルバム・アーティストのページ（下に再生中のバー。タップするとプレイヤーを開く）。
         // そのページの中からさらに移るとき（アーティストのページから作品へ、など）も同じページを使う
-        .navigationDestination(item: $musicRoute) { musicPage($0) }
+        .scopedDestination(item: $musicRoute, "route") { musicPage($0) }
         .nearbySongsSheet($nearby)
         .task(id: HeatmapKey(shown: isHeatmapShown, version: RecordChanges.shared.version)) { await loadHeatmap() }
         // 詳細シートとは別の画面に付ける（同じ画面に2つ付けると片方しか出ない）
@@ -199,7 +207,10 @@ struct MapScreen: View {
                 .fullScreenCover(isPresented: $showsPlayer, onDismiss: {
                     isPlayerUp = false
                 }) {
-                    PlayerSheet(onClose: { showsPlayer = false }, onShow: showMusic)
+                    PlayerSheet(onClose: { showsPlayer = false }, systemDismiss: playerZoom != nil, onShow: showMusic)
+                        .modifier(PlayerZoomDestination(namespace: playerZoom))
+                        // 地図のページの上端の指定（`softTopEdge()`）を、プレイヤーには持ち込まない
+                        .systemTopEdge()
                         .presentationBackground(.clear)
                         // 実際に画面に出ているか。閉じた知らせ（onDismiss）が届かなくても、消えたらフラグを戻す
                         .onAppear { isPlayerOnScreen = true }
@@ -376,7 +387,8 @@ struct MapScreen: View {
 
     private var isSheetPresented: Bool { selected != nil || clusterIDs != nil }
 
-    private var isLandscape: Bool { verticalSizeClass == .compact }
+    /// 左にパネルを浮かべる作り（横向きの iPhone・iPhone Duo を折りたたんだときの横向き、または開いたとき）
+    private var isLandscape: Bool { verticalSizeClass == .compact || horizontalSizeClass == .regular }
 
     /// シートの高さの下限。iOS 27 は低いシートを細い丸いカプセルの形に縮めて出し、中身が切れる
     /// （その場で聴いた曲はシークバーがないので低くなる）。中身が低くても、この高さで出して上に寄せる
@@ -788,11 +800,11 @@ struct MapScreen: View {
     private func blockerMessage(_ blocker: AppModel.StartBlocker) -> String {
         switch blocker {
         case .locationDenied:
-            return "位置情報が許可されていません。設定 > Footnote > 位置情報 で「常に」を選んでください。"
+            return "位置情報が許可されていません。設定 > Strolly > 位置情報 で「常に」を選んでください。"
         case .locationRestricted:
             return "スクリーンタイムなどの制限で、このiPhoneでは位置情報を使えません。"
         case .reducedAccuracy:
-            return "「正確な位置情報」がオフです。設定 > Footnote > 位置情報 でオンにしてください。"
+            return "「正確な位置情報」がオフです。設定 > Strolly > 位置情報 でオンにしてください。"
         case .permissionPending:
             return "位置情報の利用を許可すると、記録が始まります。"
         }
@@ -897,6 +909,7 @@ struct MapScreen: View {
         var ids: [UUID]
         var versions: [Date?]
         var showAll: Bool
+        var singleColor: Bool
     }
 
     /// 読んだ記録。ほかの画面で記録を消したあとは、読み直すまで空（消えた記録に触らない）
@@ -926,7 +939,7 @@ struct MapScreen: View {
 
     private var overlayKey: OverlayKey {
         OverlayKey(ids: visiblePlays.map(\.playID), versions: visiblePlays.map(\.roadMatchedAt),
-                   showAll: showAllDays || isBrowsing)
+                   showAll: showAllDays || isBrowsing, singleColor: showAllDays && !isBrowsing)
     }
 
     /// 記録がある日（新しい順）
@@ -978,9 +991,12 @@ struct MapScreen: View {
     }
 
     private func rebuildOverlays() {
+        // 「すべて」では全部の曲を同じ色で描く（色を変えても、別の日の曲どうしを見分ける意味がない）。
+        // 今日・記録閲覧モード（日にち別）では、隣り合う曲を見分けられるよう曲ごとに色を変える
+        let singleColor = showAllDays && !isBrowsing
         let built = visiblePlays.enumerated().compactMap { index, record -> PlayOverlay? in
             let entry = routeCache.entry(for: record)
-            return PlayOverlay(record: record, color: RoutePalette.color(at: index), route: entry.route,
+            return PlayOverlay(record: record, color: RoutePalette.color(at: singleColor ? 0 : index), route: entry.route,
                                lines: entry.lines, hasMovement: entry.hasMovement)
         }
         // 地図の中身の入れ替えはアニメーションさせない（曲の線と吹き出しが多いと、入れ替えのアニメーションが重い）
@@ -1190,6 +1206,10 @@ struct MapScreen: View {
                 }
             }
             .statusCard()
+        } else if coordinator.isRecording && coordinator.isPausedAtHome {
+            Label(HomePresence.shared.status, systemImage: "house.fill")
+                .font(.footnote)
+                .statusCard()
         } else if coordinator.isRecording && !model.locationPermission.isAlways {
             Button {
                 model.locationPermission.requestAlways()
@@ -1307,22 +1327,38 @@ struct Artwork: View {
     var placeholderTint: Color = .secondary
     /// 小さい表示は4pt、大きい表示は8pt
     var cornerRadius: CGFloat = ArtworkStyle.cornerRadius
+    @Environment(\.displayScale) private var displayScale
+    private var pixels: Int { ArtworkCache.bucket(forPoints: size, scale: displayScale) }
     @State private var image: UIImage?
+    /// image がどの URL の画像か
+    @State private var imageURL: URL?
+    /// 読めなかった URL（その間はスケルトンではなく音符の印）
+    @State private var failedURL: URL?
 
     init(url: URL?, size: CGFloat, placeholderTint: Color = .secondary, cornerRadius: CGFloat = ArtworkStyle.cornerRadius) {
         self.url = url
         self.size = size
         self.placeholderTint = placeholderTint
         self.cornerRadius = cornerRadius
-        _image = State(initialValue: url.flatMap { ArtworkCache.shared.cached($0, pixels: ArtworkCache.bucket(forPoints: size)) })
+    }
+
+    /// 出す画像。曲が変わって URL が変わったら、前の曲の画像は出さない（読み終わるまでは、覚えている画像か空の枠）
+    private var shownImage: UIImage? {
+        if let url, let hit = ArtworkCache.shared.cached(url, pixels: pixels) { return hit }
+        if imageURL == url { return image }
+        return nil
     }
 
     var body: some View {
         ZStack {
-            if let image {
+            if let image = shownImage {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
+                    .transition(.opacity)
+            } else if let url, failedURL != url {
+                // 読んでいる間はスケルトン（読めなかったときと、ジャケットのない曲は音符の印）
+                ArtworkSkeleton(base: placeholderTint.opacity(0.18))
                     .transition(.opacity)
             } else {
                 placeholderTint.opacity(0.25)
@@ -1331,16 +1367,21 @@ struct Artwork: View {
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
-        .task(id: url) {
-            let pixels = ArtworkCache.bucket(forPoints: size)
-            guard let url else { image = nil; return }
+        .task(id: "\(url?.absoluteString ?? "")|\(pixels)") {
+            let pixels = pixels
+            guard let url else { image = nil; imageURL = nil; return }
             if let hit = ArtworkCache.shared.cached(url, pixels: pixels) {
                 image = hit
+                imageURL = url
                 return
             }
             let loaded = await ArtworkCache.shared.image(url, pixels: pixels)
             guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.2)) { image = loaded }
+            withAnimation(.easeOut(duration: 0.2)) {
+                image = loaded
+                imageURL = url
+                failedURL = loaded == nil ? url : nil
+            }
         }
     }
 }

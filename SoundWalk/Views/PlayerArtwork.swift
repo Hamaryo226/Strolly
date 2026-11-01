@@ -7,9 +7,16 @@ struct PlayerArtwork: View {
     let playback: PlayerArtworkPlayback?
     let side: CGFloat
     var cornerRadius: CGFloat = 0
+    /// 曲が変わったこと（ガラスの動き `ArtworkGlassTransition` で前のジャケットから入れ替える）
+    var glassChange: ArtworkChange? = nil
+    /// ガラスの動きを終えたとき（動画のジャケットは、そのあとで再生を始める）
+    var onGlassFinished: ((Date) -> Void)? = nil
+    /// 次の曲のジャケットを待っている間（前のジャケットの上に、スケルトンの光の帯を通す）
+    var isLoading = false
 
     var body: some View {
         Artwork(url: url, size: side, cornerRadius: cornerRadius)
+            .artworkGlassTransition(change: glassChange, side: side, cornerRadius: cornerRadius, onFinished: onGlassFinished)
             .overlay {
                 if let playback, let player = playback.player {
                     PlayerArtworkMovie(player: player, playback: playback)
@@ -18,6 +25,13 @@ struct PlayerArtwork: View {
                         .allowsHitTesting(false)
                 }
             }
+            .overlay {
+                if isLoading {
+                    ArtworkSkeleton(base: .black.opacity(0.12), highlight: 0.22)
+                        .transition(.opacity)
+                }
+            }
+            .animation(.easeInOut(duration: 0.25), value: isLoading)
             .frame(width: side, height: side)
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .accessibilityElement(children: .ignore)

@@ -39,16 +39,16 @@ struct MusicHomeView: View {
     @State private var isSearchPresented = false
     @State private var scope: SearchScope = .catalog
     /// 新着・ラジオ・ライブラリのページ
-    @State private var browsePage: MusicBrowseSource?
+    @Remembered("browse") private var browsePage: MusicBrowseSource? = nil
     /// 決めた（キーボードの検索を押した・候補を選んだ）検索語。nil なら打っている途中（候補を出す）
     @State private var submitted: String?
     @State private var suggestions: MusicSearchSuggestions?
     @State private var results: MusicSearchResults?
     @State private var category: SearchCategory = .top
     @State private var isSearching = false
-    @State private var next: MusicRoute?
-    @State private var shelf: MusicHomeSection?
-    @State private var genre: MusicGenreTile?
+    @Remembered("next") private var next: MusicRoute? = nil
+    @Remembered("shelf") private var shelf: MusicHomeSection? = nil
+    @Remembered("genre") private var genre: MusicGenreTile? = nil
     @State private var playingID: String?
     @AppStorage("musicRecentSearches") private var recentStore = ""
 
@@ -68,12 +68,18 @@ struct MusicHomeView: View {
                 } actions: {
                     Button("もう一度") { Task { await load(force: true) } }
                 }
+                // 上のバーに画面名を出さないので、見出しはここに置く
+                .safeAreaInset(edge: .top) { PageHeading("ホーム").padding(.horizontal, 20) }
             } else {
                 MusicLoadingShelves(onBrowse: { browsePage = $0 })
             }
         }
         .navigationTitle(searchStyle == .tab ? "検索" : "ホーム")
-        .navigationBarTitleDisplayMode(.large)
+        // 検索のタブ: 大きい見出しは上のバーの中に出す（.large の縮む見出しにしない）。
+        // .large だと、少し送って見出しが縮んだところでアルバムなどを開き、ズームで戻ると、
+        // 見出しが大きく戻って送った位置も先頭へ戻ってしまう（iOS 26・27）
+        // ホーム: 見出しは中身の先頭に置き、送っても上のバーに画面名を出さない
+        .modifier(MusicHomeTitleStyle(isSearchTab: searchStyle == .tab))
         .modifier(MusicSearchField(style: searchStyle, query: $query, isPresented: $isSearchPresented, scope: $scope))
         .onChange(of: focusRequest) { isSearchPresented = true }
         .onSubmit(of: .search) { submit(term) }
@@ -90,10 +96,10 @@ struct MusicHomeView: View {
             }
             .padding(.bottom, 8)
         }
-        .navigationDestination(item: $next) { MusicPage(route: $0, onOpenPlayer: onOpenPlayer) }
-        .navigationDestination(item: $shelf) { MusicShelfPage(section: $0, onOpenPlayer: onOpenPlayer) }
-        .navigationDestination(item: $genre) { MusicGenrePage(genre: $0, onOpenPlayer: onOpenPlayer) }
-        .navigationDestination(item: $browsePage) { MusicGenrePage(source: $0, onOpenPlayer: onOpenPlayer) }
+        .musicDestination($next, onOpenPlayer: onOpenPlayer)
+        .scopedDestination(item: $shelf, "shelf") { MusicShelfPage(section: $0, onOpenPlayer: onOpenPlayer) }
+        .scopedDestination(item: $genre, "genre") { MusicGenrePage(genre: $0, onOpenPlayer: onOpenPlayer) }
+        .scopedDestination(item: $browsePage, "browse") { MusicGenrePage(source: $0, onOpenPlayer: onOpenPlayer) }
         // タブを開くたびに、古ければ裏で読み直す（覚えている分は出したまま）
         .task { if searchStyle != .tab { await load() } }
         // 打っている間の候補（打つのが止まってから）
@@ -134,6 +140,7 @@ struct MusicHomeView: View {
     private func home(_ sections: [MusicHomeSection]) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 30) {
+                PageHeading("ホーム").padding(.horizontal, 20).padding(.bottom, -18)
                 // ミュージックアプリのタブと同じ、新着・ラジオ・ライブラリ
                 MusicBrowseButtons { browsePage = $0 }
                 if sections.isEmpty {
@@ -211,8 +218,10 @@ struct MusicHomeView: View {
                     }
                 }
                 ForEach(suggestions.top) { item in
-                    Button { open(item) } label: { MusicResultRow(item: item, playingID: playingID) }
+                    MusicZoomButton(key: "top-\(item.id)") { open(item) } label: { MusicResultRow(item: item, playingID: playingID) }
                         .buttonStyle(.plain)
+                        // 長押しで、曲・アルバムの操作のリスト
+                        .musicItemContextMenu(item)
                 }
             }
         }
@@ -226,8 +235,10 @@ struct MusicHomeView: View {
             List {
                 Section {
                     ForEach(results.items(in: category)) { item in
-                        Button { open(item) } label: { MusicResultRow(item: item, playingID: playingID) }
+                        MusicZoomButton(key: "result-\(item.id)") { open(item) } label: { MusicResultRow(item: item, playingID: playingID) }
                             .buttonStyle(.plain)
+                            // 長押しで、曲・アルバムの操作のリスト
+                            .musicItemContextMenu(item)
                     }
                 } header: {
                     categoryPicker(results)
@@ -427,11 +438,17 @@ struct MusicShelfView: View {
                 hero
             case .chart:
                 chart
+            case .songs:
+                songs
+            case .grid:
+                grid
             case .large, .shelf:
                 ScrollView(.horizontal) {
                     LazyHStack(alignment: .top, spacing: section.style == .large ? 12 : 14) {
                         ForEach(section.items) { item in
-                            Button { onOpen(item) } label: {
+                            MusicZoomButton(key: "\(section.id)-\(item.id)", wholeLabel: section.style == .large) {
+                                onOpen(item)
+                            } label: {
                                 if section.style == .large {
                                     MusicLargeCard(item: item, isLoading: playingID == item.id)
                                 } else {
@@ -439,10 +456,14 @@ struct MusicShelfView: View {
                                 }
                             }
                             .buttonStyle(.plain)
+                            // 長押しで、曲・アルバムの操作のリスト
+                            .musicItemContextMenu(item)
                         }
                     }
                     .scrollTargetLayout()
                     .padding(.horizontal, 20)
+                    // 大きなカードの影が切れないように
+                    .padding(.bottom, section.style == .large ? 16 : 0)
                 }
                 .scrollIndicators(.hidden)
                 .scrollTargetBehavior(.viewAligned)
@@ -477,9 +498,99 @@ struct MusicShelfView: View {
         ScrollView(.horizontal) {
             LazyHStack(alignment: .top, spacing: 12) {
                 ForEach(section.items) { item in
-                    Button { onOpen(item) } label: { MusicHeroCard(item: item, isLoading: playingID == item.id) }
+                    MusicZoomButton(key: "\(section.id)-\(item.id)", wholeLabel: true) { onOpen(item) } label: {
+                        MusicHeroCard(item: item, isLoading: playingID == item.id)
+                    }
                         .buttonStyle(.plain)
-                        .containerRelativeFrame(.horizontal) { width, _ in width - 52 }
+                        // 長押しで、曲・アルバムの操作のリスト
+                        .musicItemContextMenu(item)
+                        // 広い画面（iPhone Duo の内側など）では、2枚ずつ見せる
+                        .containerRelativeFrame(.horizontal) { width, _ in width > 600 ? (width - 52 - 12) / 2 : width - 52 }
+                }
+            }
+            .scrollTargetLayout()
+            .padding(.horizontal, 20)
+        }
+        .scrollIndicators(.hidden)
+        .scrollTargetBehavior(.viewAligned)
+    }
+
+    /// 順位なしの曲の一覧（4曲ずつの列を横に送る。新着の「ベストニューソング」と同じ）。
+    /// 区切りの線は曲名の左から。再生中の曲は2行目に「再生中」
+    private var songs: some View {
+        let items = section.items
+        let columns = stride(from: 0, to: items.count, by: 4).map { Array(items[$0..<min($0 + 4, items.count)]) }
+        let now = model.coordinator.nowPlaying
+        return ScrollView(.horizontal) {
+            LazyHStack(alignment: .top, spacing: 16) {
+                ForEach(columns.indices, id: \.self) { column in
+                    VStack(spacing: 0) {
+                        ForEach(columns[column]) { item in
+                            let isCurrent = now?.isSameSong(id: item.id, title: item.title, artist: item.subtitle) == true
+                            MusicZoomButton(key: "\(section.id)-\(item.id)") { onOpen(item) } label: {
+                                HStack(spacing: 12) {
+                                    MusicArtwork(artwork: item.artwork, size: 48)
+                                        .overlay {
+                                            if isCurrent {
+                                                Color.black.opacity(0.45)
+                                                NowPlayingIndicator(isPlaying: now?.isPlaying == true, color: .white, height: 13)
+                                            }
+                                        }
+                                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.title).lineLimit(1)
+                                        NowPlayingText.subtitle(item.subtitle, isCurrent: isCurrent,
+                                                                isPlaying: now?.isPlaying == true, color: .accentColor)
+                                            .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                    Spacer(minLength: 0)
+                                    if playingID == item.id { ProgressView().controlSize(.small) }
+                                }
+                                .frame(height: 60)
+                                .overlay(alignment: .bottom) {
+                                    if item.id != columns[column].last?.id {
+                                        Divider().padding(.leading, 60)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            // 長押しで、曲・アルバムの操作のリスト
+                            .musicItemContextMenu(item)
+                        }
+                    }
+                    .containerRelativeFrame(.horizontal) { width, _ in Self.songColumnWidth(width) }
+                }
+            }
+            .scrollTargetLayout()
+            .padding(.horizontal, 20)
+        }
+        .scrollIndicators(.hidden)
+        .scrollTargetBehavior(.viewAligned)
+    }
+
+    /// 曲の列の幅。広い画面（iPhone Duo の内側など）では2列ずつ見せる
+    static func songColumnWidth(_ width: CGFloat) -> CGFloat {
+        width > 600 ? (width - 60 - 16) / 2 : width - 60
+    }
+
+    /// ジャケットを2段に並べて横に送る（新着の「最新リリース」と同じ）
+    private var grid: some View {
+        let items = section.items
+        let columns = stride(from: 0, to: items.count, by: 2).map { Array(items[$0..<min($0 + 2, items.count)]) }
+        return ScrollView(.horizontal) {
+            LazyHStack(alignment: .top, spacing: 14) {
+                ForEach(columns.indices, id: \.self) { column in
+                    VStack(alignment: .leading, spacing: 18) {
+                        ForEach(columns[column]) { item in
+                            MusicZoomButton(key: "\(section.id)-\(item.id)") { onOpen(item) } label: {
+                                MusicCard(item: item, isLoading: playingID == item.id)
+                            }
+                                .buttonStyle(.plain)
+                                // 長押しで、曲・アルバムの操作のリスト
+                                .musicItemContextMenu(item)
+                        }
+                    }
                 }
             }
             .scrollTargetLayout()
@@ -499,7 +610,7 @@ struct MusicShelfView: View {
                     VStack(spacing: 0) {
                         ForEach(columns[column], id: \.element.id) { index, item in
                             let isLastInColumn = item.id == columns[column].last?.element.id
-                            Button { onOpen(item) } label: {
+                            MusicZoomButton(key: "\(section.id)-\(item.id)") { onOpen(item) } label: {
                                 HStack(spacing: 12) {
                                     MusicArtwork(artwork: item.artwork, size: 48)
                                     Text("\(index + 1)")
@@ -525,9 +636,11 @@ struct MusicShelfView: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            // 長押しで、曲・アルバムの操作のリスト
+                            .musicItemContextMenu(item)
                         }
                     }
-                    .containerRelativeFrame(.horizontal) { width, _ in width - 60 }
+                    .containerRelativeFrame(.horizontal) { width, _ in Self.songColumnWidth(width) }
                 }
             }
             .scrollTargetLayout()
@@ -538,15 +651,18 @@ struct MusicShelfView: View {
     }
 }
 
-/// 「新着」のいちばん上の横長のカード（ミュージックアプリと同じく、上に種類・名前・作った人、その下に角の丸い大きな絵）。
-/// 絵は正方形のジャケットを横長に切り抜く
+/// 「新着」のいちばん上の横長のカード（ミュージックアプリと同じ）:
+/// 上に見出し（「ニューシングル」「更新プレイリスト」）・名前・作った人、その下に角の丸い横長の大きな絵。
+/// 絵は Apple Music の横長の特集の絵（なければ正方形のジャケットを横長に切り抜く）。
+/// 絵の下の方を暗くして、紹介文を白で重ねる。アルバムで特集の絵があるときは、右下に小さくジャケットも。
+/// 空間オーディオがあれば、左上に「ドルビーアトモスの空間オーディオ」
 struct MusicHeroCard: View {
     let item: MusicShelfItem
     var isLoading = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(item.kindLabel)
+            Text(item.heroLabel ?? item.kindLabel)
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(.secondary)
             Text(item.title)
@@ -559,15 +675,10 @@ struct MusicHeroCard: View {
                 .padding(.bottom, 8)
             Color.clear
                 .aspectRatio(1.5, contentMode: .fit)
-                .overlay {
-                    GeometryReader { proxy in
-                        if let artwork = item.artwork {
-                            ArtworkImage(artwork, width: proxy.size.width, height: proxy.size.width)
-                                .frame(width: proxy.size.width, height: proxy.size.height)
-                        } else {
-                            Color.secondary.opacity(0.2)
-                        }
-                    }
+                .overlay { picture }
+                .overlay(alignment: .bottom) { caption }
+                .overlay(alignment: .topLeading) {
+                    if item.isSpatial == true { spatialBadge }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay {
@@ -579,6 +690,74 @@ struct MusicHeroCard: View {
                 }
         }
         .contentShape(Rectangle())
+    }
+
+    private var squareArtwork: some View {
+        GeometryReader { proxy in
+            if let artwork = item.artwork {
+                ArtworkImage(artwork, width: proxy.size.width, height: proxy.size.width)
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+            } else {
+                Color.secondary.opacity(0.2)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var picture: some View {
+        if let url = item.wideArtworkURL {
+            SizedArtworkImage(url: url) { phase in
+                if let image = phase.image {
+                    image.resizable().scaledToFill()
+                } else if case .failure = phase {
+                    squareArtwork
+                } else {
+                    ArtworkSkeleton(base: .secondary.opacity(0.15))
+                }
+            }
+        } else {
+            squareArtwork
+        }
+    }
+
+    /// 絵の下の紹介文（と、特集の絵のあるアルバムでは小さなジャケット）
+    @ViewBuilder
+    private var caption: some View {
+        let showsCover = item.kind == .album && item.wideArtworkURL != nil && item.artwork != nil
+        if item.note != nil || showsCover {
+            HStack(alignment: .bottom, spacing: 12) {
+                Text(item.note ?? "")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if showsCover, let artwork = item.artwork {
+                    ArtworkImage(artwork, width: 60, height: 60)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .shadow(color: .black.opacity(0.3), radius: 6, y: 2)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 40)
+            .padding(.bottom, 14)
+            .background(LinearGradient(colors: [.black.opacity(0), .black.opacity(0.55)], startPoint: .top, endPoint: .bottom))
+        }
+    }
+
+    private var spatialBadge: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "person.wave.2.fill")
+                .font(.title3)
+            Text("ドルビーアトモスの\n空間オーディオ")
+                .font(.caption2.weight(.medium))
+                .lineSpacing(-1)
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(10)
     }
 }
 
@@ -618,54 +797,82 @@ struct MusicCard: View {
     }
 }
 
-/// 「トップピック」の大きなカード。上に種類、ジャケットの下にジャケットの色の帯を付けて、そこに名前を出す
+/// 「あなたへのピックアップ」の縦長の大きなカード（ミュージックアプリと同じ）。
+/// 正方形のジャケットを上いっぱいに置き、その下はジャケットの色でつなげて境目を見せない。
+/// 下に、種類（プレイリストは「あなたにおすすめ」）と紹介文（ミックスなら入っているアーティスト）を重ねる
 struct MusicLargeCard: View {
     let item: MusicShelfItem
     var isLoading = false
-    static let width: CGFloat = 250
+    // ミュージックアプリと同じ大きさ（iPhone 17 で 231×308pt。縦横比 3:4）
+    static let width: CGFloat = 231
+    static let height: CGFloat = 308
 
-    private var band: Color { item.artwork?.backgroundColor.map { Color(cgColor: $0) } ?? Color(white: 0.2) }
+    private var background: Color { item.artwork?.backgroundColor.map { Color(cgColor: $0) } ?? Color(white: 0.2) }
     private var primary: Color { item.artwork?.primaryTextColor.map { Color(cgColor: $0) } ?? .white }
-    private var secondary: Color { item.artwork?.secondaryTextColor.map { Color(cgColor: $0) } ?? .white.opacity(0.7) }
+    /// 種類の文字は、ジャケットの色から取ったいちばん明るい差し色（ミュージックアプリと同じく、本文より目立たせない）
+    private var accent: Color {
+        (item.artwork?.tertiaryTextColor ?? item.artwork?.secondaryTextColor).map { Color(cgColor: $0) } ?? .white.opacity(0.75)
+    }
+
+    private var label: String {
+        if let heroLabel = item.heroLabel { return heroLabel }
+        return item.kind == .playlist ? "あなたにおすすめ" : item.kindLabel
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(item.kindLabel)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 0) {
-                Group {
-                    if let artwork = item.artwork {
-                        ArtworkImage(artwork, width: Self.width, height: Self.width)
-                    } else {
-                        Color.secondary.opacity(0.2)
-                    }
+        ZStack(alignment: .top) {
+            background
+            Group {
+                if let artwork = item.artwork {
+                    ArtworkImage(artwork, width: Self.width, height: Self.width)
+                } else {
+                    Color.secondary.opacity(0.2)
                 }
-                .frame(width: Self.width, height: Self.width)
-                .overlay {
-                    if isLoading { ProgressView().padding(10).background(.ultraThinMaterial, in: Circle()) }
-                }
-                VStack(alignment: .leading, spacing: 2) {
+            }
+            .frame(width: Self.width, height: Self.width)
+            // ジャケットの下の端を、カードの色へなめらかに溶かす
+            .overlay(alignment: .bottom) {
+                LinearGradient(colors: [background.opacity(0), background], startPoint: .top, endPoint: .bottom)
+                    .frame(height: Self.width * 0.32)
+            }
+            .overlay {
+                if isLoading { ProgressView().padding(10).background(.ultraThinMaterial, in: Circle()) }
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Spacer(minLength: 0)
+                Text(label)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(accent)
+                    .lineLimit(1)
+                if let note = item.note {
+                    Text(note)
+                        .font(.footnote.weight(.bold))
+                        .foregroundStyle(primary)
+                        .lineLimit(3)
+                } else {
                     Text(item.title)
-                        .font(.headline)
+                        .font(.footnote.weight(.bold))
                         .foregroundStyle(primary)
                         .lineLimit(2)
-                    if let subtitle = item.subtitle {
+                    // アルバムはアーティストを出す。プレイリスト・ステーションは作った人（「〇〇さんの Apple Music」）を出さない
+                    if item.kind == .album, let subtitle = item.subtitle {
                         Text(subtitle)
-                            .font(.subheadline)
-                            .foregroundStyle(secondary)
+                            .font(.footnote)
+                            .foregroundStyle(primary.opacity(0.8))
                             .lineLimit(1)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-                .frame(width: Self.width, height: 78, alignment: .topLeading)
             }
-            .background(band)
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .multilineTextAlignment(.leading)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
         }
-        .frame(width: Self.width, alignment: .leading)
+        .frame(width: Self.width, height: Self.height)
+        .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
+        .shadow(color: .black.opacity(0.12), radius: 12, y: 6)
         .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -673,17 +880,21 @@ struct MusicLargeCard: View {
 struct MusicResultRow: View {
     let item: MusicShelfItem
     let playingID: String?
+    /// 2行目に種類（「曲 · 」など）を付けるか
+    var showsKind = true
 
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        let isCurrent = item.kind == .song && model.coordinator.nowPlaying?.track.id == item.id
+        let now = model.coordinator.nowPlaying
+        let isCurrent = item.kind == .song && now?.isSameSong(id: item.id, title: item.title, artist: item.subtitle) == true
         HStack(spacing: 12) {
             MusicArtwork(artwork: item.artwork, size: 52, circle: item.kind == .artist)
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title)
                     .lineLimit(1)
-                Text(item.searchSubtitle)
+                NowPlayingText.subtitle(showsKind ? item.searchSubtitle : item.subtitle, isCurrent: isCurrent, isPlaying: now?.isPlaying == true,
+                                        color: .accentColor)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -764,27 +975,47 @@ struct MusicShelfPage: View {
 
     @Environment(AppModel.self) private var model
     @Environment(\.showsNowPlayingBar) private var showsNowPlayingBar
-    @State private var next: MusicRoute?
+    @Remembered("next") private var next: MusicRoute? = nil
     @State private var playingID: String?
 
     var body: some View {
         GeometryReader { proxy in
-            let size = (proxy.size.width - 20 * 2 - 14) / 2
+            // 2列（広い画面では、1枚が160pt前後になるよう列を増やす）
+            let count = max(2, Int((proxy.size.width - 20 * 2 + 14) / (160 + 14)))
+            let size = (proxy.size.width - 20 * 2 - 14 * CGFloat(count - 1)) / CGFloat(count)
+            if section.style == .songs || section.style == .chart {
+                // 曲は1曲ずつの行で並べる（ミュージックアプリの「ベストニューソング」の「すべて表示」と同じ）
+                List(section.items) { item in
+                    MusicZoomButton(key: "row-\(item.id)") { open(item) } label: {
+                        MusicResultRow(item: item, playingID: playingID, showsKind: false)
+                    }
+                        .buttonStyle(.plain)
+                        // 長押しで、曲・アルバムの操作のリスト
+                        .musicItemContextMenu(item)
+                        .alignmentGuide(.listRowSeparatorLeading) { _ in 64 }
+                }
+                .listStyle(.plain)
+            } else {
             ScrollView {
-                LazyVGrid(columns: [GridItem(.fixed(size), spacing: 14), GridItem(.fixed(size))], alignment: .leading,
+                LazyVGrid(columns: Array(repeating: GridItem(.fixed(size), spacing: 14), count: count), alignment: .leading,
                           spacing: 20) {
                     ForEach(section.items) { item in
-                        Button { open(item) } label: { MusicCard(item: item, isLoading: playingID == item.id, size: size) }
+                        MusicZoomButton(key: "grid-\(item.id)") { open(item) } label: {
+                            MusicCard(item: item, isLoading: playingID == item.id, size: size)
+                        }
                             .buttonStyle(.plain)
+                            // 長押しで、曲・アルバムの操作のリスト
+                            .musicItemContextMenu(item)
                     }
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 12)
             }
+            }
         }
         .navigationTitle(section.title)
         .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(item: $next) { MusicPage(route: $0, onOpenPlayer: onOpenPlayer) }
+        .musicDestination($next, onOpenPlayer: onOpenPlayer)
         .safeAreaInset(edge: .bottom) {
             if model.coordinator.isRecording && showsNowPlayingBar {
                 NowPlayingBar(nowPlaying: model.coordinator.nowPlaying, compactness: 0, onTap: onOpenPlayer)
@@ -889,8 +1120,8 @@ struct MusicGenrePage: View {
     @Environment(\.showsNowPlayingBar) private var showsNowPlayingBar
     @State private var sections: [MusicHomeSection]?
     @State private var loadError: String?
-    @State private var next: MusicRoute?
-    @State private var shelf: MusicHomeSection?
+    @Remembered("next") private var next: MusicRoute? = nil
+    @Remembered("shelf") private var shelf: MusicHomeSection? = nil
     @State private var playingID: String?
 
     var body: some View {
@@ -903,7 +1134,7 @@ struct MusicGenrePage: View {
                         }
                         ForEach(sections) { section in
                             MusicShelfView(section: section, playingID: playingID, onOpen: open,
-                                           onSeeAll: section.style == .chart ? nil : { shelf = section })
+                                           onSeeAll: { shelf = section })
                         }
                     }
                     .padding(.vertical, 12)
@@ -921,9 +1152,10 @@ struct MusicGenrePage: View {
             }
         }
         .navigationTitle(source.title)
-        .navigationBarTitleDisplayMode(.large)
-        .navigationDestination(item: $next) { MusicPage(route: $0, onOpenPlayer: onOpenPlayer) }
-        .navigationDestination(item: $shelf) { MusicShelfPage(section: $0, onOpenPlayer: onOpenPlayer) }
+        // 大きい見出しを縮む見出しにしない（ホームと同じ理由。`MusicHomeView`）
+        .toolbarTitleDisplayMode(.inlineLarge)
+        .musicDestination($next, onOpenPlayer: onOpenPlayer)
+        .scopedDestination(item: $shelf, "shelf") { MusicShelfPage(section: $0, onOpenPlayer: onOpenPlayer) }
         .safeAreaInset(edge: .bottom) {
             if model.coordinator.isRecording && showsNowPlayingBar {
                 NowPlayingBar(nowPlaying: model.coordinator.nowPlaying, compactness: 0, onTap: onOpenPlayer)
@@ -994,10 +1226,14 @@ struct PlaylistPage: View {
         self.onOpenPlayer = onOpenPlayer
         // 先に読んであれば、読み込み中を出さずにすぐ出す
         _page = State(initialValue: AppleMusicCatalog.shared.cachedPlaylistPage(id: playlistID))
+        _artists = State(initialValue: AppleMusicCatalog.shared.cachedPlaylistArtists(id: playlistID) ?? [])
     }
 
     @Environment(AppModel.self) private var model
     @Environment(\.showsNowPlayingBar) private var showsNowPlayingBar
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    /// ページの大きさ（広い画面で横向きなら、上のジャケットをさらに低くする）
+    @State private var pageSize: CGSize = .zero
     @State private var page: MusicPlaylistPage?
     @State private var loadError: String?
     @State private var playingID: String?
@@ -1006,6 +1242,10 @@ struct PlaylistPage: View {
     @State private var added = false
     /// 曲の「…」のメニューの操作
     @State private var trackActions = TrackActions()
+    /// 入っている曲のアーティスト（いちばん下に並べる）
+    @State private var artists: [MusicShelfItem]
+    /// アーティストを押して移るページ
+    @Remembered("next") private var next: MusicRoute? = nil
 
     private var nowPlaying: NowPlaying? { model.coordinator.nowPlaying }
 
@@ -1032,9 +1272,12 @@ struct PlaylistPage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { pageSize = $0 }
         .background(background.ignoresSafeArea())
         .environment(\.colorScheme, .dark)
-        .preferredColorScheme(.dark)
+        // 上のバー（記号・状態バー）だけを暗い見た目にする。アプリ全体を暗くする preferredColorScheme は使わない
+        // （開くたびにアプリ全体の見た目が切り替わり、後ろのページが組み直されて下へずれる。戻ったあとも暗いまま残る）
+        .toolbarColorScheme(.dark, for: .navigationBar)
         .navigationTitle(showsTitle ? (page?.name ?? "") : "")
         .navigationBarTitleDisplayMode(.inline)
         .hiddenNavigationBarBackground()
@@ -1045,8 +1288,14 @@ struct PlaylistPage: View {
                     .padding(.bottom, 8)
             }
         }
+        .musicDestination($next, onOpenPlayer: onOpenPlayer)
         .task(id: playlistID) {
             await load()
+            let found = await AppleMusicCatalog.shared.playlistArtists(id: playlistID)
+            if found != artists {
+                withAnimation(.easeOut(duration: 0.25)) { artists = found }
+                MusicItemAction.prefetch(Array(found.prefix(3)))
+            }
             // 曲の「…」のメニューに出す、お気に入りとライブラリのプレイリストを読んでおく
             if let page { await trackActions.load(trackIDs: page.tracks.map(\.id)) }
         }
@@ -1078,21 +1327,32 @@ struct PlaylistPage: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 20)
                     .padding(.vertical, 18)
+                if !artists.isEmpty {
+                    artistsShelf
+                }
             }
         }
         // ジャケットを状態バーの裏まで敷く
         .ignoresSafeArea(edges: .top)
     }
 
-    /// 上の部分。ジャケットを幅いっぱいに敷き、下の方を背景の色へ溶かして、その上に名前などを置く
+    /// 上のジャケットの横と縦の比。ふつうは正方形。広い画面では横長に切り抜き、横向き（iPhone Duo を開いて横にしたとき）はさらに低く
+    private var headerAspect: CGFloat {
+        guard horizontalSizeClass == .regular else { return 1 }
+        return pageSize.width > pageSize.height ? 2.4 : 1.6
+    }
+
+    /// 上の部分。ジャケットを幅いっぱいに敷き、下の方を背景の色へ溶かして、その上に名前などを置く。
+    /// 広い画面（iPhone Duo の内側など）では、正方形だと画面の大半を埋めるので、横長に切り抜いて低くする
     private func header(_ page: MusicPlaylistPage) -> some View {
         VStack(spacing: 0) {
             Color.clear
-                .aspectRatio(1, contentMode: .fit)
+                .aspectRatio(headerAspect, contentMode: .fit)
                 .overlay {
                     GeometryReader { proxy in
                         if let artwork = page.artwork {
                             ArtworkImage(artwork, width: proxy.size.width, height: proxy.size.width)
+                                .frame(width: proxy.size.width, height: proxy.size.height)
                         } else {
                             LinearGradient(colors: [AppleMusicBrandColor.pink, background], startPoint: .top, endPoint: .bottom)
                         }
@@ -1168,6 +1428,36 @@ struct PlaylistPage: View {
         .disabled(page.tracks.isEmpty)
     }
 
+    /// いちばん下の、入っている曲のアーティストの並び（多く入っている順。押すとアーティストのページへ）。
+    /// ミュージックアプリと同じく、少し暗い帯の上に丸い写真を横に並べる
+    private var artistsShelf: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("このプレイリストのアーティスト")
+                .font(.title2.bold())
+                .padding(.horizontal, 20)
+            ScrollView(.horizontal) {
+                LazyHStack(alignment: .top, spacing: 16) {
+                    ForEach(artists) { artist in
+                        Button { next = MusicItemAction.route(for: artist) } label: {
+                            MusicCard(item: artist, size: 130)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .scrollTargetLayout()
+                .padding(.horizontal, 20)
+            }
+            .scrollIndicators(.hidden)
+            .scrollTargetBehavior(.viewAligned)
+        }
+        .foregroundStyle(.white)
+        .padding(.top, 28)
+        .padding(.bottom, 36)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.black.opacity(0.18))
+        .transition(.opacity)
+    }
+
     /// 説明（3行まで。「さらに表示」で全部）
     private func descriptionView(_ text: String) -> some View {
         Button {
@@ -1195,60 +1485,78 @@ struct PlaylistPage: View {
         .padding(.top, 16)
     }
 
-    private func row(_ track: MusicShelfItem, index: Int, isLast: Bool) -> some View {
-        let isCurrent = nowPlaying?.track.id == track.id
-        return HStack(spacing: 14) {
-            MusicArtwork(artwork: track.artwork, size: 48)
-                .overlay {
-                    if playingID == track.id {
-                        ProgressView().controlSize(.mini)
-                    } else if isCurrent {
-                        Color.black.opacity(0.45)
-                        NowPlayingIndicator(isPlaying: nowPlaying?.isPlaying == true, color: .white, height: 13)
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(track.title)
-                        .font(.body)
-                        .lineLimit(1)
-                    if let artist = track.subtitle {
-                        Text(artist).font(.subheadline).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
-                    }
-                }
-                Spacer(minLength: 0)
-                Menu {
-                    // ミュージックアプリと同じ中身。いちばん下に、この曲から再生
-                    TrackMenuItems(trackID: track.id, shareURL: MusicLinks.trackURL(track.id), actions: trackActions) {
-                        Button("この曲から再生", systemImage: "play") { if let page { play(page, from: index, shuffle: false) } }
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.8))
-                        .frame(width: 36, height: 44)
-                        .contentShape(Rectangle())
-                }
-                // メニューの記号は白（ミュージックアプリと同じ。ページの色にしない）
-                .tint(.white)
-                .accessibilityLabel("その他")
-            }
-            .frame(maxHeight: .infinity)
-            // 区切りの線は曲名の左から（ミュージックアプリと同じ）
-            .overlay(alignment: .bottom) {
-                if !isLast { Rectangle().fill(.white.opacity(0.15)).frame(height: 0.5) }
-            }
+    /// 曲の「…」と長押しのリストの中身（ミュージックアプリと同じ中身。いちばん下に、この曲から再生）
+    @ViewBuilder
+    private func trackMenuItems(_ track: MusicShelfItem, index: Int) -> some View {
+        TrackMenuItems(trackID: track.id, shareURL: MusicLinks.trackURL(track.id), actions: trackActions,
+                       share: MusicShareItem(kind: .song, title: track.title, subtitle: track.subtitle,
+                                             artworkURL: track.artwork?.url(width: 1200, height: 1200),
+                                             url: MusicLinks.trackURL(track.id), trackID: track.id)) {
+            Button("この曲から再生", systemImage: "play") { if let page { play(page, from: index, shuffle: false) } }
         }
-        .foregroundStyle(.white)
-        .frame(height: 64)
-        .padding(.leading, 20)
-        .padding(.trailing, 8)
-        .contentShape(Rectangle())
-        .onTapGesture { if let page { play(page, from: index, shuffle: false) } }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityHint("プレイリストのこの曲から再生")
+    }
+
+    private func row(_ track: MusicShelfItem, index: Int, isLast: Bool) -> some View {
+        let isCurrent = nowPlaying?.isSameSong(id: track.id, title: track.title, artist: track.subtitle) == true
+        // 行は押している間だけ薄く光る（`TrackRowButtonStyle`）。「…」は行の上に重ねる
+        return ZStack(alignment: .trailing) {
+            Button { if let page { play(page, from: index, shuffle: false) } } label: {
+                HStack(spacing: 14) {
+                    MusicArtwork(artwork: track.artwork, size: 48)
+                        .overlay {
+                            if playingID == track.id {
+                                ProgressView().controlSize(.mini)
+                            } else if isCurrent {
+                                Color.black.opacity(0.45)
+                                NowPlayingIndicator(isPlaying: nowPlaying?.isPlaying == true, color: .white, height: 13)
+                            }
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(track.title)
+                                .font(.body)
+                                .lineLimit(1)
+                            if track.subtitle != nil {
+                                NowPlayingText.subtitle(track.subtitle, isCurrent: isCurrent,
+                                                        isPlaying: nowPlaying?.isPlaying == true, color: .white)
+                                    .font(.subheadline).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                            }
+                        }
+                        // 「…」の分を空ける
+                        Spacer(minLength: 44)
+                    }
+                    .frame(maxHeight: .infinity)
+                    // 区切りの線は曲名の左から（ミュージックアプリと同じ）
+                    .overlay(alignment: .bottom) {
+                        if !isLast { Rectangle().fill(.white.opacity(0.15)).frame(height: 0.5) }
+                    }
+                }
+                .foregroundStyle(.white)
+                .frame(height: 64)
+                .padding(.leading, 20)
+                .padding(.trailing, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(TrackRowButtonStyle())
+            // 長押しでも、「…」と同じリスト
+            .contextMenu { trackMenuItems(track, index: index) }
+            .accessibilityHint("プレイリストのこの曲から再生")
+            Menu {
+                // ミュージックアプリと同じ中身。いちばん下に、この曲から再生
+                trackMenuItems(track, index: index)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.8))
+                    .frame(width: 36, height: 44)
+                    .contentShape(Rectangle())
+            }
+            // メニューの記号は白（ミュージックアプリと同じ。ページの色にしない）
+            .tint(.white)
+            .accessibilityLabel("その他")
+            .padding(.trailing, 8)
+        }
     }
 
     private func play(_ page: MusicPlaylistPage, from index: Int, shuffle: Bool) {
@@ -1318,10 +1626,24 @@ struct MusicArtwork: View {
         }
         .frame(width: size, height: size)
         .clipShape(circle ? AnyShape(Circle()) : AnyShape(RoundedRectangle(cornerRadius: size > 100 ? 8 : 5, style: .continuous)))
+        // `MusicZoomButton` の中なら、押したときにここからページが広がる
+        .musicZoomSource(cornerRadius: circle ? size / 2 : (size > 100 ? 8 : 5))
     }
 }
 
 /// ミュージックのページの検索欄
+private struct MusicHomeTitleStyle: ViewModifier {
+    let isSearchTab: Bool
+
+    func body(content: Content) -> some View {
+        if isSearchTab {
+            content.toolbarTitleDisplayMode(.inlineLarge)
+        } else {
+            content.hidesBarTitle()
+        }
+    }
+}
+
 private struct MusicSearchField: ViewModifier {
     let style: MusicHomeView.SearchStyle
     @Binding var query: String
@@ -1397,7 +1719,10 @@ struct MusicLoadingShelves: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 30) {
-                if let onBrowse { MusicBrowseButtons(onOpen: onBrowse) }
+                if let onBrowse {
+                    PageHeading("ホーム").padding(.horizontal, 20).padding(.bottom, -18)
+                    MusicBrowseButtons(onOpen: onBrowse)
+                }
                 ForEach(0..<3, id: \.self) { row in
                     VStack(alignment: .leading, spacing: 10) {
                         RoundedRectangle(cornerRadius: 4)

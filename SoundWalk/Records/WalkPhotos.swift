@@ -127,6 +127,15 @@ struct WalkPhotoDetail: View {
             .navigationTitle(photo.takenAt.formatted(.dateTime.hour().minute()))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                // 写真の下に、このとき聴いていた曲を載せた1枚の画像にして送る（確かめる画面を出してから）
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        PhotoShareView.present(PhotoShareItem(photo: photo, play: play))
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel("曲と一緒に共有")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("閉じる") { dismiss() }
                 }
