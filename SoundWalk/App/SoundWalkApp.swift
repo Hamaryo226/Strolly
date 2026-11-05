@@ -19,6 +19,8 @@ struct SoundWalkApp: App {
             // 画面が固まったときの手がかりを、開発用のログに残す
             MainThreadHangMonitor.start()
             PlaybackAudioSession.start()
+            // 次に流れる曲がなくなったら、おすすめの曲を続けて流す
+            AutoPlay.shared.start()
             EnergyMetrics.shared.start()
             ListenTogether.shared.startListening()
             PlaceMemories.shared.start(container: container)

@@ -238,8 +238,12 @@ struct MapScreen: View {
                     browseBar
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { browseBarHeight = $0 }
                         .transition(.move(edge: .top).combined(with: .opacity))
+                } else if isPausedAtHome {
+                    homePauseBadge
+                        .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
+            .animation(.snappy(duration: 0.3), value: isPausedAtHome)
         }
         // 記録閲覧モードで日付・時間帯を変えたら、見えている曲が収まるように地図を動かす
         .onChange(of: halfDay) { if isBrowsing { fitVisibleRoutes() } }
@@ -1189,6 +1193,26 @@ struct MapScreen: View {
         }
     }
 
+    /// 自宅で記録を休んでいる（記録を始められないときの案内が出ているときは、そちらを出す）
+    private var isPausedAtHome: Bool {
+        model.recordingBlocker == nil && coordinator.isRecording && coordinator.isPausedAtHome
+    }
+
+    /// 自宅で記録を休んでいる間の、上の小さな印（地図をなるべく隠さない）
+    private var homePauseBadge: some View {
+        Label {
+            Text("自宅で記録を休止中")
+        } icon: {
+            // 設定の「自宅で記録を休む」と同じ色
+            Image(systemName: "house.fill").foregroundStyle(.teal)
+        }
+        .font(.caption.weight(.semibold))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .glassCard(cornerRadius: 14)
+        .accessibilityElement(children: .combine)
+    }
+
     /// 記録を始められないときと、許可の案内があるときだけ出す
     @ViewBuilder
     private var recordingNotice: some View {
@@ -1206,10 +1230,9 @@ struct MapScreen: View {
                 }
             }
             .statusCard()
-        } else if coordinator.isRecording && coordinator.isPausedAtHome {
-            Label(HomePresence.shared.status, systemImage: "house.fill")
-                .font(.footnote)
-                .statusCard()
+        } else if isPausedAtHome {
+            // 自宅で休んでいる間は、上に小さく出す（`homePauseBadge`）。下には何も出さない
+            EmptyView()
         } else if coordinator.isRecording && !model.locationPermission.isAlways {
             Button {
                 model.locationPermission.requestAlways()

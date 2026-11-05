@@ -77,7 +77,7 @@ enum AppleMusicError: LocalizedError {
 ///   カタログを読むには、App ID の App Services で MusicKit を有効にしておく必要がある
 /// - アプリから曲を再生するときは、アプリの中のプレイヤー（`ApplicationMusicPlayer`）で鳴らす
 ///   （Apple Music のメンバーシップが要る。「次に再生」の一覧も読める）
-/// - ミュージックアプリの再生とは切り離す。ミュージックアプリで鳴っている曲は読まず、操作もしない
+/// - 再生キューは SoundWalk 専用。Apple Music の視聴履歴への反映は MusicKit と端末の設定に従う
 @MainActor
 final class AppleMusicCatalog {
     static let shared = AppleMusicCatalog()
@@ -500,7 +500,10 @@ final class AppleMusicCatalog {
                 if appPlayer.state.playbackStatus != .playing { try await appPlayer.play() }
             }
         case .pause: appPlayer.pause()
-        case .seek(let ms): appPlayer.playbackTime = Double(max(ms, 0)) / 1000
+        case .seek(let ms):
+            appPlayer.playbackTime = Double(max(ms, 0)) / 1000
+            // 覚えている位置も移った先にする（次に問い合わせるまで前の位置から進めて見せないように）
+            if let last = livePosition { livePosition = (last.trackID, max(ms, 0), Date(), last.playing) }
         }
     }
 
@@ -523,9 +526,7 @@ final class AppleMusicCatalog {
         if subscription?.canPlayCatalogContent == false { throw AppleMusicError.notSubscribed }
         playRequest &+= 1
         let request = playRequest
-        appPlayer.queue = queue
-        // 並びを入れ替えたので、前の「次に再生」の曲は覚え直す
-        PlayNextOrder.ids = []
+        replacePlaybackQueue(queue)
         if let shuffle { appPlayer.state.shuffleMode = shuffle ? .songs : .off }
         do {
             try await appPlayer.prepareToPlay()
@@ -543,6 +544,15 @@ final class AppleMusicCatalog {
                 throw error
             }
         }
+    }
+
+    /// キューを作った時点で、実際に聴いたときに Apple Music の視聴履歴へ反映できるようにする。
+    func replacePlaybackQueue(_ queue: ApplicationMusicPlayer.Queue) {
+        if #available(iOS 26.4, *) {
+            queue.affectsListeningHistory = true
+        }
+        appPlayer.queue = queue
+        PlayNextOrder.ids = []
     }
 
     /// 何回目の再生の頼みか（取り消されたのが古い頼みかを見分ける）

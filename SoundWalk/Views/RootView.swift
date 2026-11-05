@@ -120,6 +120,13 @@ struct RootView: View {
             Task {
                 await Task.yield()
                 model.coordinator.appBecameActive()
+                // 点くんが、その日はじめて開いたときに季節の曲を集めたプレイリストを提案する（立ち上げの読み込みが落ち着いてから）
+                if onboardingCompleted {
+                    Task {
+                        try? await Task.sleep(for: .seconds(2))
+                        await TenkunSeasonal.proposeIfNeeded()
+                    }
+                }
                 // 日付が変わってから開いたときは、前の日の足跡を消す
                 model.coordinator.refreshTrailIfNewDay()
                 // 長く眠ったあとは、今日の足跡と、ミュージックの状態（今の曲・契約）も読み直す

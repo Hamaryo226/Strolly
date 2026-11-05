@@ -679,18 +679,38 @@ enum StatsCatalogLookup {
     }
 }
 
-/// ランキングのアーティストの丸い写真（カタログで見つかれば写真、なければその人の曲のジャケット）
+/// ランキングのアーティストの丸い写真（カタログで見つかれば写真、なければその人の曲のジャケット）。
+/// 探している間はスケルトンにして、先にジャケットを出してから写真に変わることがないようにする
 private struct StatsArtistPhoto: View {
     let name: String
     let trackID: String
     let fallback: URL?
-    @State private var url: URL?
+    /// 探し終えた写真（値が nil なら写真がなかった）。一度探した人は、行を出し直しても探し直さない
+    private static var photos: [String: URL?] = [:]
+    @State private var photo: URL??
 
     var body: some View {
-        Artwork(url: url ?? fallback, size: 50, cornerRadius: 25)
-            .task(id: name) {
-                guard let artist = await StatsCatalogLookup.artist(name: name, trackID: trackID) else { return }
-                url = try? await AppleMusicCatalog.shared.artistPage(id: artist.id).imageURL
+        Group {
+            if let photo = photo ?? Self.photos[name] {
+                Artwork(url: photo ?? fallback, size: 50, cornerRadius: 25)
+            } else {
+                ArtworkSkeleton()
+                    .frame(width: 50, height: 50)
+                    .clipShape(Circle())
             }
+        }
+        .task(id: name) {
+            if let known = Self.photos[name] { photo = known; return }
+            photo = nil
+            // 見つからなかった・読めなかったときはジャケットにする（覚えるのは写真の有無が分かったときだけ）
+            guard let artist = await StatsCatalogLookup.artist(name: name, trackID: trackID),
+                  let page = try? await AppleMusicCatalog.shared.artistPage(id: artist.id) else {
+                if !Task.isCancelled { photo = .some(nil) }
+                return
+            }
+            guard !Task.isCancelled else { return }
+            Self.photos[name] = page.imageURL
+            photo = .some(page.imageURL)
+        }
     }
 }

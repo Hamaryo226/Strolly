@@ -64,10 +64,6 @@ struct PlayerSheet: View {
     @State private var catchesDismiss = false
     /// 一覧を開いている間に、引いて閉じられる上の範囲（曲名のあたりまで）
     private static let panelDismissZone: CGFloat = 110
-    /// シークバーを指で動かしている間の位置（ミリ秒）。離したあとも、再生位置が追いつくまで少し残す
-    @State private var scrubMs: Int?
-    /// シークバーに指を置いたときの位置（そこから指の動いた分だけ進める・戻す）
-    @State private var scrubStartMs: Int?
     /// 横向きでジャケットをタップしたときの没入表示（真ん中に高さいっぱいのジャケット、左右は反転の補い）
     @State private var landscapeImmersive = false
     /// 縦長の画面の中身の幅の上限（これより広い画面では、真ん中に寄せる）
@@ -239,7 +235,11 @@ struct PlayerSheet: View {
             let key = artworkPlaybackKey
             artworkPlayback.configure(trackID: key.trackID, videoURL: key.active ? key.url : nil, isPlaying: key.playing)
         }
-        .onDisappear { artworkPlayback.stop() }
+        .onDisappear {
+            artworkPlayback.stop()
+            // 引いて閉じたときの下げた分は、閉じ終わってから戻す（次に開いたときに下がったまま出ないように）
+            dragOffset = 0
+        }
         // 許可の確認が終わったあと・曲が変わったときに、キューを取り直す
         .task(id: "\(now?.track.id ?? ""):\(canControl):\(presentation.isVisible)") {
             guard presentation.isVisible else { return }
@@ -546,11 +546,14 @@ struct PlayerSheet: View {
                         for _ in 0..<10 where systemDismiss && !presentation.isVisible {
                             try? await Task.sleep(for: .seconds(0.1))
                         }
+                        let dismissals = presentation.dismissals
                         presentation.update(.closing)
                         onClose()
                         // それでも閉じなかったとき（画面に残っている）は、下げた分を戻して見えるようにする。
-                        // 下げたまま残ると、透明な画面が地図を覆い、バーを押しても反応しなくなる
+                        // 下げたまま残ると、透明な画面が地図を覆い、バーを押しても反応しなくなる。
+                        // 閉じ始めていたら戻さない（縮んでいく途中で描き直すと、動きが引っかかる）
                         try? await Task.sleep(for: .seconds(0.8))
+                        guard presentation.dismissals == dismissals else { return }
                         withAnimation(.spring(duration: 0.4, bounce: 0.2)) { dragOffset = 0 }
                         presentation.update(.visible)
                     }
@@ -804,78 +807,13 @@ struct PlayerSheet: View {
 
     // MARK: - 再生位置・操作
 
-    /// 再生位置。前回取れた位置から時計で進めて表示する（12秒ごとの取得の間もなめらかに動く）。
-    /// バーを横になぞると曲の中を移る（ミュージックアプリと同じく、触った所へ飛ばず、指の動いた分だけ進める・戻す。
-    /// なぞっている間はバーを太くし、離したときにその位置へ移る）
+    /// 再生位置のバー。なぞっている間の位置はバーの中だけで持つ（なぞるたびにプレイヤーの画面全体を描き直さない）
     private func progress(_ now: NowPlaying) -> some View {
-        let duration = max(now.track.durationMs, 1)
-        let scrubbing = scrubStartMs != nil
-        return TimelineView(.animation(minimumInterval: 0.25, paused: !now.isPlaying || scrubbing)) { context in
-            let ms = scrubMs ?? currentMs(at: context.date, duration: duration)
-            VStack(spacing: 8) {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(.white.opacity(0.22))
-                        Capsule().fill(.white.opacity(scrubbing ? 0.95 : 0.75))
-                            .frame(width: geo.size.width * CGFloat(ms) / CGFloat(duration))
-                    }
-                    .frame(height: scrubbing ? 12 : 7)
-                    .frame(maxHeight: .infinity)
-                    // 細いバーでも指で掴めるよう、上下に広く受ける
-                    .contentShape(Rectangle())
-                    .gesture(scrubGesture(width: geo.size.width, duration: duration))
-                }
-                .frame(height: 28)
-                .padding(.vertical, -10.5)
-                .animation(.snappy(duration: 0.2), value: scrubbing)
-                HStack {
-                    Text(TimeText.songPosition(ms))
-                    Spacer()
-                    Text("-" + TimeText.songPosition(duration - ms))
-                }
-                // 今鳴っている音の形式（ミュージックアプリと同じく、時間の真ん中に Dolby Atmos・ロスレス）
-                .overlay {
-                    if MusicLinks.isCatalogID(now.track.id), let badge = AppleMusicCatalog.shared.playingAudioBadge {
-                        AudioBadgeLabel(badge: badge, opacity: 0.55)
-                    }
-                }
-                .font(.caption.weight(.medium).monospacedDigit())
-                .foregroundStyle(.white.opacity(0.55))
-            }
-        }
-        .disabled(!canControl)
-        .sensoryFeedback(.selection, trigger: scrubbing)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("再生位置")
-        .accessibilityValue(TimeText.songPosition(currentMs(at: Date(), duration: duration)))
-        .accessibilityAdjustableAction { direction in
-            let step = direction == .increment ? 15_000 : -15_000
-            let target = min(max(currentMs(at: Date(), duration: duration) + step, 0), duration)
-            perform(.seek(ms: target))
-        }
-    }
-
-    /// シークバーをなぞる。離したときに1回だけ移る（なぞっている間に何度も移ると、音が途切れ途切れになる）
-    private func scrubGesture(width: CGFloat, duration: Int) -> some Gesture {
-        DragGesture(minimumDistance: 0)
-            .onChanged { value in
-                let start = scrubStartMs ?? currentMs(at: Date(), duration: duration)
-                if scrubStartMs == nil { scrubStartMs = start }
-                let moved = Double(value.translation.width / max(width, 1)) * Double(duration)
-                scrubMs = min(max(start + Int(moved), 0), duration)
-            }
-            .onEnded { value in
-                let target = scrubMs
-                scrubStartMs = nil
-                // 触っただけ（ほとんど動かしていない）なら移らない
-                guard let target, abs(value.translation.width) >= 2 else { scrubMs = nil; return }
-                perform(.seek(ms: target))
-                // 移った位置がプレイヤーから返ってくるまで、離した位置のまま出しておく（一瞬元の位置へ戻って見えないように）
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(700))
-                    if scrubStartMs == nil, scrubMs == target { scrubMs = nil }
-                }
-            }
+        PlayerProgressBar(duration: max(now.track.durationMs, 1), isPlaying: now.isPlaying,
+                          showsAudioBadge: MusicLinks.isCatalogID(now.track.id),
+                          position: { currentMs(at: $0, duration: max(now.track.durationMs, 1)) },
+                          onSeek: { perform(.seek(ms: $0)) })
+            .disabled(!canControl)
     }
 
     /// 前の曲のボタンで、今の曲の頭へ戻すか前の曲へ移るかの境目（ミリ秒）
@@ -1325,6 +1263,104 @@ private struct PlayerMoreMenu: View, Equatable {
 private final class DismissGate {
     var start: CGPoint?
     var allowed = false
+}
+
+/// 再生位置のバー。前回取れた位置から時計で進めて表示する（12秒ごとの取得の間もなめらかに動く）。
+/// バーを横になぞると曲の中を移る（ミュージックアプリと同じく、触った所へ飛ばず、指の動いた分だけ進める・戻す。
+/// なぞっている間はバーを太くし、離したときにその位置へ移る）。
+/// なぞっている間の位置はこの中だけで持ち、指が動くたびにプレイヤーの画面全体を描き直さないようにする
+private struct PlayerProgressBar: View {
+    let duration: Int
+    let isPlaying: Bool
+    /// 時間の真ん中に、今鳴っている音の形式（Dolby Atmos・ロスレス）を出すか（Apple Music の曲）
+    let showsAudioBadge: Bool
+    /// その時刻の再生位置（ミリ秒）
+    let position: (Date) -> Int
+    let onSeek: (Int) -> Void
+    /// なぞっている間の位置（ミリ秒）。離したあとも、再生位置が追いつくまで残す
+    @State private var scrubMs: Int?
+    /// 指を置いたときの位置（そこから指の動いた分だけ進める・戻す）
+    @State private var scrubStartMs: Int?
+    /// 離した位置へ移ったあと、再生位置が追いつくのを待つ
+    @State private var settle: Task<Void, Never>?
+
+    var body: some View {
+        let scrubbing = scrubStartMs != nil
+        TimelineView(.animation(minimumInterval: 0.25, paused: !isPlaying || scrubbing)) { context in
+            let ms = scrubMs ?? position(context.date)
+            VStack(spacing: 8) {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(.white.opacity(0.22))
+                        Capsule().fill(.white.opacity(scrubbing ? 0.95 : 0.75))
+                            .frame(width: geo.size.width * CGFloat(ms) / CGFloat(duration))
+                    }
+                    .frame(height: scrubbing ? 12 : 7)
+                    .frame(maxHeight: .infinity)
+                    // 細いバーでも指で掴めるよう、上下に広く受ける
+                    .contentShape(Rectangle())
+                    .gesture(scrubGesture(width: geo.size.width))
+                }
+                .frame(height: 28)
+                .padding(.vertical, -10.5)
+                .animation(.snappy(duration: 0.2), value: scrubbing)
+                HStack {
+                    Text(TimeText.songPosition(ms))
+                    Spacer()
+                    Text("-" + TimeText.songPosition(duration - ms))
+                }
+                // 今鳴っている音の形式（ミュージックアプリと同じく、時間の真ん中に Dolby Atmos・ロスレス）
+                .overlay {
+                    if showsAudioBadge, let badge = AppleMusicCatalog.shared.playingAudioBadge {
+                        AudioBadgeLabel(badge: badge, opacity: 0.55)
+                    }
+                }
+                .font(.caption.weight(.medium).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.55))
+            }
+        }
+        .sensoryFeedback(.selection, trigger: scrubbing)
+        .onDisappear { settle?.cancel() }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("再生位置")
+        .accessibilityValue(TimeText.songPosition(position(Date())))
+        .accessibilityAdjustableAction { direction in
+            let step = direction == .increment ? 15_000 : -15_000
+            onSeek(min(max(position(Date()) + step, 0), duration))
+        }
+    }
+
+    /// なぞる。離したときに1回だけ移る（なぞっている間に何度も移ると、音が途切れ途切れになる）
+    private func scrubGesture(width: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                if scrubStartMs == nil {
+                    settle?.cancel()
+                    scrubStartMs = position(Date())
+                }
+                let moved = Double(value.translation.width / max(width, 1)) * Double(duration)
+                let next = min(max((scrubStartMs ?? 0) + Int(moved), 0), duration)
+                // 同じ位置なら描き直さない
+                if next != scrubMs { scrubMs = next }
+            }
+            .onEnded { value in
+                let target = scrubMs
+                scrubStartMs = nil
+                // 触っただけ（ほとんど動かしていない）なら移らない
+                guard let target, abs(value.translation.width) >= 2 else { scrubMs = nil; return }
+                onSeek(target)
+                // 移った位置がプレイヤーから返ってきたら（追いつかなくても1.5秒で）、離した位置の表示をやめる。
+                // それまでは離した位置のまま出しておく（一瞬元の位置へ戻って見えないように）
+                settle = Task { @MainActor in
+                    for _ in 0..<30 {
+                        try? await Task.sleep(for: .milliseconds(50))
+                        if Task.isCancelled { return }
+                        if abs(position(Date()) - target) < 1000 { break }
+                    }
+                    if scrubStartMs == nil, scrubMs == target { scrubMs = nil }
+                }
+            }
+    }
 }
 
 private struct ArtworkPlaybackKey: Hashable {

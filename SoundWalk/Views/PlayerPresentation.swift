@@ -10,6 +10,8 @@ final class PlayerPresentation {
     private(set) var hasAppeared = false
     /// 出し始めた（UIKit が出す動きを始めた）。最初に作る部品を減らして、タップから動き始めるまでを短くするのに使う
     private(set) var hasStarted = false
+    /// 閉じ始めた回数（UIKit が閉じる動きを始めるたびに増やす。描き直しは要らない）
+    @ObservationIgnored private(set) var dismissals = 0
     var isVisible: Bool { phase == .visible }
     var isClosing: Bool { phase == .closing }
 
@@ -21,6 +23,8 @@ final class PlayerPresentation {
     func start() {
         if !hasStarted { hasStarted = true }
     }
+
+    func noteDismissal() { dismissals += 1 }
 }
 
 struct PlayerPresentationReader: UIViewControllerRepresentable {
@@ -49,6 +53,15 @@ struct PlayerPresentationReader: UIViewControllerRepresentable {
         }
         override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
+            presentation.noteDismissal()
+            // 指で引いて閉じている間は、閉じ終わるまで知らせない（やめたら開いたまま）。
+            // 閉じ始めに画面全体を描き直すと、弾いて閉じたときの速い動きと重なって引っかかる
+            if let coordinator = transitionCoordinator, coordinator.isInteractive {
+                coordinator.animate(alongsideTransition: nil) { [weak self] context in
+                    if !context.isCancelled { self?.presentation.update(.closing) }
+                }
+                return
+            }
             presentation.update(.closing)
             transitionCoordinator?.animate(alongsideTransition: nil) { [weak self] context in
                 if context.isCancelled { self?.presentation.update(.visible) }

@@ -125,6 +125,7 @@ extension View {
 private struct AppleMusicSettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openURL) private var openURL
+    @AppStorage(AutoPlay.key) private var autoPlay = true
 
     var body: some View {
         List {
@@ -144,7 +145,17 @@ private struct AppleMusicSettingsView: View {
                     AppleMusicMembershipRow()
                 }
             } footer: {
-                Text("アプリの中で再生した曲を記録します（「ミュージック」アプリで鳴らしている曲は記録しません）。アプリの中で曲を再生するには、Apple Musicのメンバーシップが必要です。Apple Accountは、iPhoneでサインインしているものを使います。")
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("SoundWalkで再生した曲を記録します。再生にはApple Musicのメンバーシップが必要です。Apple Accountは、iPhoneでサインインしているものを使います。")
+                    Text("SoundWalkで聴いた曲を「ミュージック」の「最近再生した項目」に反映するには、iPhoneの設定アプリで「ミュージック」を開き、「視聴履歴を使用」をオンにしてください。")
+                }
+            }
+            Section {
+                Toggle(isOn: $autoPlay) {
+                    SettingLabel("自動再生", symbol: "infinity", tint: .pink)
+                }
+            } footer: {
+                Text("次に流れる曲がなくなったら、今の曲と最近聴いた曲から、似たアーティストや同じジャンルのおすすめの曲を続けて流します。")
             }
             Section {
                 NavigationLink {

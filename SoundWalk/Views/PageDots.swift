@@ -100,11 +100,12 @@ struct PageDots: View {
 }
 
 private extension View {
-    /// ホーム画面のページの点と同じ、ガラスのカプセル
+    /// ホーム画面のページの点と同じ、ガラスのカプセル。なぞっている間の拡大はこちらで付けるので、
+    /// ガラス自身の押した動き（interactive）は付けない（2つの変形が重なると、ガラスの光り方が崩れる）
     @ViewBuilder
     func glassCapsule() -> some View {
         if #available(iOS 26.0, *) {
-            glassEffect(.regular.interactive(), in: .capsule)
+            glassEffect(.regular, in: .capsule)
         } else {
             background(.ultraThinMaterial, in: Capsule())
         }

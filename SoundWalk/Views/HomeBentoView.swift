@@ -11,14 +11,24 @@ import SwiftUI
 ///   Apple Music（最近聴いた曲のジャケットを並べた背景。タップで Apple Music のページ）
 struct HomeBentoView: View {
     var onOpenPlayer: () -> Void = {}
+    var onChatComposerVisibilityChange: (Bool) -> Void = { _ in }
+    var onAgentReturn: () -> Void = {}
 
     @Environment(AppModel.self) private var model
     @Environment(\.showAppPage) private var showAppPage
     @Environment(\.zoomToAppPage) private var zoomToAppPage
-    /// 今週いちばん聴いたアーティストの写真（Apple Music のカタログで見つかれば）
-    @State private var topArtistImage: URL?
+    /// 今週いちばん聴いたアーティストの写真を探し終えた結果（url が nil なら写真がなかった）
+    @State private var topArtistPhoto: (name: String, url: URL?)?
+    /// 探し終えた写真。ホームを出し直しても、ジャケットから写真へ変わり直さないように覚えておく
+    private static var artistPhotos: [String: URL?] = [:]
     /// リスニング分析のページを開いているか
     @Remembered("stats") private var showsStats = false
+    /// 点くんと話すページを開いているか
+    @Remembered("agent") private var showsAgent = false
+    /// 点くんを押したときに少し跳ねる（話せない端末で、押した手応えを出す）
+    @State private var agentHops = 0
+    /// 点くんの提案を出すシート（点くんと話すページのない iOS 26 より前）
+    @State private var shownProposal: TenkunMemory.Message?
     /// タップしたタイルの枠（画面全体の座標）。移る先のページをここから広げる。
     /// スクロールのたびに変わるので、画面の描き直しを起こさない入れ物に覚えておく（`@State` の値に入れると、
     /// 送っている間ずっとホーム全体を描き直し、地図の線や記録の集計も毎回作り直して重くなる）
@@ -71,6 +81,7 @@ struct HomeBentoView: View {
                     // 広い横長の画面（iPhone Duo を開いて横にしたとき）: 2列に並べて、1画面に収める
                     VStack(spacing: Self.spacing) {
                         header
+                        agentTile
                         HStack(alignment: .top, spacing: Self.spacing) {
                             VStack(spacing: Self.spacing) {
                                 nowPlayingTile
@@ -86,6 +97,7 @@ struct HomeBentoView: View {
                 } else {
                     VStack(spacing: Self.spacing) {
                         header
+                        agentTile
                         nowPlayingTile
                         mapRow.frame(height: isWide ? 320 : 240)
                         recentTile
@@ -111,6 +123,15 @@ struct HomeBentoView: View {
         .toolbar(.hidden, for: .navigationBar)
         .task(id: RecordChanges.shared.version) { loadPlays() }
         .scopedDestination(isPresented: $showsStats, "stats") { ListeningStatsView(onOpenPlayer: onOpenPlayer) }
+        .onChange(of: showsAgent, initial: true) { wasShown, shown in
+            if wasShown && !shown { onAgentReturn() }
+            onChatComposerVisibilityChange(shown)
+        }
+        .scopedDestination(isPresented: $showsAgent, "agent") {
+            if #available(iOS 26.0, *) {
+                TenkunChatView(onOpenPlayer: onOpenPlayer, onComposerVisibilityChange: onChatComposerVisibilityChange)
+            }
+        }
     }
 
     /// ページの先頭: 見出しと、設定と再生履歴のボタン（地図の画面から移した）。ページと一緒に送られる
@@ -147,6 +168,99 @@ struct HomeBentoView: View {
     }
 
     // MARK: - タイル
+
+    /// 点くん（アイコンのキャラクター）のひとこと。今の様子に合わせて話す。
+    /// タップすると点くんと話すページへ（Apple Intelligence が使えない iOS 26 より前は、跳ねるだけ）
+    private var agentTile: some View {
+        let top = topArtist
+        let remark = TenkunRemarks.remark(for: .init(
+            isRecording: coordinator.isRecording,
+            isPausedAtHome: model.recordingBlocker == nil && coordinator.isRecording && coordinator.isPausedAtHome,
+            playingTitle: coordinator.nowPlaying?.isPlaying == true ? shownTrack?.title : nil,
+            playingArtist: coordinator.nowPlaying?.isPlaying == true ? shownTrack?.artist : nil,
+            todayCount: today.count,
+            todayMeters: today.compactMap(\.distanceMeters).reduce(0, +),
+            topArtist: top.map { ($0.name, $0.count) },
+            hasRecords: !plays.isEmpty))
+        let canChat: Bool = if #available(iOS 26.0, *) { true } else { false }
+        // まだ見ていない提案（季節のプレイリストなど）があれば、それを先に話す
+        let proposal = TenkunMemory.shared.unseenProposal
+        let text = proposal?.text ?? remark.text
+        return Button {
+            if canChat {
+                showsAgent = true
+            } else if let proposal {
+                shownProposal = proposal
+            } else {
+                agentHops += 1
+            }
+        } label: {
+            // 点くんが左にいて、右の吹き出しで話す（吹き出しの角が点くんを指す）
+            HStack(spacing: 2) {
+                TenkunFace(mood: proposal != nil ? .smile : remark.mood == .talking ? .smile : remark.mood)
+                    .frame(width: 66, height: 66)
+                    .keyframeAnimator(initialValue: 0.0, trigger: agentHops) { face, y in
+                        face.offset(y: y)
+                    } keyframes: { _ in
+                        SpringKeyframe(-8, duration: 0.15)
+                        SpringKeyframe(0, duration: 0.35, spring: .bouncy)
+                    }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(text)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(3)
+                        .multilineTextAlignment(.leading)
+                        .contentTransition(.opacity)
+                    // 提案したプレイリストの、はじめの数曲のジャケット
+                    if let playlist = proposal?.playlist {
+                        HStack(spacing: -8) {
+                            ForEach(playlist.tracks.prefix(5), id: \.id) { track in
+                                Artwork(url: track.artworkURL, size: 30, cornerRadius: 6)
+                                    .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(.background, lineWidth: 1.5) }
+                            }
+                            Text("\(playlist.title)・\(playlist.tracks.count)曲")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.pink)
+                                .padding(.leading, 16)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .animation(.easeInOut(duration: 0.25), value: text)
+                .padding(.leading, SpeechBubble.tail + 12)
+                .padding(.trailing, 14)
+                .padding(.vertical, 12)
+                .speechBubble()
+            }
+        }
+        .buttonStyle(TileButtonStyle())
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("点くん。\(text)")
+        .accessibilityHint(canChat ? "点くんと話すページへ" : proposal != nil ? "提案したプレイリストを見る" : "")
+        .sheet(item: $shownProposal) { proposal in
+            // 保存したあとの様子も出すよう、残っている方を読む
+            if let playlist = TenkunMemory.shared.messages.first(where: { $0.id == proposal.id })?.playlist ?? proposal.playlist {
+                NavigationStack {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(alignment: .top, spacing: 10) {
+                                TenkunFace().frame(width: 44)
+                                Text(proposal.text)
+                            }
+                            TenkunPlaylistCard(messageID: proposal.id, proposal: playlist)
+                        }
+                        .padding(16)
+                    }
+                    .navigationTitle("点くん")
+                    .navigationBarTitleDisplayMode(.inline)
+                }
+                .presentationDetents([.medium, .large])
+                .onAppear { TenkunMemory.shared.markProposalSeen() }
+            }
+        }
+    }
 
     /// 今日の地図と、今日の数字（曲数・移動した距離）
     private var mapRow: some View {
@@ -289,18 +403,12 @@ struct HomeBentoView: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
                 } else {
-                    HStack(spacing: 10) {
-                        ForEach(plays.prefix(5)) { play in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Artwork(url: play.artworkURL, size: 58, cornerRadius: 8)
-                                Text(play.observedAt, format: .dateTime.hour().minute())
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel("\(play.title)、\(play.artist)")
+                    // 入るだけ並べる（同じアルバムが続いた所は点の分だけ幅が要るので、並べる数を減らしながら合わせる）
+                    let runs = AlbumRun.runs(of: Array(plays.prefix(12)), limit: 5)
+                    ViewThatFits(in: .horizontal) {
+                        ForEach((1...max(runs.count, 1)).reversed(), id: \.self) { count in
+                            recentRow(Array(runs.prefix(count)))
                         }
-                        Spacer(minLength: 0)
                     }
                 }
             }
@@ -311,16 +419,48 @@ struct HomeBentoView: View {
         .accessibilityHint("記録の一覧へ")
     }
 
+    /// 最近記録した曲の1列。同じアルバムの曲が続いた所は、ジャケットを1つにまとめ、次のジャケットとの間に
+    /// まとめた曲の数だけ点を並べる（3つまで）
+    private func recentRow(_ runs: [AlbumRun]) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            ForEach(runs) { run in
+                HStack(alignment: .top, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Artwork(url: run.first.artworkURL, size: 58, cornerRadius: 8)
+                        Text(run.first.observedAt, format: .dateTime.hour().minute())
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    if run.count > 1 {
+                        HStack(spacing: 4) {
+                            ForEach(0..<min(run.count - 1, 3), id: \.self) { _ in
+                                Circle().frame(width: 5, height: 5)
+                            }
+                        }
+                        .foregroundStyle(.tertiary)
+                        // ジャケットの高さの真ん中に
+                        .frame(height: 58)
+                    }
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(run.count > 1
+                    ? "\(run.first.title)ほか\(run.count - 1)曲、\(run.first.album ?? run.first.artist)"
+                    : "\(run.first.title)、\(run.first.artist)")
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
     /// 今週いちばん聴いたアーティスト。ミュージックアプリの「あなたへのピックアップ」のアルバムのカードと同じく、
     /// 写真をカードいっぱいに敷き、下の方は写真をぼかしながら写真の色へ溶かして、その上に小さな見出し・太い名前・曲数を置く。
-    /// 写真が読めなければ、そのアーティストの曲のジャケット。タップすると、記録から集計したリスニング分析のページへ
+    /// 写真が読めなければ、そのアーティストの曲のジャケット（探している間は色の面だけにして、ジャケットから写真へ変わらないようにする）。タップすると、記録から集計したリスニング分析のページへ
     private var topArtistTile: some View {
         let top = topArtist
         return Button {
             showsStats = true
         } label: {
             ZStack(alignment: .bottomLeading) {
-                PhotoCardBackground(url: topArtistImage ?? top?.artworkURL, fallback: [.orange, .pink])
+                PhotoCardBackground(url: topArtistBackground(top), fallback: [.orange, .pink])
                 VStack(alignment: .leading, spacing: 2) {
                     Text("今週よく聴いたアーティスト")
                         .font(.caption.weight(.semibold))
@@ -398,12 +538,28 @@ struct HomeBentoView: View {
     }
 
     /// いちばん聴いたアーティストの写真を Apple Music のカタログから読む（そのアーティストの曲から、曲のアーティストをたどる）
+    /// 見つからなかった・読めなかったときはジャケットにする（覚えるのは写真の有無が分かったときだけ）
     private func loadTopArtist(_ top: (name: String, count: Int, trackID: String?, artworkURL: URL?)?) async {
-        topArtistImage = nil
-        guard let top, let trackID = top.trackID, MusicLinks.isCatalogID(trackID) else { return }
+        guard let top else { return }
+        if let known = Self.artistPhotos[top.name] { topArtistPhoto = (top.name, known); return }
+        guard let trackID = top.trackID, MusicLinks.isCatalogID(trackID) else { topArtistPhoto = (top.name, nil); return }
         let artists = await AppleMusicCatalog.shared.artists(ofTrack: trackID)
-        guard let artist = artists.first(where: { MusicTextMatching.matches($0.name, top.name) }) ?? artists.first else { return }
-        topArtistImage = try? await AppleMusicCatalog.shared.artistPage(id: artist.id).imageURL
+        guard let artist = artists.first(where: { MusicTextMatching.matches($0.name, top.name) }) ?? artists.first,
+              let page = try? await AppleMusicCatalog.shared.artistPage(id: artist.id) else {
+            if !Task.isCancelled { topArtistPhoto = (top.name, nil) }
+            return
+        }
+        guard !Task.isCancelled else { return }
+        Self.artistPhotos[top.name] = page.imageURL
+        topArtistPhoto = (top.name, page.imageURL)
+    }
+
+    /// カードに敷く画像。写真を探している間は nil（色の面だけ）
+    private func topArtistBackground(_ top: (name: String, count: Int, trackID: String?, artworkURL: URL?)?) -> URL? {
+        guard let top else { return nil }
+        let photo: URL?? = topArtistPhoto?.name == top.name ? .some(topArtistPhoto?.url) : Self.artistPhotos[top.name]
+        guard let photo else { return nil }
+        return photo ?? top.artworkURL
     }
 
     // MARK: - 移る
@@ -436,12 +592,42 @@ struct HomeBentoView: View {
     }
 }
 
+/// 吹き出し（左の真ん中に、話し手を指す小さな角）
+private struct SpeechBubble: Shape {
+    /// 角の長さ（中身は、この分だけ右から始める）
+    static let tail: CGFloat = 9
+
+    func path(in rect: CGRect) -> Path {
+        let body = CGRect(x: rect.minX + Self.tail, y: rect.minY, width: rect.width - Self.tail, height: rect.height)
+        let bubble = Path(roundedRect: body, cornerRadius: 20, style: .continuous)
+        let y = rect.midY
+        var tail = Path()
+        tail.move(to: CGPoint(x: body.minX + 1, y: y - 8))
+        tail.addQuadCurve(to: CGPoint(x: rect.minX, y: y + 1), control: CGPoint(x: body.minX - 2, y: y - 1))
+        tail.addQuadCurve(to: CGPoint(x: body.minX + 1, y: y + 8), control: CGPoint(x: body.minX - 1, y: y + 6))
+        tail.closeSubpath()
+        return bubble.union(tail)
+    }
+}
+
 /// タイルの枠を覚えておく入れ物（観測されないので、書き換えても画面は描き直さない）
 private final class TileFrames {
     var frames: [String: CGRect] = [:]
 }
 
 private extension View {
+    /// 吹き出しの下地（タイルと同じ Liquid Glass。iOS 26 より前は、グループの背景の上に浮かぶ面）
+    @ViewBuilder
+    func speechBubble() -> some View {
+        if #available(iOS 26.0, *) {
+            glassEffect(.regular.interactive(), in: SpeechBubble())
+                .contentShape(SpeechBubble())
+        } else {
+            background(Color(uiColor: .secondarySystemGroupedBackground), in: SpeechBubble())
+                .contentShape(SpeechBubble())
+        }
+    }
+
     /// タイルの下地。Liquid Glass の角の丸い面（iOS 26 より前は、グループの背景の上に浮かぶ面）
     @ViewBuilder
     func tile() -> some View {
@@ -469,17 +655,37 @@ private struct PhotoCardBackground: View {
             LinearGradient(colors: fallback, startPoint: .topLeading, endPoint: .bottomTrailing)
             if let url {
                 // 写真の大きさでカードが広がらないよう、カードの大きさの面に重ねて切り抜く
-                Color.clear.overlay {
+                GeometryReader { proxy in
+                    // アーティストの写真はほぼ正方形。縦長のカードに敷きつめると左右が切れて人が見切れるので、
+                    // 縦長のときは写真を幅いっぱい・上寄せで全部見せ、その下はぼかした写真でつなぐ（ミュージックアプリのカードと同じ）
+                    let tall = proxy.size.height > proxy.size.width * 1.05
                     SizedArtworkImage(url: url) { phase in
                         if let image = phase.image {
-                        image.resizable().scaledToFill()
+                            ZStack(alignment: .top) {
+                                image.resizable().scaledToFill()
+                                    .frame(width: proxy.size.width, height: proxy.size.height)
+                                    .blur(radius: tall ? 24 : 0, opaque: true)
+                                    .clipped()
+                                if tall {
+                                    image.resizable().scaledToFit()
+                                        .frame(width: proxy.size.width)
+                                        // 写真の下の端は、ぼかした写真へ溶かす
+                                        .mask(LinearGradient(stops: [.init(color: .black, location: 0.75),
+                                                                     .init(color: .clear, location: 1)],
+                                                             startPoint: .top, endPoint: .bottom))
+                                }
+                            }
                             // 下の方だけ、ぼかした写真を重ねる（だんだん強くぼける）
                             .overlay {
-                                image.resizable().scaledToFill()
-                                    .blur(radius: 16, opaque: true)
-                                    .mask(LinearGradient(stops: [.init(color: .clear, location: 0.45),
-                                                                 .init(color: .black, location: 0.8)],
-                                                         startPoint: .top, endPoint: .bottom))
+                                if !tall {
+                                    image.resizable().scaledToFill()
+                                        .frame(width: proxy.size.width, height: proxy.size.height)
+                                        .blur(radius: 16, opaque: true)
+                                        .clipped()
+                                        .mask(LinearGradient(stops: [.init(color: .clear, location: 0.45),
+                                                                     .init(color: .black, location: 0.8)],
+                                                             startPoint: .top, endPoint: .bottom))
+                                }
                             }
                             .transition(.opacity)
                         } else { Color.clear }
@@ -495,6 +701,36 @@ private struct PhotoCardBackground: View {
         .clipped()
         .animation(.easeOut(duration: 0.3), value: url)
         .task(id: url) { tint = if let url { await AlbumTint.color(for: url) } else { nil } }
+    }
+}
+
+/// 続けて聴いた、同じアルバムの曲のまとまり（新しい順）。`first` はいちばん新しい曲
+private struct AlbumRun: Identifiable {
+    let first: TrackPlayRecord
+    var count: Int
+    var id: UUID { first.playID }
+
+    /// 記録を、同じアルバムが続いた所ごとにまとめる（limit 個まで）
+    static func runs(of plays: [TrackPlayRecord], limit: Int) -> [AlbumRun] {
+        var runs: [AlbumRun] = []
+        for play in plays {
+            if let last = runs.last, sameAlbum(last.first, play) {
+                runs[runs.count - 1].count += 1
+            } else {
+                if runs.count == limit { break }
+                runs.append(AlbumRun(first: play, count: 1))
+            }
+        }
+        return runs
+    }
+
+    /// 同じアルバムか（アルバム名とアーティスト名。アルバム名がない記録は、ジャケットが同じなら同じとみなす）
+    private static func sameAlbum(_ a: TrackPlayRecord, _ b: TrackPlayRecord) -> Bool {
+        if let albumA = a.album, let albumB = b.album, !albumA.isEmpty, !albumB.isEmpty {
+            return albumA == albumB && a.artist == b.artist
+        }
+        guard let urlA = a.artworkURL, let urlB = b.artworkURL else { return false }
+        return urlA == urlB
     }
 }
 
@@ -542,12 +778,18 @@ private extension View {
     }
 }
 
-/// 押している間だけ少し縮める
+/// 押している間だけ少し縮める。iOS 26 以降はタイルの Liquid Glass（interactive）が押した動きを出すので、
+/// こちらでは縮めない（同じ面に2つの変形のアニメーションが重なると、ガラスの光り方が崩れる）
 private struct TileButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .foregroundStyle(.primary)
-            .scaleEffect(configuration.isPressed ? 0.97 : 1)
-            .animation(.snappy(duration: 0.2), value: configuration.isPressed)
+        if #available(iOS 26.0, *) {
+            configuration.label
+                .foregroundStyle(.primary)
+        } else {
+            configuration.label
+                .foregroundStyle(.primary)
+                .scaleEffect(configuration.isPressed ? 0.97 : 1)
+                .animation(.snappy(duration: 0.2), value: configuration.isPressed)
+        }
     }
 }
