@@ -26,12 +26,21 @@ struct PlayerSheet: View {
     /// キュー・歌詞の切り替えの最中に dismiss を呼ぶと、メニューのほうだけが閉じて、プレイヤーが
     /// 見えないまま残ることがある。出している側から閉じれば、上に重なったメニューもまとめて閉じる）
     var onClose: () -> Void = {}
-    /// 下に引いて閉じる動きをシステムが付けるか（バーから広げて出したとき。自分の引いて閉じる動きは付けない）
+    /// バーから広げて出したか（開く動きはシステムのズーム）。閉じる動きは、どちらでもこちらで付ける
+    /// （ミュージックアプリと同じく、カードのまま下へ滑らせて閉じる。バーへ縮めて戻さない）
     var systemDismiss = false
     /// 曲名・アーティスト名をタップしたとき（プレイヤーを閉じて、アルバム・アーティストのページへ移る）
     var onShow: (MusicRoute) -> Void = { _ in }
 
-    @State private var presentation = PlayerPresentation()
+    init(onClose: @escaping () -> Void = {}, systemDismiss: Bool = false, onShow: @escaping (MusicRoute) -> Void = { _ in }) {
+        self.onClose = onClose
+        self.systemDismiss = systemDismiss
+        self.onShow = onShow
+        // バーから広げて出すときは、開いた時点のバーの枠から広げる（動きは UIKit 側で付ける）
+        _presentation = State(initialValue: PlayerPresentation(growOrigin: systemDismiss ? PlayerOrigin.frame : nil))
+    }
+
+    @State private var presentation: PlayerPresentation
     @Environment(\.displayScale) private var displayScale
     @State private var canControl = true
     @State private var isBusy = false
@@ -55,13 +64,13 @@ struct PlayerSheet: View {
     @State private var trackActions = TrackActions()
     /// 今鳴らしている機器の名前（AirPlay のアイコンの下に出す）
     @State private var deviceName: String?
-    /// 下に引いて閉じるときの引いた量
-    @State private var dragOffset: CGFloat = 0
+    /// 下に引いて閉じるときの引いた量と、バーから広がる進み。プレイヤー全体ではなく、カードの形だけが読む
+    /// （引くたびにプレイヤー全体を描き直すと、速く弾いて閉じたときに動きが引っかかる）
+    @State private var card = PlayerCardMotion()
     /// 下に引いて閉じる操作を、今の引き方で受けるか（引き始めに決める。描き直しは要らないので参照で持つ）
     @State private var dismissGate = DismissGate()
-    /// バーから広がって開いたとき、広がっている間と開ききった直後だけ、引いて閉じる操作をこちらで受ける。
-    /// この間はシステムの引いて閉じる動きが始まらないことがあるため。こちらで受けている間は、システムの動きが始まらない
-    @State private var catchesDismiss = false
+    /// 画面の高さ（閉じるときに、カードを画面の下まで滑らせる量）
+    @State private var slideDistance: CGFloat = 1000
     /// 一覧を開いている間に、引いて閉じられる上の範囲（曲名のあたりまで）
     private static let panelDismissZone: CGFloat = 110
     /// 横向きでジャケットをタップしたときの没入表示（真ん中に高さいっぱいのジャケット、左右は反転の補い）
@@ -166,25 +175,17 @@ struct PlayerSheet: View {
             .onChange(of: geo.size.width > geo.size.height) { _, landscape in
                 if !landscape { landscapeImmersive = false }
             }
-            // 引いている間は画面の角を丸めて、カードが下がっていくように見せる
-            .clipShape(RoundedRectangle(cornerRadius: dragOffset > 0 ? 48 : 0, style: .continuous))
-            .offset(y: dragOffset)
+            // バーから広がる間は、バーの枠から画面いっぱいへ、カードを大きくしていく（システムのズームは使わない。
+            // ズームは後ろの画面を縮めて暗くするので、ミュージックアプリと見た目が違う）
+            .modifier(GrowFromBar(origin: nil, card: card, size: CGSize(width: fullWidth, height: fullHeight)))
             .ignoresSafeArea()
+            .onChange(of: fullHeight, initial: true) { _, height in slideDistance = height }
         }
+
         .background { PlayerPresentationReader(presentation: presentation).allowsHitTesting(false) }
-        // システムの引いて閉じる動き（指について縮む）があるときは、広がっている間と開ききった直後の控えのときだけ付ける
-        .simultaneousGesture(dismissDrag, isEnabled: !systemDismiss || catchesDismiss)
-        .task(id: presentation.phase) {
-            guard systemDismiss, !presentation.isClosing else { catchesDismiss = false; return }
-            catchesDismiss = true
-            guard presentation.isVisible else { return }
-            try? await Task.sleep(for: .seconds(1.2))
-            // 引いている途中で外すと、下げたまま止まるので、離すまで待つ
-            while dismissGate.start != nil, !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(0.1))
-            }
-            catchesDismiss = false
-        }
+        // 引いて閉じる操作はいつもこちらで受ける。システムのズームの引いて閉じる動き（バーへ縮んで戻る）は止める
+        .simultaneousGesture(dismissDrag)
+        .interactiveDismissDisabled()
 
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
@@ -238,7 +239,7 @@ struct PlayerSheet: View {
         .onDisappear {
             artworkPlayback.stop()
             // 引いて閉じたときの下げた分は、閉じ終わってから戻す（次に開いたときに下がったまま出ないように）
-            dragOffset = 0
+            card.offset = 0
         }
         // 許可の確認が終わったあと・曲が変わったときに、キューを取り直す
         .task(id: "\(now?.track.id ?? ""):\(canControl):\(presentation.isVisible)") {
@@ -533,32 +534,48 @@ struct PlayerSheet: View {
                     dismissGate.allowed = downward && (panel == nil || value.startLocation.y < Self.panelDismissZone)
                 }
                 guard dismissGate.allowed else { return }
-                dragOffset = max(0, value.translation.height)
+                card.offset = max(0, value.translation.height)
             }
             .onEnded { value in
                 defer { dismissGate.start = nil }
                 guard dismissGate.allowed else { return }
-                let closes = value.translation.height > 140 || value.predictedEndTranslation.height > 420
+                // 速く弾いたときは、少し引いただけでも閉じる（ミュージックアプリと同じ）
+                let closes = value.translation.height > 140 || value.predictedEndTranslation.height > 300
+                    || value.velocity.height > 600
                 if closes {
                     let presentation = presentation
                     Task { @MainActor in
                         // 広がっている途中に引いたときは、開ききってから閉じる（途中では閉じる指示が効かない）
-                        for _ in 0..<10 where systemDismiss && !presentation.isVisible {
+                        for _ in 0..<10 where !presentation.isVisible {
                             try? await Task.sleep(for: .seconds(0.1))
                         }
                         let dismissals = presentation.dismissals
+                        // カードのまま画面の下まで滑らせてから、動きなしで閉じる（バーへ縮めて戻さない）。
+                        // 離したときの速さを引き継ぐ
+                        // ばねは終わり際にゆっくり近づくので、画面の下の端でカードが残って見える。
+                        // 終わりがはっきりした減速の動きにして、長さは離したときの速さに合わせる
+                        let remaining = max(slideDistance - card.offset, 1)
+                        let speed = max(value.velocity.height, 1600)
+                        let duration = min(max(Double(remaining / speed) * 1.6, 0.2), 0.4)
+                        // 動かすのは UIKit の画面（Core Animation）。SwiftUI で動かすと毎コマ描き直してカクつく
+                        await presentation.slideOut(by: remaining + 40, duration: duration)
+                        // 閉じる知らせ（画面全体の描き直し）は、滑り終えてから出す。滑り始めに出すと、
+                        // 速く弾いたときの動きと描き直しが重なって引っかかる
                         presentation.update(.closing)
-                        onClose()
+                        var transaction = Transaction()
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) { onClose() }
                         // それでも閉じなかったとき（画面に残っている）は、下げた分を戻して見えるようにする。
                         // 下げたまま残ると、透明な画面が地図を覆い、バーを押しても反応しなくなる。
                         // 閉じ始めていたら戻さない（縮んでいく途中で描き直すと、動きが引っかかる）
                         try? await Task.sleep(for: .seconds(0.8))
                         guard presentation.dismissals == dismissals else { return }
-                        withAnimation(.spring(duration: 0.4, bounce: 0.2)) { dragOffset = 0 }
+                        presentation.resetHost()
+                        withAnimation(.spring(duration: 0.4, bounce: 0.2)) { card.offset = 0 }
                         presentation.update(.visible)
                     }
                 } else {
-                    withAnimation(.spring(duration: 0.4, bounce: 0.2)) { dragOffset = 0 }
+                    withAnimation(.spring(duration: 0.4, bounce: 0.2)) { card.offset = 0 }
                 }
             }
     }
@@ -1942,29 +1959,69 @@ extension EnvironmentValues {
     @Entry var playerZoomNamespace: Namespace.ID? = nil
 }
 
-/// 再生中の曲のバーを、プレイヤーが広がり始める場所にする
+/// 再生中の曲のバーを、プレイヤーが広がり始める場所にする（バーの画面の上の枠を覚えておく）
 struct PlayerZoomSource: ViewModifier {
     @Environment(\.playerZoomNamespace) private var namespace
 
     func body(content: Content) -> some View {
-        if #available(iOS 18.0, *), let namespace {
-            content.matchedTransitionSource(id: PlayerZoom.sourceID, in: namespace)
+        if namespace != nil {
+            content.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                if !frame.isEmpty { PlayerOrigin.frame = frame }
+            }
         } else {
             content
         }
     }
 }
 
-/// プレイヤーを、再生中の曲のバーから広げて出す（名前空間がなければ、ふつうの全画面の出し方）
+/// プレイヤーのカードの動き（引いた量と、バーから広がる進み）
+@MainActor @Observable
+final class PlayerCardMotion {
+    var offset: CGFloat = 0
+    /// 0 = バーの大きさ、1 = 画面いっぱい。バーから出さないときは、はじめから 1
+    var expansion: CGFloat = 1
+}
+
+/// 広がり始める場所（最後に並べ直したバーの、画面の座標の枠）
+@MainActor
+enum PlayerOrigin {
+    static var frame: CGRect?
+}
+
+/// 以前はシステムのズーム（`navigationTransition(.zoom)`）で出していた。今はプレイヤー自身が広がる（`GrowFromBar`）ので、何もしない
 struct PlayerZoomDestination: ViewModifier {
     let namespace: Namespace.ID?
+    func body(content: Content) -> some View { content }
+}
+
+/// バーの枠から画面いっぱいへ広がるカード。引いて閉じている間は、角を丸めて少しだけ小さくし、下へずらす
+private struct GrowFromBar: ViewModifier {
+    let origin: CGRect?
+    let card: PlayerCardMotion
+    let size: CGSize
 
     func body(content: Content) -> some View {
-        if #available(iOS 18.0, *), let namespace {
-            content.navigationTransition(.zoom(sourceID: PlayerZoom.sourceID, in: namespace))
-        } else {
-            content
-        }
+        let dragOffset = card.offset
+        let p = origin == nil ? 1 : card.expansion
+        let o = origin ?? CGRect(origin: .zero, size: size)
+        let width = o.width + (size.width - o.width) * p
+        let height = o.height + (size.height - o.height) * p
+        let x = o.minX * (1 - p)
+        let y = o.minY * (1 - p)
+        let scale = max(width / max(size.width, 1), 0.01)
+        let growing = p < 1
+        // 画面の角（およそ 55pt）に合わせる。広がりきって引いていなければ、角は丸めない
+        let corner: CGFloat = growing ? (o.height / 2) * (1 - p) + 55 * p : (dragOffset > 0 ? 48 : 0)
+        let dragScale = 1 - 0.06 * min(dragOffset / 400, 1)
+        content
+            .frame(width: size.width, height: size.height)
+            .mask(alignment: .top) {
+                RoundedRectangle(cornerRadius: corner / scale, style: .continuous)
+                    .frame(width: size.width, height: growing ? height / scale : size.height)
+            }
+            .scaleEffect(growing ? scale : dragScale, anchor: growing ? .topLeading : .top)
+            .offset(x: growing ? x : 0, y: growing ? y : dragOffset)
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
     }
 }
 

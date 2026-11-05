@@ -718,7 +718,7 @@ struct MapScreen: View {
     /// プレイヤーを出す（横向きにも対応しているので、向きはそのまま）
     private func presentPlayer() {
         isPlayerUp = true
-        showsPlayer = true
+        showPlayerCover()
         // 別の画面を閉じている最中などで出し損ねたら、もう一度だけ出し直す
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(1))
@@ -726,8 +726,16 @@ struct MapScreen: View {
             showsPlayer = false
             try? await Task.sleep(for: .seconds(0.1))
             isPlayerUp = true
-            showsPlayer = true
+            showPlayerCover()
         }
+    }
+
+    /// バーから広げるときは、広がる動きをプレイヤー自身が付けるので、システムの下から出る動きは止める
+    private func showPlayerCover() {
+        guard playerZoom != nil else { showsPlayer = true; return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { showsPlayer = true }
     }
 
     /// 向きが変わったとき。回り終わるまで縦向きのシートを待たせ、選んでいるルートを新しい画面の形に合わせて映し直す
