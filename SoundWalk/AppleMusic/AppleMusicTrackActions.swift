@@ -90,6 +90,15 @@ extension AppleMusicCatalog {
         try await enqueue([song(id: songID)], ids: [songID], next: next)
     }
 
+    /// チャットで指定された曲を順番に追加する。停止中のプレイヤーはキューだけ作る。
+    func enqueueSongs(ids: [String], next: Bool) async throws {
+        guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
+        let found = try await songs(ids: ids)
+        let items = ids.compactMap { found[$0] }
+        guard !items.isEmpty, items.count == ids.count else { throw AppleMusicError.notInCatalog }
+        try await enqueue(items, ids: ids, next: next, startIfIdle: false)
+    }
+
     /// アルバムの全部の曲を、アルバムの順に「次に再生」か「あとに再生」に入れる
     func enqueueAlbum(id: String, next: Bool) async throws {
         guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
@@ -104,11 +113,25 @@ extension AppleMusicCatalog {
 
     /// 曲を並びに入れる。「次に再生」は、先に「次に再生」に入れた曲のあとに入れる（先に入れた順に鳴る）。
     /// MusicKit の「次に」（afterCurrentEntry）は今の曲のすぐあとに入れるので、そのままだとあとに入れた曲から鳴ってしまう
-    private func enqueue<Item: PlayableMusicItem>(_ items: [Item], ids: [String], next: Bool) async throws {
+    private func enqueue<Item: PlayableMusicItem>(_ items: [Item], ids: [String], next: Bool, startIfIdle: Bool = true) async throws {
         let player = ApplicationMusicPlayer.shared
         if player.queue.currentEntry == nil {
-            try await playInApp(ApplicationMusicPlayer.Queue(for: items), shuffle: nil)
-            PlayNextOrder.ids = []
+            if startIfIdle {
+                try await playInApp(ApplicationMusicPlayer.Queue(for: items), shuffle: nil)
+            } else if player.queue.entries.isEmpty {
+                replacePlaybackQueue(ApplicationMusicPlayer.Queue(for: items))
+                PlayNextOrder.ids = next ? Set(ids) : []
+            } else if next {
+                let entries = player.queue.entries
+                let waiting = entries.prefix {
+                    PlayNextOrder.itemID($0).map { PlayNextOrder.ids.contains($0) } ?? false
+                }.count
+                let position = entries.index(entries.startIndex, offsetBy: waiting)
+                player.queue.entries.insert(contentsOf: items.map { MusicPlayer.Queue.Entry($0) }, at: position)
+                PlayNextOrder.ids.formUnion(ids)
+            } else {
+                try await player.queue.insert(items, position: .tail)
+            }
             return
         }
         guard next else {

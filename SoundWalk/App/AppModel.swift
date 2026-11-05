@@ -261,6 +261,8 @@ final class AppModel {
     private(set) var playingOverride: Bool?
     @ObservationIgnored private var commandChain: Task<Void, Never>?
     @ObservationIgnored private var overrideReset: Task<Void, Never>?
+    /// 操作のあとに再生状態を取り直す（続けて操作したときは、最後の操作のあとに1回だけ）
+    @ObservationIgnored private var playbackRefresh: Task<Void, Never>?
 
     /// 画面に出す「再生中か」（押した直後は押した方）
     var isPlayingShown: Bool { playingOverride ?? coordinator.nowPlaying?.isPlaying ?? false }
@@ -299,7 +301,8 @@ final class AppModel {
         }
     }
 
-    /// 再生の操作。終わったらすぐ再生状態を取り直して画面に反映する。
+    /// 再生の操作。終わったら少しして再生状態を取り直して画面に反映する（取り直すのは待たずに次の操作へ進む。
+    /// シークバーを続けて動かしたときなどに、操作が待たされないように）。
     /// スキップした曲は「最後まで聴いた」にならないので記録されない
     func sendPlayerCommand(_ command: PlayerCommand) async throws {
         #if DEBUG
@@ -310,8 +313,11 @@ final class AppModel {
         }
         #endif
         try await appleMusic.send(command)
-        try? await Task.sleep(for: .milliseconds(250))
-        coordinator.restartPlayback()
+        playbackRefresh?.cancel()
+        playbackRefresh = Task {
+            try? await Task.sleep(for: .milliseconds(250))
+            if !Task.isCancelled { coordinator.restartPlayback() }
+        }
     }
 
     /// 曲の入っているアルバム（シングル）のページの中身。一度読んだアルバムは覚えておく
