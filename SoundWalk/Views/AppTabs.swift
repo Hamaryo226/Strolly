@@ -270,11 +270,19 @@ private struct PlayerCover: ViewModifier {
             showsPlayer = false
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(60))
-                showsPlayer = true
+                present()
             }
         } else {
-            showsPlayer = true
+            present()
         }
+    }
+
+    /// 出す。バーから広げるときは、広がる動きをプレイヤー自身が付けるので、システムの下から出る動きは止める
+    private func present() {
+        guard zoom != nil else { showsPlayer = true; return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { showsPlayer = true }
     }
 
     /// プレイヤーを閉じ終わった。閉じている最中にバーを押されていたら、ここで開く
@@ -282,7 +290,7 @@ private struct PlayerCover: ViewModifier {
         isPlayerPresented = false
         guard opensPlayerAfterClose else { return }
         opensPlayerAfterClose = false
-        showsPlayer = true
+        present()
     }
 }
 
