@@ -3,7 +3,7 @@ import Foundation
 import MusicKit
 
 /// アプリとウィジェットで受け渡す、今日の様子（App Group の共有フォルダに JSON で置く）
-struct WidgetData: Codable, Equatable {
+struct WidgetData: Codable, Equatable, Sendable {
     var updatedAt: Date
     /// 今日記録した曲数・歩いた距離（m）
     var todaySongs: Int
@@ -25,6 +25,21 @@ struct WidgetData: Codable, Equatable {
     static var placeholder: WidgetData {
         WidgetData(updatedAt: Date(), todaySongs: 6, todayMeters: 2400, title: "夜明けのプロムナード",
                    artist: "デモ・アーティスト", isPlaying: true, artworkFile: nil)
+    }
+
+    var distanceText: String { Self.distanceText(meters: todayMeters) }
+
+    static func distanceText(meters: Double) -> String {
+        guard meters.isFinite, meters >= 0 else { return "0m" }
+        return meters >= 1000 ? String(format: "%.1fkm", meters / 1000) : "\(Int(meters))m"
+    }
+
+    func hasSameSummary(as other: Self) -> Bool {
+        todaySongs == other.todaySongs && (todayMeters == other.todayMeters || distanceText == other.distanceText)
+    }
+
+    func hasSamePlayback(as other: Self) -> Bool {
+        title == other.title && artist == other.artist && isPlaying == other.isPlaying && artworkFile == other.artworkFile
     }
 
     static func load() -> WidgetData? {

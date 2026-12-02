@@ -11,15 +11,31 @@ import UIKit
 struct AlbumPage: View {
     enum Source: Hashable {
         /// 曲の入っているアルバム（曲の ID）
-        case track(String)
+        case track(String, inLibrary: Bool = false)
         /// アルバムの ID
-        case album(String)
+        case album(String, inLibrary: Bool = false)
     }
 
     /// どのアルバムを出すか
     let source: Source
+    private let openingPreview: MusicShelfItem?
     /// 再生中のバーをタップしたとき（プレイヤーを開く）
     var onOpenPlayer: () -> Void = {}
+
+    init(source: Source, openingPreview: MusicShelfItem? = nil, onOpenPlayer: @escaping () -> Void = {}) {
+        self.source = source
+        self.openingPreview = openingPreview
+        self.onOpenPlayer = onOpenPlayer
+        _album = State(initialValue: Self.cachedAlbum(for: source))
+    }
+
+    private static func cachedAlbum(for source: Source) -> MusicAlbum? {
+        let catalog = AppleMusicCatalog.shared
+        switch source {
+        case .track(let id, let inLibrary): return catalog.cachedAlbum(forTrack: id, inLibrary: inLibrary)
+        case .album(let id, let inLibrary): return catalog.cachedAlbum(id: id, inLibrary: inLibrary)
+        }
+    }
 
     @Environment(AppModel.self) private var model
     @Environment(\.showsNowPlayingBar) private var showsNowPlayingBar
@@ -35,9 +51,10 @@ struct AlbumPage: View {
     /// ジャケットの下まで送ったら、上のバーにアルバム名を出す（ミュージックアプリと同じ）
     @State private var showsTitle = false
     /// このページから移る先（アーティスト）
-    @Remembered("next") private var next: MusicRoute? = nil
+    @Remembered("next") private var next: MusicDestination? = nil
     /// 曲の「…」のメニューの操作
     @State private var trackActions = TrackActions()
+    @State private var albumIsVisible = false
     /// 紹介文を全部出すシート（「さらに表示」）
     @State private var showsNotes = false
     /// 紹介文の、2行で切った高さと全部の高さ（切れているときだけ「さらに表示」を出す）
@@ -49,9 +66,14 @@ struct AlbumPage: View {
     /// 下の段（その他の作品・おすすめコンテンツ・他のおすすめ）
     @State private var shelves: AlbumShelves?
 
+    private var shelvesAlbumID: String? {
+        guard let album, !album.isFromLibrary, MusicLinks.isCatalogID(album.id) else { return nil }
+        return album.id
+    }
+
     /// ミュージックのアルバムのページで選んでおく曲（曲から開いたときはその曲）
     private var highlightTrackID: String? {
-        if case .track(let id) = source { return id }
+        if case .track(let id, _) = source { return id }
         return album?.tracks.first?.id
     }
 
@@ -74,6 +96,8 @@ struct AlbumPage: View {
                 } actions: {
                     Button("もう一度") { Task { await load() } }
                 }
+            } else if let openingPreview {
+                previewHeader(openingPreview)
             } else {
                 ProgressView("読み込み中")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -92,7 +116,7 @@ struct AlbumPage: View {
         .navigationTitle(showsTitle ? (album?.name ?? "") : "")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if let album, let url = MusicLinks.albumURL(albumID: album.id, trackID: highlightTrackID) {
+            if let album, !album.isFromLibrary, let url = MusicLinks.albumURL(albumID: album.id, trackID: highlightTrackID) {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     // ジャケット・アルバム名・アーティストの共有の画像を確かめる画面を出し、画像とリンクを一緒に送る
                     Button {
@@ -126,9 +150,10 @@ struct AlbumPage: View {
         .musicDestination($next, onOpenPlayer: onOpenPlayer)
         // 同じページのまま別の曲のアルバムへ移ったときも読み直す
         .task(id: source) {
-            album = nil
-            tint = nil
-            await load()
+            let cached = Self.cachedAlbum(for: source)
+            if album?.id != cached?.id { tint = nil }
+            album = cached
+            if cached == nil { await load() }
         }
         .task(id: album?.artworkURL) {
             guard let album, let url = album.artworkURL else { return }
@@ -140,13 +165,18 @@ struct AlbumPage: View {
         }
         .task { canControl = await model.canControlPlayback() }
         // 曲の「…」のメニューに出す、お気に入りとライブラリのプレイリストを読んでおく
-        .task(id: album?.id) {
-            if let album { await trackActions.load(trackIDs: album.tracks.map(\.id)) }
+        .onNavigationVisibilityChange { albumIsVisible = $0 }
+        .refreshesVisibleTrackActions(trackActions, isVisible: albumIsVisible && album != nil) {
+            album?.tracks.map(\.id) ?? []
         }
-        .task(id: album?.id) {
+        .task(id: shelvesAlbumID) {
             shelves = nil
-            guard let id = album?.id else { return }
-            shelves = await AppleMusicCatalog.shared.albumShelves(id: id)
+            guard let id = shelvesAlbumID else { return }
+            let publish: (AlbumShelves) -> Void = { result in
+                if !Task.isCancelled, shelvesAlbumID == id, shelves != result { shelves = result }
+            }
+            let loaded = await AppleMusicCatalog.shared.albumShelves(id: id, onRelatedAvailable: publish)
+            publish(loaded)
         }
         .sheet(isPresented: $showsNotes) {
             if let album, let notes = album.notes { AlbumNotesSheet(title: album.name, notes: notes) }
@@ -156,8 +186,26 @@ struct AlbumPage: View {
 
     // MARK: - 中身
 
+    private func previewHeader(_ item: MusicShelfItem) -> some View {
+        VStack(spacing: 2) {
+            MusicArtwork(artwork: item.artwork, size: 266, artworkURL: item.wideArtworkURL, cornerRadius: 8)
+                .padding(.bottom, 18)
+            Text(item.albumTitle ?? item.title)
+                .font(.title2.bold())
+                .multilineTextAlignment(.center)
+                .accessibilityIdentifier("album.openingTitle")
+            if let artist = item.subtitle { Text(artist).foregroundStyle(.secondary) }
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 20)
+        .padding(.top, 8)
+        .frame(maxWidth: .infinity)
+    }
+
     private func content(_ album: MusicAlbum) -> some View {
-        List {
+        let groups = discs(album)
+        return List {
             // 上の部分（ジャケット・名前・ボタン）も一覧の行なので、行の背景を消して背景の色を通す（最後に付ける）
             Section {
                 header(album)
@@ -169,7 +217,7 @@ struct AlbumPage: View {
                     .listRowSeparator(.hidden)
                     .listRowBackground(Color.clear)
             }
-            ForEach(discs(album), id: \.disc) { group in
+            ForEach(groups, id: \.disc) { group in
                 Section {
                     ForEach(group.tracks) { track in
                         row(track, in: album)
@@ -177,7 +225,7 @@ struct AlbumPage: View {
                             .listRowSeparatorTint(secondaryText.opacity(0.3))
                     }
                 } header: {
-                    if album.hasManyDiscs {
+                    if groups.count > 1 {
                         Text("ディスク \(group.disc)")
                             .font(.title3.bold())
                             .foregroundStyle(.white)
@@ -199,6 +247,7 @@ struct AlbumPage: View {
             }
         }
         .listStyle(.plain)
+        .accessibilityIdentifier("album.contents")
         .scrollContentBackground(.hidden)
     }
 
@@ -207,10 +256,17 @@ struct AlbumPage: View {
     private func header(_ album: MusicAlbum) -> some View {
         VStack(spacing: 0) {
             // 大きい表示なので角丸は8pt（ガイドライン）。画面の幅の3分の2ほど
-            Artwork(url: album.artworkURL, size: 266, cornerRadius: 8)
+            Group {
+                if let artwork = album.libraryArtwork {
+                    MusicArtwork(artwork: artwork, size: 266)
+                } else {
+                    Artwork(url: album.artworkURL, size: 266, cornerRadius: 8)
+                }
+            }
                 .shadow(color: .black.opacity(0.3), radius: 14, y: 8)
                 // 長押しで、アルバムの操作のリスト（次に再生でアルバムの全部の曲を入れる）
-                .albumContextMenu(id: album.id, name: album.name, artist: album.artist, artworkURL: album.artworkURL)
+                .albumContextMenu(id: album.id, name: album.name, artist: album.artist,
+                                  artworkURL: album.artworkURL, inLibrary: album.isFromLibrary)
                 .padding(.top, 8)
                 .padding(.bottom, 20)
             Text(album.name)
@@ -233,6 +289,7 @@ struct AlbumPage: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("シャッフル再生")
+                .accessibilityIdentifier("album.shuffle")
                 // 再生（白い横長のボタン。文字は黒）
                 Button {
                     if let first = album.tracks.first { play(first, in: album, shuffle: false) }
@@ -245,23 +302,26 @@ struct AlbumPage: View {
                         .background(.white, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("album.play")
                 // ライブラリに追加（丸いボタン）
-                Button { addToLibrary(album) } label: {
-                    Group {
-                        if isAddingToLibrary {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: addedToLibrary ? "checkmark" : "plus")
-                                .font(.body.weight(.semibold))
-                                .contentTransition(.symbolEffect(.replace))
+                if MusicLinks.isCatalogID(album.id) {
+                    Button { addToLibrary(album) } label: {
+                        Group {
+                            if isAddingToLibrary {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: addedToLibrary ? "checkmark" : "plus")
+                                    .font(.body.weight(.semibold))
+                                    .contentTransition(.symbolEffect(.replace))
+                            }
                         }
+                        .frame(width: 48, height: 48)
+                        .background(.white.opacity(0.14), in: Circle())
                     }
-                    .frame(width: 48, height: 48)
-                    .background(.white.opacity(0.14), in: Circle())
+                    .buttonStyle(.plain)
+                    .disabled(addedToLibrary || isAddingToLibrary)
+                    .accessibilityLabel(addedToLibrary ? "ライブラリに追加済み" : "ライブラリに追加")
                 }
-                .buttonStyle(.plain)
-                .disabled(addedToLibrary || isAddingToLibrary)
-                .accessibilityLabel(addedToLibrary ? "ライブラリに追加済み" : "ライブラリに追加")
             }
             // 曲をタップして鳴らし始めている間も、上のボタンは薄くしない（その曲の行にだけ読み込み中を出す）。
             // 続けて押されても、鳴らし始めている間は play が受け付けない
@@ -349,7 +409,7 @@ struct AlbumPage: View {
             Button { play(track, in: album) } label: { Label("この曲から再生", systemImage: "play") }
                 .disabled(!canControl)
             ForEach(track.artists) { artist in
-                Button { next = .artist(artist) } label: {
+                Button { next = MusicDestination(route: .artist(artist)) } label: {
                     Label(track.artists.count > 1 ? "\(artist.name)を見る" : "アーティストを見る",
                           systemImage: "music.microphone")
                 }
@@ -389,6 +449,7 @@ struct AlbumPage: View {
                                 .foregroundStyle(tertiaryText)
                                 .offset(x: -12)
                                 .accessibilityLabel("お気に入り")
+                                .accessibilityIdentifier("album.favorite.\(track.id)")
                         }
                     }
                     .padding(.trailing, 10)
@@ -412,6 +473,7 @@ struct AlbumPage: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(TrackRowButtonStyle(leading: 14, trailing: 10))
+            .accessibilityIdentifier("album.track.\(track.id)")
             .disabled(!track.isPlayable)
             // 長押しでも、「…」と同じリスト
             .contextMenu { trackMenuItems(track, in: album) }
@@ -433,6 +495,7 @@ struct AlbumPage: View {
         }
         .foregroundStyle(.white)
         .listRowInsets(EdgeInsets(top: 0, leading: 14, bottom: 0, trailing: 10))
+        .trackActionsRow(trackActions, trackID: track.id)
     }
 
     /// 曲の一覧の下: Apple Digital Master・発売日・曲数と長さ・権利の表記（ミュージックアプリと同じ）と、ミュージックで開くリンク
@@ -456,18 +519,18 @@ struct AlbumPage: View {
                     .padding(.top, 8)
             }
             // 提供元の表示と、ミュージックのアルバムのページへのリンク
-            Button {
-                if let url = MusicLinks.albumURL(albumID: album.id, trackID: highlightTrackID) { openURL(url) }
-            } label: {
-                // Apple Music の新しいロゴ（りんごと「music」。アーティストのページの下と同じ）
-                HStack(spacing: 6) {
-                    AppleMusicWordmark(size: 15)
-                    Image(systemName: "arrow.up.right").font(.caption.weight(.bold))
+            if let url = MusicLinks.albumURL(albumID: album.id, trackID: highlightTrackID) {
+                Button { openURL(url) } label: {
+                    // Apple Music の新しいロゴ（りんごと「music」。アーティストのページの下と同じ）
+                    HStack(spacing: 6) {
+                        AppleMusicWordmark(size: 15)
+                        Image(systemName: "arrow.up.right").font(.caption.weight(.bold))
+                    }
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(MusicLinks.openLabel(album.id))
+                .padding(.top, 14)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(MusicLinks.openLabel(album.id))
-            .padding(.top, 14)
         }
         .font(.subheadline)
         .foregroundStyle(secondaryText)
@@ -479,7 +542,7 @@ struct AlbumPage: View {
         VStack(alignment: .leading, spacing: 28) {
             if !shelves.moreByArtist.isEmpty {
                 shelf("\(album.artist)のその他の作品", items: shelves.moreByArtist) {
-                    if let artist = album.artists.first { next = .artist(artist) }
+                    if let artist = album.artists.first { next = MusicDestination(route: .artist(artist)) }
                 }
             }
             if !shelves.appearsOn.isEmpty {
@@ -514,7 +577,9 @@ struct AlbumPage: View {
                 LazyHStack(alignment: .top, spacing: 12) {
                     ForEach(items) { item in
                         MusicZoomButton(key: "\(title)-\(item.id)") {
-                            next = item.kind == .playlist ? .playlist(item.id) : .album(item.id)
+                            let route: MusicRoute = item.kind == .playlist
+                                ? .playlist(item.id, inLibrary: item.isFromLibrary == true) : .album(item.id)
+                            next = MusicDestination(route: route, artworkSourceID: $0)
                         } label: {
                             MusicCard(item: item, size: 150)
                         }
@@ -535,11 +600,11 @@ struct AlbumPage: View {
         if album.artists.count > 1 {
             Menu {
                 ForEach(album.artists) { artist in
-                    Button(artist.name) { next = .artist(artist) }
+                    Button(artist.name) { next = MusicDestination(route: .artist(artist)) }
                 }
             } label: { text }
         } else {
-            Button { if let artist = album.artists.first { next = .artist(artist) } } label: { text }
+            Button { if let artist = album.artists.first { next = MusicDestination(route: .artist(artist)) } } label: { text }
                 .buttonStyle(.plain)
                 .disabled(album.artists.isEmpty)
         }
@@ -550,14 +615,14 @@ struct AlbumPage: View {
     private func load() async {
         loadError = nil
         do {
+            let result: MusicAlbum
             switch source {
-            case .track(let trackID): album = try await model.album(forTrack: trackID)
-            case .album(let albumID): album = try await model.album(id: albumID)
+            case .track(let trackID, let inLibrary): result = try await model.album(forTrack: trackID, inLibrary: inLibrary)
+            case .album(let albumID, let inLibrary): result = try await model.album(id: albumID, inLibrary: inLibrary)
             }
-            // アーティストのページを先に読んでおく（アーティスト名から移ったとき、すぐ出せるように）
-            AppleMusicCatalog.shared.prefetchArtists((album?.artists ?? []).map(\.id))
+            if !Task.isCancelled { album = result }
         } catch {
-            loadError = PlayerSheet.message(for: error)
+            if !Task.isCancelled { loadError = PlayerSheet.message(for: error) }
         }
     }
 

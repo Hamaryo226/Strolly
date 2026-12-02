@@ -16,6 +16,7 @@ targets:
       - App
       - Support
       - ../../SoundWalk/Views/ArtworkCache.swift
+      - ../../SoundWalk/Views/ArtworkLoadingView.swift
       - ../../SoundWalk/Views/SizedArtworkImage.swift
       - ../../SoundWalk/Views/PlayerPresentation.swift
     settings:
@@ -29,6 +30,10 @@ targets:
       - UnitTests
       - Support
       - ../../SoundWalk/Views/ArtworkCache.swift
+      - ../../SoundWalk/Records/WidgetArtworkStore.swift
+      - ../../SoundWalk/Records/WidgetTimelineRefresh.swift
+      - ../../SoundWalk/Share/ShareImageSource.swift
+      - ../../Shared/WidgetData.swift
   ArtworkUITests:
     type: bundle.ui-testing
     platform: iOS

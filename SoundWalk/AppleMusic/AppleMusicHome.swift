@@ -2,72 +2,6 @@ import Foundation
 import MusicKit
 import SoundWalkCore
 
-/// ミュージックのタブ（ホーム・検索・プレイリスト）に並べる1つの項目
-struct MusicShelfItem: Identifiable, Hashable, Codable {
-    enum Kind: Hashable, Codable {
-        case album, playlist, station, artist, song
-    }
-
-    let id: String
-    let kind: Kind
-    let title: String
-    let subtitle: String?
-    /// ライブラリの項目の画像は musicKit:// の URL なので、MusicKit の `ArtworkImage` で描く
-    let artwork: MusicKit.Artwork?
-    /// 新着のいちばん上の横長のカードにだけ使う: 種類の代わりの見出し（「ニューシングル」「更新プレイリスト」）
-    var heroLabel: String?
-    /// 絵の上に重ねる短い紹介文（Apple Music が書いたもの）
-    var note: String?
-    /// 横長の特集の絵（Apple Music が用意していれば。なければジャケットを横長に切り抜く）
-    var wideArtworkURL: URL?
-    /// ドルビーアトモスの空間オーディオがあるか（前に覚えたホームにはない項目なので、省けるよう nil も許す）
-    var isSpatial: Bool?
-
-    /// 種類の名前（検索の結果で「曲 · アーティスト名」のように出す）
-    var kindLabel: String {
-        switch kind {
-        case .album: return "アルバム"
-        case .playlist: return "プレイリスト"
-        case .station: return "ステーション"
-        case .artist: return "アーティスト"
-        case .song: return "曲"
-        }
-    }
-
-    /// 検索の結果の2行目（ミュージックアプリと同じく、種類 · 作った人）
-    var searchSubtitle: String {
-        guard let subtitle, !subtitle.isEmpty, subtitle != kindLabel else { return kindLabel }
-        return "\(kindLabel) · \(subtitle)"
-    }
-}
-
-/// ホームの1段（「トップピック」・「最近再生した項目」・おすすめの1つ・プレイリスト）
-struct MusicHomeSection: Identifiable, Hashable, Codable {
-    enum Style: Hashable, Codable {
-        /// 横に送れる正方形のジャケットの並び
-        case shelf
-        /// 大きなカード（ジャケットの下に、ジャケットの色の帯で名前を出す。ホームのいちばん上の「トップピック」）
-        case large
-        /// 順位付きの曲の一覧（ジャンルのページの人気の曲）
-        case chart
-        /// 画面の幅いっぱいの横長のカードを横に送る（ミュージックアプリの「新着」のいちばん上。
-        /// 上に種類・名前・作った人、その下に大きな絵）
-        case hero
-        /// 順位なしの曲の一覧（4曲ずつの列を横に送る。新着の「ベストニューソング」「注目ソング」）
-        case songs
-        /// ジャケットを2段に並べて横に送る（新着の「最新リリース」）
-        case grid
-    }
-
-    let id: String
-    let title: String
-    let items: [MusicShelfItem]
-    var style: Style = .shelf
-
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
-    func hash(into hasher: inout Hasher) { hasher.combine(id) }
-}
-
 /// 検索の結果
 struct MusicSearchResults {
     /// トップ検索結果（種類が混ざる）
@@ -81,16 +15,15 @@ struct MusicSearchResults {
     var isEmpty: Bool { top.isEmpty && songs.isEmpty && artists.isEmpty && albums.isEmpty && playlists.isEmpty && stations.isEmpty }
 }
 
-/// 打っている途中に出す候補（検索語の候補と、合いそうな項目）
+/// 打っている途中に出す検索語の候補
 struct MusicSearchSuggestions {
-    struct Term: Identifiable, Hashable {
+    struct Term: Identifiable, Hashable, Sendable {
         var id: String { searchTerm }
         let displayTerm: String
         let searchTerm: String
     }
 
     var terms: [Term] = []
-    var top: [MusicShelfItem] = []
 }
 
 /// 検索の「カテゴリーを探す」の1つ（ジャンル）
@@ -100,12 +33,13 @@ struct MusicGenreTile: Identifiable, Hashable {
 }
 
 /// プレイリストのページの中身
-struct MusicPlaylistPage {
+struct MusicPlaylistPage: Sendable {
     let id: String
     let name: String
     let curator: String?
     let artwork: MusicKit.Artwork?
     let tracks: [MusicShelfItem]
+    let trackIDs: [String]
     /// 曲の長さの合計（ミリ秒）
     let durationMs: Int
     /// 説明（Apple Music が書いたもの。なければ nil）
@@ -114,32 +48,128 @@ struct MusicPlaylistPage {
     var updatedAt: Date?
     /// ライブラリに足せるか（カタログのプレイリストで、まだライブラリにないもの）
     var canAddToLibrary = false
+    var isFromLibrary = false
+    let playbackTracks: [Track]?
+    var artistsVersion = UUID()
+
+    init(id: String, name: String, curator: String?, artwork: MusicKit.Artwork?, tracks: [MusicShelfItem],
+         durationMs: Int, description: String? = nil, updatedAt: Date? = nil, canAddToLibrary: Bool = false,
+         isFromLibrary: Bool = false, playbackTracks: [Track]? = nil) {
+        self.id = id
+        self.name = name
+        self.curator = curator
+        self.artwork = artwork
+        self.tracks = tracks
+        trackIDs = tracks.map(\.id)
+        self.durationMs = durationMs
+        self.description = description
+        self.updatedAt = updatedAt
+        self.canAddToLibrary = canAddToLibrary
+        self.isFromLibrary = isFromLibrary
+        self.playbackTracks = playbackTracks
+    }
+
+    func playbackQueue(from index: Int) -> ApplicationMusicPlayer.Queue? {
+        guard let playbackTracks, playbackTracks.indices.contains(index) else { return nil }
+        let entries = playbackTracks.map { MusicPlayer.Queue.Entry($0) }
+        return ApplicationMusicPlayer.Queue(entries, startingAt: entries[index])
+    }
+}
+
+private extension MusicLibraryShelf {
+    func section(_ items: [MusicShelfItem]) -> MusicHomeSection {
+        let title = switch self {
+        case .recent: "最近追加した項目"
+        case .playlists: "プレイリスト"
+        case .artists: "アーティスト"
+        case .songs: "最近追加した曲"
+        }
+        return MusicHomeSection(id: rawValue, title: title, items: items, style: self == .songs ? .chart : .shelf)
+    }
 }
 
 /// ミュージックのタブの中身を MusicKit から読む（Apple Music のホームと同じもの）
 extension AppleMusicCatalog {
-    /// ホーム: トップピック（おすすめの最初の段を大きなカードで）・最近再生した項目・あなたへのおすすめ・
-    /// ライブラリのプレイリスト（読めたものだけ。並びはミュージックアプリのホームに合わせる）
-    func homeSections() async throws -> [MusicHomeSection] {
+    private enum HomeBatch {
+        case playlists([MusicShelfItem])
+        case libraryPlaylists([MusicShelfItem])
+        case base([MusicHomeSection])
+        case city(MusicHomeSection?)
+        case recent([MusicShelfItem])
+        case personalized([MusicHomeSection])
+    }
+
+    /// 待ち時間の長い街のチャート・選曲と並行して、読めた棚を順に表示する。
+    func homeSections(onAvailable: (_ sections: [MusicHomeSection], _ recommendationsReady: Bool) -> Void) async throws -> [MusicHomeSection] {
         guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
+        let recentPage = Task { await MusicPersonalRecommendations.recentSongPage() }
+        defer { recentPage.cancel() }
+        return try await withThrowingTaskGroup(of: HomeBatch.self) { group in
+            group.addTask { .playlists(await self.homeEditorialPlaylists()) }
+            group.addTask { .libraryPlaylists(await self.homeLibraryPlaylists()) }
+            group.addTask { .base(await self.appleHomeSections()) }
+            group.addTask { .city(await self.cityChartSection()) }
+            group.addTask { .recent(await self.recentAlbums(for: recentPage.value)) }
+
+            var playlists: [MusicShelfItem] = []
+            var libraryPlaylists: [MusicShelfItem] = []
+            var base: [MusicHomeSection] = []
+            var city: MusicHomeSection?
+            var recent: [MusicRecentShelf.Item] = []
+            var personalized: [MusicHomeSection]?
+            var sections: [MusicHomeSection] = []
+            for try await batch in group {
+                try Task.checkCancellation()
+                switch batch {
+                case .playlists(let items): playlists = items
+                case .libraryPlaylists(let items): libraryPlaylists = items
+                case .base(let shelves):
+                    base = shelves
+                    group.addTask { .personalized(try await MusicPersonalRecommendations.sections(alongside: shelves, recentPage: recentPage)) }
+                case .city(let shelf): city = shelf
+                case .recent(let items): recent = items.map(MusicRecentShelf.Item.init)
+                case .personalized(let shelves): personalized = shelves
+                }
+                var appleSections = base
+                if let city { appleSections.insert(city, at: appleSections.first?.style == .large ? 1 : 0) }
+                if !libraryPlaylists.isEmpty {
+                    appleSections.append(MusicHomeSection(id: "library-playlists", title: "ライブラリのプレイリスト",
+                                                          items: libraryPlaylists))
+                }
+                let withPlaylists = MusicHomeSection.addingApplePlaylists(to: (personalized ?? []) + appleSections, catalogItems: playlists)
+                sections = MusicRecentShelf(withPlaylists).merging(recent)
+                if !sections.isEmpty { onAvailable(sections, personalized != nil) }
+            }
+            return sections
+        }
+    }
+
+    private func homeEditorialPlaylists() async -> [MusicShelfItem] {
+        let playlists = await editorialPlaylists(term: "New Music")
+        return playlists.map { remember($0) }
+    }
+
+    private func homeLibraryPlaylists() async -> [MusicShelfItem] {
+        // ライブラリの棚は選曲に使わないため、推薦の開始と独立して取得する。
+        _ = try? await MusicLibrarySync.shared.playlists()
+        return MusicLibrarySync.shared.playlistItems ?? []
+    }
+
+    private func appleHomeSections() async -> [MusicHomeSection] {
         async let recent = try? MusicRecentlyPlayedContainerRequest().response()
         async let recommended = try? MusicPersonalRecommendationsRequest().response()
-        var libraryRequest = MusicLibraryRequest<Playlist>()
-        libraryRequest.limit = 30
-        async let library = try? libraryRequest.response()
-        async let cityCharts = cityChartSection()
 
         var sections: [MusicHomeSection] = []
         if let items = await recent?.items, !items.isEmpty {
             let shelf = items.compactMap { item -> MusicShelfItem? in
                 switch item {
-                case .album(let album): return remember(album)
+                case .album(let album): return recentAlbumItem(album, inLibrary: !MusicLinks.isCatalogID(album.id.rawValue))
                 case .playlist(let playlist): return remember(playlist)
                 case .station(let station): return remember(station)
                 @unknown default: return nil
                 }
             }
-            sections.append(MusicHomeSection(id: "recent", title: "最近再生した項目", items: shelf))
+            sections.append(MusicHomeSection(id: MusicRecentShelf.sectionID, title: "最近聴いた項目", items: shelf))
         }
         for recommendation in await recommended?.recommendations ?? [] {
             let shelf = recommendation.items.compactMap { item -> MusicShelfItem? in
@@ -152,7 +182,7 @@ extension AppleMusicCatalog {
             }
             guard !shelf.isEmpty else { continue }
             // おすすめにも「最近再生した項目」があり、上の段と重なる。中身の半分以上が上の段と同じなら出さない
-            let recentIDs = Set(sections.first { $0.id == "recent" }?.items.map(\.id) ?? [])
+            let recentIDs = Set(sections.first { $0.id == MusicRecentShelf.sectionID }?.items.map(\.id) ?? [])
             if !recentIDs.isEmpty, shelf.filter({ recentIDs.contains($0.id) }).count * 2 >= shelf.count { continue }
             // おすすめの最初の段（「トップピック」）は、ミュージックアプリと同じくいちばん上に大きなカードで
             let isFirst = !sections.contains { $0.style == .large }
@@ -162,15 +192,6 @@ extension AppleMusicCatalog {
                                            items: shelf, style: isFirst ? .large : .shelf)
             if isFirst { sections.insert(section, at: 0) } else { sections.append(section) }
         }
-        // 街のチャート（Apple Music だけのもの）。いちばん上の大きなカードのすぐ下に
-        if let city = await cityCharts {
-            let index = sections.first?.style == .large ? 1 : 0
-            sections.insert(city, at: min(index, sections.count))
-        }
-        if let playlists = await library?.items, !playlists.isEmpty {
-            sections.append(MusicHomeSection(id: "library-playlists", title: "ライブラリのプレイリスト",
-                                             items: playlists.map { remember($0) }))
-        }
         return sections
     }
 
@@ -179,24 +200,39 @@ extension AppleMusicCatalog {
     /// Apple Music API に公開の「新着」の窓口はないので、Apple Music が作ったプレイリスト
     /// （「ベストニューソング」「New Music Daily」など）とチャートから作る。インタビュー・エピソード・ミュージックビデオなど、
     /// 公開の窓口で読めないもの・アプリの中で再生できないものは出さない
-    func newMusicSections() async throws -> [MusicHomeSection] {
+    func newMusicSections(onPreview: ([MusicHomeSection]) -> Void) async throws -> [MusicHomeSection] {
         guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
         var charts = MusicCatalogChartsRequest(kinds: [.dailyGlobalTop, .mostPlayed],
                                                types: [Song.self, Album.self, Playlist.self])
         charts.limit = 30
         async let chartResponse = try? charts.response()
         async let newPlaylists = editorialPlaylists(term: "New Music")
-        async let bestNewSongs = editorialPlaylist(term: "ベストニューソング", names: ["ベストニューソング", "Best New Songs"])
-        async let newMusicDaily = editorialPlaylist(term: "New Music Daily", names: ["New Music Daily", "ニューミュージック・デイリー"])
+        async let bestNewSongs = bestNewSongItems()
+        async let newMusicDaily = newReleaseAlbums()
         async let spatial = editorialPlaylists(term: "空間オーディオ")
         async let cityCharts = cityChartSection()
+
+        let response = await chartResponse
+        try Task.checkCancellation()
+        var chartSections: [MusicHomeSection] = []
+        if let songs = response?.songCharts.first, !songs.items.isEmpty {
+            chartSections.append(MusicHomeSection(id: "new-songs", title: "注目ソング",
+                                                   items: songs.items.map { remember($0) }, style: .songs))
+        }
+        if let albums = response?.albumCharts.first, !albums.items.isEmpty {
+            chartSections.append(MusicHomeSection(id: "new-albums", title: "人気のアルバム", items: albums.items.map { remember($0) }))
+        }
+        for chart in response?.playlistCharts ?? [] where !chart.items.isEmpty {
+            chartSections.append(MusicHomeSection(id: "new-playlists-\(chart.id)", title: chart.title,
+                                                   items: chart.items.map { remember($0) }))
+        }
+        onPreview(withContinuation(chartSections))
 
         var sections: [MusicHomeSection] = []
         let editorial = await newPlaylists
         let spatialPlaylists = await spatial
-        let dailyPlaylist = await newMusicDaily
-        let newAlbums = dailyPlaylist == nil ? [] : await albumsOfSongs(in: dailyPlaylist!, limit: 30)
-        let response = await chartResponse
+        let newAlbums = await newMusicDaily
+        try Task.checkCancellation()
         // いちばん上の横長のカード: 新しいシングル・アルバムと、最近更新した Apple Music のプレイリストを交互に
         var updated: [Playlist] = []
         var seenPlaylists = Set<MusicItemID>()
@@ -209,11 +245,10 @@ extension AppleMusicCatalog {
         if !hero.isEmpty {
             sections.append(MusicHomeSection(id: "new-hero", title: "新着おすすめ", items: hero, style: .hero))
         }
-        if let playlist = await bestNewSongs {
-            let songs = await playlistSongs(playlist, limit: 40)
-            if !songs.isEmpty {
-                sections.append(MusicHomeSection(id: "new-best-songs", title: "ベストニューソング", items: songs, style: .songs))
-            }
+        let bestSongs = await bestNewSongs
+        try Task.checkCancellation()
+        if !bestSongs.isEmpty {
+            sections.append(MusicHomeSection(id: "new-best-songs", title: "ベストニューソング", items: bestSongs, style: .songs))
         }
         if !newAlbums.isEmpty {
             sections.append(MusicHomeSection(id: "new-releases", title: "最新リリース",
@@ -223,19 +258,26 @@ extension AppleMusicCatalog {
             sections.append(MusicHomeSection(id: "new-spatial", title: "空間オーディオ",
                                              items: spatialPlaylists.map { remember($0) }))
         }
-        if let songs = response?.songCharts.first, !songs.items.isEmpty {
-            sections.append(MusicHomeSection(id: "new-songs", title: "注目ソング",
-                                             items: songs.items.map { remember($0) }, style: .songs))
-        }
+        sections += chartSections.prefix { $0.id == "new-songs" }
         if let city = await cityCharts { sections.append(city) }
-        if let albums = response?.albumCharts.first, !albums.items.isEmpty {
-            sections.append(MusicHomeSection(id: "new-albums", title: "人気のアルバム", items: albums.items.map { remember($0) }))
+        sections += chartSections.drop { $0.id == "new-songs" }
+        return withContinuation(sections)
+    }
+
+    private func withContinuation(_ sections: [MusicHomeSection]) -> [MusicHomeSection] {
+        sections.map {
+            MusicHomeSection(id: $0.id, title: $0.title, items: $0.items.map { $0.withSimilarContinuation() }, style: $0.style)
         }
-        for chart in response?.playlistCharts ?? [] where !chart.items.isEmpty {
-            sections.append(MusicHomeSection(id: "new-playlists-\(chart.id)", title: chart.title,
-                                             items: chart.items.map { remember($0) }))
-        }
-        return sections
+    }
+
+    private func bestNewSongItems() async -> [MusicShelfItem] {
+        guard let playlist = await editorialPlaylist(term: "ベストニューソング", names: ["ベストニューソング", "Best New Songs"]) else { return [] }
+        return await playlistSongs(playlist, limit: 40)
+    }
+
+    private func newReleaseAlbums() async -> [Album] {
+        guard let playlist = await editorialPlaylist(term: "New Music Daily", names: ["New Music Daily", "ニューミュージック・デイリー"]) else { return [] }
+        return await albumsOfSongs(in: playlist, limit: 30)
     }
 
     /// 新着のいちばん上の横長のカード（アルバムとプレイリストを交互に）。
@@ -245,6 +287,7 @@ extension AppleMusicCatalog {
                                            extend: "editorialArtwork,audioVariants")
         async let playlistExtras = heroExtras(type: "playlists", ids: playlists.map(\.id.rawValue), extend: "editorialArtwork")
         let albumInfo = await albumExtras, playlistInfo = await playlistExtras
+        guard !Task.isCancelled else { return [] }
 
         let albumItems = albums.map { album in
             var item = remember(album)
@@ -276,10 +319,11 @@ extension AppleMusicCatalog {
 
     /// 横長の特集の絵（editorialArtwork のうち横長のもの）と、空間オーディオの有無（audioVariants）
     private func heroExtras(type: String, ids: [String], extend: String) async -> [String: HeroExtra] {
-        guard !ids.isEmpty, let storefront = try? await MusicDataRequest.currentCountryCode,
+        guard !ids.isEmpty, !Task.isCancelled, let storefront = try? await MusicDataRequest.currentCountryCode,
+              !Task.isCancelled,
               let url = URL(string: "https://api.music.apple.com/v1/catalog/\(storefront)/\(type)?ids=\(ids.joined(separator: ","))&extend=\(extend)"),
               let data = try? await MusicDataRequest(urlRequest: URLRequest(url: url)).response().data,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              !Task.isCancelled, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let resources = json["data"] as? [[String: Any]] else { return [:] }
         var result: [String: HeroExtra] = [:]
         for resource in resources {
@@ -336,18 +380,15 @@ extension AppleMusicCatalog {
 
     /// プレイリストの曲（初めの limit 曲）
     private func playlistSongs(_ playlist: Playlist, limit: Int) async -> [MusicShelfItem] {
-        let id = remember(playlist).id
-        guard (try? await loadedPlaylist(id: id)) != nil else { return [] }
-        return (playlistTracks[id] ?? []).prefix(limit).map(Self.shelfItem)
+        await playlistPreviewTracks(playlist, limit: limit).map(Self.shelfItem)
     }
 
     /// プレイリストの曲の入っているアルバム（曲の順に、同じアルバムは1回だけ。limit 枚まで）
     private func albumsOfSongs(in playlist: Playlist, limit: Int) async -> [Album] {
-        let id = remember(playlist).id
-        guard (try? await loadedPlaylist(id: id)) != nil else { return [] }
-        let ids = (playlistTracks[id] ?? []).map(\.id).filter { MusicLinks.isCatalogID($0.rawValue) }.prefix(100)
-        guard !ids.isEmpty else { return [] }
-        var request = MusicCatalogResourceRequest<Song>(matching: \.id, memberOf: Array(ids))
+        let tracks = await playlistPreviewTracks(playlist, limit: 100) { MusicLinks.isCatalogID($0.id.rawValue) }
+        let ids = tracks.map(\.id)
+        guard !Task.isCancelled, !ids.isEmpty else { return [] }
+        var request = MusicCatalogResourceRequest<Song>(matching: \.id, memberOf: ids)
         request.properties = [.albums]
         guard let songs = try? await request.response().items else { return [] }
         let albumOf = Dictionary(songs.map { ($0.id, $0.albums?.first) }, uniquingKeysWith: { first, _ in first })
@@ -361,108 +402,203 @@ extension AppleMusicCatalog {
         return albums
     }
 
-    /// ラジオ: Apple Music のライブラジオ（Apple Music 1 など）・自分のステーション・ステーション
-    func radioSections() async throws -> [MusicHomeSection] {
-        guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
-        let storefront = try await MusicDataRequest.currentCountryCode
-        async let live = try? stations(path: "catalog/\(storefront)/stations?filter[featured]=apple-music-live-radio")
-        async let personal = try? stations(path: "catalog/\(storefront)/stations?filter[identity]=personal")
-        var search = MusicCatalogSearchRequest(term: "ステーション", types: [Station.self])
-        search.limit = 25
-        async let found = try? search.response()
-
-        var sections: [MusicHomeSection] = []
-        if let live = await live, !live.isEmpty {
-            sections.append(MusicHomeSection(id: "radio-live", title: "ライブラジオ", items: live.map { remember($0) },
-                                             style: .large))
+    /// 新着の棚に使う曲数に達したら、残りのページは詳細を開くまで読まない。
+    private func playlistPreviewTracks(_ playlist: Playlist, limit: Int, matching include: @escaping (Track) -> Bool = { _ in true }) async -> [Track] {
+        guard !Task.isCancelled else { return [] }
+        let snapshot = remember(playlist)
+        let key = PlaylistKey(id: snapshot.id, inLibrary: snapshot.isFromLibrary == true)
+        let version = MusicLibrarySync.shared.revision
+        if let cached = playlistDetails.value(for: key), cached.libraryRevision == nil || cached.libraryRevision == version,
+           let tracks = cached.page.playbackTracks {
+            return Array(tracks.lazy.filter(include).prefix(limit))
         }
-        if let personal = await personal, !personal.isEmpty {
-            sections.append(MusicHomeSection(id: "radio-personal", title: "あなたのステーション",
-                                             items: personal.map { remember($0) }))
+        do {
+            var next = playlist.tracks
+            if next == nil { next = try await playlist.with([.tracks], preferredSource: key.inLibrary ? .library : .catalog).tracks }
+            var result: [Track] = []
+            var scanned = 0
+            while let batch = next {
+                try Task.checkCancellation()
+                result.append(contentsOf: batch.lazy.filter(include).prefix(limit - result.count))
+                scanned += batch.count
+                if result.count == limit || scanned >= 500 { break }
+                next = try await batch.nextBatch()
+            }
+            if key.inLibrary { try checkLibraryRevision(version) }
+            return result
+        } catch {
+            return []
         }
-        if let stations = await found?.stations, !stations.isEmpty {
-            sections.append(MusicHomeSection(id: "radio-stations", title: "ステーション", items: stations.map { remember($0) }))
-        }
-        return sections
     }
 
-    /// ライブラリ: 最近追加した項目・プレイリスト・アルバム・アーティスト・曲
-    func librarySections() async throws -> [MusicHomeSection] {
+    /// ラジオ: Apple Music のライブラジオ（Apple Music 1 など）・自分のステーション・ステーション
+    func radioSections(onPreview: ([MusicHomeSection]) -> Void) async throws -> [MusicHomeSection] {
         guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
-        var recentAlbums = MusicLibraryRequest<Album>()
-        recentAlbums.sort(by: \.libraryAddedDate, ascending: false)
-        recentAlbums.limit = 30
-        async let recent = try? recentAlbums.response()
-        var playlistRequest = MusicLibraryRequest<Playlist>()
-        playlistRequest.limit = 50
-        async let playlists = try? playlistRequest.response()
-        var artistRequest = MusicLibraryRequest<Artist>()
-        artistRequest.limit = 50
-        async let artists = try? artistRequest.response()
-        var songRequest = MusicLibraryRequest<Song>()
-        songRequest.sort(by: \.libraryAddedDate, ascending: false)
-        songRequest.limit = 50
-        async let songs = try? songRequest.response()
+        let storefront = Task {
+            try? await MusicRequestDeadline.run(after: MusicLibrarySync.requestDeadline) {
+                try await MusicDataRequest.currentCountryCode
+            }
+        }
+        return try await withTaskCancellationHandler {
+            try await withThrowingTaskGroup(of: (Int, MusicHomeSection?).self) { group in
+                group.addTask {
+                    guard let country = await storefront.value, !Task.isCancelled else { return (0, nil) }
+                    let items = try? await self.stations(path: "catalog/\(country)/stations?filter[featured]=apple-music-live-radio")
+                    return (0, await self.radioShelf("radio-live", "ライブラジオ", items ?? [], style: .large))
+                }
+                group.addTask {
+                    guard let country = await storefront.value, !Task.isCancelled else { return (1, nil) }
+                    let items = try? await self.stations(path: "catalog/\(country)/stations?filter[identity]=personal")
+                    return (1, await self.radioShelf("radio-personal", "あなたのステーション", items ?? []))
+                }
+                group.addTask {
+                    var search = MusicCatalogSearchRequest(term: "ステーション", types: [Station.self])
+                    search.limit = 25
+                    let items = (try? await search.response().stations).map(Array.init) ?? []
+                    return (2, await self.radioShelf("radio-stations", "ステーション", items))
+                }
+                var sections: [Int: MusicHomeSection] = [:]
+                for try await (index, section) in group {
+                    try Task.checkCancellation()
+                    guard let section else { continue }
+                    sections[index] = section
+                    if sections.count == 1 { onPreview([section]) }
+                }
+                return (0...2).compactMap { sections[$0] }
+            }
+        } onCancel: {
+            storefront.cancel()
+        }
+    }
 
-        var sections: [MusicHomeSection] = []
-        if let items = await recent?.items, !items.isEmpty {
-            sections.append(MusicHomeSection(id: "library-recent", title: "最近追加した項目", items: items.map { remember($0) }))
+    private func radioShelf(_ id: String, _ title: String, _ items: [Station], style: MusicHomeSection.Style = .shelf) -> MusicHomeSection? {
+        guard !Task.isCancelled, !items.isEmpty else { return nil }
+        return MusicHomeSection(id: id, title: title, items: items.map { remember($0) }, style: style)
+    }
+
+    /// 未着の棚には前回の結果を使い、読み終えた棚から差し替える。
+    func librarySections(_ requested: [MusicLibraryShelf], previous: [MusicHomeSection], version: UInt64,
+                         onShelf: (MusicLibraryShelf, [MusicHomeSection]) -> Void) async throws -> [MusicHomeSection] {
+        #if DEBUG
+        let usesFixture = MusicWorkspaceDemo.usesLibraryShelfRequests
+        #else
+        let usesFixture = false
+        #endif
+        guard usesFixture || Self.isAuthorized else { throw AppleMusicError.notAuthorized }
+        return try await withThrowingTaskGroup(of: (MusicLibraryShelf, Result<[MusicShelfItem], Error>).self) { group in
+            for shelf in requested {
+                group.addTask { @MainActor in
+                    do { return (shelf, .success(try await self.libraryItems(for: shelf, version: version))) }
+                    catch { return (shelf, .failure(error)) }
+                }
+            }
+            var shelves = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            var available = previous
+            var hasResponse = false
+            var lastError: Error?
+            for try await (shelf, result) in group {
+                try checkLibraryRevision(version)
+                switch result {
+                case .success(let items):
+                    hasResponse = true
+                    shelves[shelf.rawValue] = items.isEmpty ? nil : shelf.section(items)
+                    available = MusicLibraryShelf.allCases.compactMap { shelves[$0.rawValue] }
+                    onShelf(shelf, available)
+                case .failure(let error):
+                    if lastError == nil || !AppleMusicError.isCancellation(error) { lastError = error }
+                }
+            }
+            if !hasResponse, let lastError {
+                // 画面や世代の取り消しはループで処理済み。サービス側だけの取り消しは再試行できるようにする。
+                if AppleMusicError.isCancellation(lastError) { throw LibraryLoadInterrupted() }
+                throw lastError
+            }
+            return available
         }
-        if let items = await playlists?.items, !items.isEmpty {
-            sections.append(MusicHomeSection(id: "library-playlists", title: "プレイリスト", items: items.map { remember($0) }))
+    }
+
+    private struct LibraryLoadInterrupted: LocalizedError {
+        var errorDescription: String? { "ライブラリの読み込みが中断されました。" }
+    }
+
+    private func libraryItems(for shelf: MusicLibraryShelf, version: UInt64) async throws -> [MusicShelfItem] {
+        try checkLibraryRevision(version)
+        #if DEBUG
+        if MusicWorkspaceDemo.usesLibraryShelfRequests {
+            let items = try await MusicRequestDeadline.run(after: MusicWorkspaceDemo.libraryShelfDeadline) {
+                try await MusicWorkspaceDemo.loadLibraryShelf(shelf)
+            }
+            try checkLibraryRevision(version)
+            return items
         }
-        if let items = await artists?.items, !items.isEmpty {
-            sections.append(MusicHomeSection(id: "library-artists", title: "アーティスト", items: items.map { remember($0) }))
+        #endif
+        switch shelf {
+        case .recent:
+            var request = MusicLibraryRequest<Album>()
+            request.sort(by: \.libraryAddedDate, ascending: false)
+            request.limit = 30
+            let response = try await MusicRequestDeadline.run(after: MusicLibrarySync.requestDeadline) {
+                try await request.response()
+            }
+            try checkLibraryRevision(version)
+            return response.items.map(rememberLibraryAlbum)
+        case .playlists:
+            _ = try await MusicLibrarySync.shared.playlists()
+            try checkLibraryRevision(version)
+            return MusicLibrarySync.shared.playlistItems ?? []
+        case .artists:
+            var request = MusicLibraryRequest<Artist>()
+            request.limit = 50
+            let response = try await MusicRequestDeadline.run(after: MusicLibrarySync.requestDeadline) {
+                try await request.response()
+            }
+            try checkLibraryRevision(version)
+            return response.items.map { remember($0) }
+        case .songs:
+            var request = MusicLibraryRequest<Song>()
+            request.sort(by: \.libraryAddedDate, ascending: false)
+            request.limit = 50
+            let response = try await MusicRequestDeadline.run(after: MusicLibrarySync.requestDeadline) {
+                try await request.response()
+            }
+            try checkLibraryRevision(version)
+            return response.items.map(rememberLibrarySong)
         }
-        if let items = await songs?.items, !items.isEmpty {
-            sections.append(MusicHomeSection(id: "library-songs", title: "最近追加した曲", items: items.map { remember($0) },
-                                             style: .chart))
-        }
-        return sections
+    }
+
+    private func checkLibraryRevision(_ version: UInt64) throws {
+        try Task.checkCancellation()
+        guard version == MusicLibrarySync.shared.revision else { throw CancellationError() }
     }
 
     /// ライブラリの中を探す（検索の「ライブラリ」）
     func searchLibrary(_ term: String) async throws -> MusicSearchResults {
         guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
+        let version = MusicLibrarySync.shared.revision
         var request = MusicLibrarySearchRequest(term: term, types: [Song.self, Artist.self, Album.self, Playlist.self])
         request.limit = 25
         let response = try await request.response()
-        let songs = response.songs.map { remember($0) }
+        try checkLibraryRevision(version)
+        let songs = response.songs.map(rememberLibrarySong)
         let artists = response.artists.map { remember($0) }
-        let albums = response.albums.map { remember($0) }
-        let playlists = response.playlists.map { remember($0) }
+        let albums = response.albums.map(rememberLibraryAlbum)
+        let playlists = response.playlists.map { remember($0, inLibrary: true) }
         return MusicSearchResults(top: Array((artists.prefix(2) + albums.prefix(3) + songs.prefix(5) + playlists.prefix(2))),
                                   songs: songs, artists: artists, albums: albums, playlists: playlists)
     }
 
-    /// ライブラリのアルバム・アーティスト（ID がカタログの形でない）を、カタログで同じものを探して置き換える
-    /// （アルバム・アーティストのページはカタログから読むため）。見つからなければ nil
-    func catalogItem(for item: MusicShelfItem) async -> MusicShelfItem? {
-        if MusicLinks.isCatalogID(item.id) { return item }
-        switch item.kind {
-        case .album:
-            var request = MusicCatalogSearchRequest(term: "\(item.title) \(item.subtitle ?? "")", types: [Album.self])
-            request.limit = 5
-            guard let albums = try? await request.response().albums else { return nil }
-            let match = albums.first { MusicTextMatching.matches($0.title, item.title) } ?? albums.first
-            return match.map { remember($0) }
-        case .artist:
-            var request = MusicCatalogSearchRequest(term: item.title, types: [Artist.self])
-            request.limit = 5
-            guard let artists = try? await request.response().artists else { return nil }
-            let match = artists.first { MusicTextMatching.matches($0.name, item.title) } ?? artists.first
-            return match.map { remember($0) }
-        default:
-            return item
-        }
-    }
-
     /// 1曲を再生する（カタログの曲も、ライブラリの曲も）
-    func playSong(id: String) async throws {
-        if !MusicLinks.isCatalogID(id), let song = songs[id] {
-            try await playInApp(ApplicationMusicPlayer.Queue(for: [song]), shuffle: nil)
-        } else {
-            try await play(trackIDs: [id], from: 0)
+    func playSong(id: String, inLibrary: Bool = false) async throws {
+        try await playbackRequests.run { [self] request in
+            if inLibrary || !MusicLinks.isCatalogID(id) {
+                guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
+                let track = try await libraryTrack(id: id)
+                try playbackRequests.check(request)
+                try await playInApp(ApplicationMusicPlayer.Queue(for: [track]), request: request, shuffle: nil,
+                                    requiresSubscription: false, libraryTrackIDs: [id])
+            } else {
+                try await playTracks([id], from: 0, shuffle: nil, inLibrary: false, request: request)
+            }
         }
     }
 
@@ -470,6 +606,7 @@ extension AppleMusicCatalog {
     private func stations(path: String) async throws -> [Station] {
         guard let url = URL(string: "https://api.music.apple.com/v1/\(path)") else { return [] }
         let response = try await MusicDataRequest(urlRequest: URLRequest(url: url)).response()
+        try Task.checkCancellation()
         return Array(try JSONDecoder().decode(MusicItemCollection<Station>.self, from: response.data))
     }
 
@@ -481,6 +618,7 @@ extension AppleMusicCatalog {
         request.limit = 25
         request.includeTopResults = true
         let response = try await request.response()
+        try Task.checkCancellation()
         return MusicSearchResults(top: response.topResults.compactMap { remember($0) },
                                   songs: response.songs.map { remember($0) },
                                   artists: response.artists.map { remember($0) },
@@ -489,16 +627,14 @@ extension AppleMusicCatalog {
                                   stations: response.stations.map { remember($0) })
     }
 
-    /// 打っている途中の候補（検索語の候補と、合いそうな項目）
+    /// 打っている途中の検索語の候補
     func searchSuggestions(_ term: String) async throws -> MusicSearchSuggestions {
         guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
-        var request = MusicCatalogSearchSuggestionsRequest(term: term,
-                                                           includingTopResultsOfTypes: [Song.self, Artist.self, Album.self,
-                                                                                        Playlist.self, Station.self])
+        var request = MusicCatalogSearchSuggestionsRequest(term: term)
         request.limit = 10
         let response = try await request.response()
-        return MusicSearchSuggestions(terms: response.suggestions.map { .init(displayTerm: $0.displayTerm, searchTerm: $0.searchTerm) },
-                                      top: response.topResults.compactMap { remember($0) })
+        try Task.checkCancellation()
+        return MusicSearchSuggestions(terms: response.suggestions.map { .init(displayTerm: $0.displayTerm, searchTerm: $0.searchTerm) })
     }
 
     /// 読んであるジャンル（まだなら nil）
@@ -511,8 +647,10 @@ extension AppleMusicCatalog {
         guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
         if !genres.isEmpty { return genres.map { MusicGenreTile(id: $0.id.rawValue, name: $0.name) } }
         let storefront = try await MusicDataRequest.currentCountryCode
+        try Task.checkCancellation()
         guard let url = URL(string: "https://api.music.apple.com/v1/catalog/\(storefront)/genres?limit=50") else { return [] }
         let response = try await MusicDataRequest(urlRequest: URLRequest(url: url)).response()
+        try Task.checkCancellation()
         let found = try JSONDecoder().decode(MusicItemCollection<Genre>.self, from: response.data)
             .filter { $0.id.rawValue != "34" }
         genres = Array(found)
@@ -528,6 +666,7 @@ extension AppleMusicCatalog {
                                                 types: [Song.self, Album.self, Playlist.self])
         request.limit = 30
         let response = try await request.response()
+        try Task.checkCancellation()
         var sections: [MusicHomeSection] = []
         if let songs = response.songCharts.first, !songs.items.isEmpty {
             sections.append(MusicHomeSection(id: "genre-\(id)-songs", title: "トップソング",
@@ -545,28 +684,27 @@ extension AppleMusicCatalog {
     }
 
     /// プレイリストのページの中身（ライブラリのプレイリストも、カタログのプレイリストも）
-    func playlistPage(id: String) async throws -> MusicPlaylistPage {
+    func playlistPage(id: String, inLibrary: Bool = false) async throws -> MusicPlaylistPage {
         guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
-        let playlist = try await loadedPlaylist(id: id)
-        return makePlaylistPage(playlist, id: id)
+        return try await loadedPlaylist(playlistKey(id: id, inLibrary: inLibrary)).page
     }
 
     /// 曲まで読んであるプレイリストのページ（読んでいなければ nil。開いたとき、読み込み中を出さずにすぐ出す）
-    func cachedPlaylistPage(id: String) -> MusicPlaylistPage? {
-        guard Self.isAuthorized, playlistTracks[id] != nil, let playlist = playlists[id] else { return nil }
-        return makePlaylistPage(playlist, id: id)
+    func cachedPlaylistPage(id: String, inLibrary: Bool = false) -> MusicPlaylistPage? {
+        Self.isAuthorized ? playlistDetails.value(for: playlistKey(id: id, inLibrary: inLibrary))?.page : nil
     }
 
     /// プレイリストを曲まで先に読んでおく（タップしたとき、すぐ出せるように）。全部で6つまで
     func prefetchPlaylists(_ ids: [String]) {
         guard Self.isAuthorized else { return }
-        for id in ids.prefix(6) where playlistTracks[id] == nil && playlistTasks[id] == nil {
-            Task(priority: .utility) { _ = try? await loadedPlaylist(id: id) }
+        for id in ids.prefix(6) {
+            let key = playlistKey(id: id, inLibrary: false)
+            if playlistDetails.contains(key) { continue }
+            Task(priority: .utility) { _ = try? await loadedPlaylist(key) }
         }
     }
 
-    private func makePlaylistPage(_ playlist: Playlist, id: String) -> MusicPlaylistPage {
-        let tracks = playlistTracks[id] ?? []
+    private func makePlaylistPage(_ playlist: Playlist, id: String, tracks: [Track], inLibrary: Bool) -> MusicPlaylistPage {
         let description = (playlist.standardDescription ?? playlist.shortDescription)?
             .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
         return MusicPlaylistPage(id: id, name: playlist.name, curator: playlist.curatorName, artwork: playlist.artwork,
@@ -574,51 +712,90 @@ extension AppleMusicCatalog {
                                  durationMs: tracks.reduce(0) { $0 + Int(($1.duration ?? 0) * 1000) },
                                  description: description?.isEmpty == false ? description : nil,
                                  updatedAt: playlist.lastModifiedDate,
-                                 canAddToLibrary: !id.hasPrefix("p.") && playlist.libraryAddedDate == nil)
+                                 canAddToLibrary: !inLibrary, isFromLibrary: inLibrary, playbackTracks: tracks)
     }
 
     /// 読んであるプレイリストのアーティスト（読んでいなければ nil）
-    func cachedPlaylistArtists(id: String) -> [MusicShelfItem]? {
-        playlistArtistsCache[id]
+    func cachedPlaylistArtists(for page: MusicPlaylistPage) -> [MusicShelfItem]? {
+        playlistArtistsCache.value(for: page.artistsVersion)
     }
 
     /// プレイリストに入っている曲のアーティスト（多く入っている順に、12人まで）。
     /// カタログの曲は、曲のアーティスト（写真付き。「A & B」の曲は1人ずつに分かれる）から集める。
     /// ライブラリだけの曲はアーティスト名しか分からないので、名前を「&」「,」などで分けて数え、カタログで同じ名前の人を探す
     /// （見つからない人は出さない）
-    func playlistArtists(id: String) async -> [MusicShelfItem] {
-        if let known = playlistArtistsCache[id] { return known }
-        guard Self.isAuthorized, let tracks = playlistTracks[id], !tracks.isEmpty else { return [] }
+    func playlistArtists(for page: MusicPlaylistPage) async -> [MusicShelfItem] {
+        if let known = cachedPlaylistArtists(for: page) { return known }
+        return (try? await playlistArtistRequests.value(for: page.artistsVersion) { [self] in
+            if let known = cachedPlaylistArtists(for: page) { return known }
+            #if DEBUG
+            if MusicWorkspaceDemo.isEnabled {
+                let items = try await MusicWorkspaceDemo.playlistArtists(for: page)
+                try Task.checkCancellation()
+                playlistArtistsCache.insert(items, for: page.artistsVersion)
+                return items
+            }
+            #endif
+            guard Self.isAuthorized, let tracks = page.playbackTracks, !tracks.isEmpty else { return [] }
+            return try await fetchPlaylistArtists(tracks, version: page.artistsVersion)
+        }) ?? []
+    }
 
-        var artistsOfSong: [MusicItemID: [Artist]] = [:]
-        let catalogIDs = tracks.map(\.id).filter { MusicLinks.isCatalogID($0.rawValue) }
-        for start in stride(from: 0, to: catalogIDs.count, by: 100) {
-            var request = MusicCatalogResourceRequest<Song>(matching: \.id,
-                                                            memberOf: Array(catalogIDs[start..<min(start + 100, catalogIDs.count)]))
-            request.properties = [.artists]
-            guard let songs = try? await request.response().items else { continue }
-            for song in songs { artistsOfSong[song.id] = Array(song.artists ?? []) }
+    private func fetchPlaylistArtists(_ tracks: [Track], version: UUID) async throws -> [MusicShelfItem] {
+        var artistsOfSong: [MusicItemID: MusicItemCollection<Artist>] = [:]
+        var canCache = true
+        var queried = Set<MusicItemID>()
+        let uniqueIDs = tracks.compactMap { track in
+            MusicLinks.isCatalogID(track.id.rawValue) && queried.insert(track.id).inserted ? track.id : nil
         }
+        for start in stride(from: 0, to: uniqueIDs.count, by: 100) {
+            try Task.checkCancellation()
+            var request = MusicCatalogResourceRequest<Song>(matching: \.id,
+                                                            memberOf: Array(uniqueIDs[start..<min(start + 100, uniqueIDs.count)]))
+            request.properties = [.artists]
+            guard let songs = try? await request.response().items else {
+                canCache = false
+                continue
+            }
+            for song in songs {
+                if let artists = song.artists, !artists.isEmpty { artistsOfSong[song.id] = artists }
+            }
+        }
+        try Task.checkCancellation()
 
         // 名前（比べるための形）ごとに、入っている曲の数と、最初に出てきた順
         var counts: [String: Int] = [:]
         var order: [String] = []
         var names: [String: String] = [:]
         var found: [String: MusicShelfItem] = [:]
+        var normalizedNames: [String: String] = [:]
+        var separatedNames: [String: [String]] = [:]
         func tally(_ name: String) -> String? {
-            let key = MusicTextMatching.normalized(name)
+            let key: String
+            if let known = normalizedNames[name] { key = known }
+            else {
+                key = MusicTextMatching.normalized(name)
+                normalizedNames[name] = key
+            }
             guard !key.isEmpty else { return nil }
             if counts[key] == nil { order.append(key); names[key] = name }
             counts[key, default: 0] += 1
             return key
         }
         for track in tracks {
-            if let artists = artistsOfSong[track.id], !artists.isEmpty {
+            if let artists = artistsOfSong[track.id] {
                 for artist in artists {
                     if let key = tally(artist.name), found[key] == nil { found[key] = remember(artist) }
                 }
             } else {
-                for name in Self.splitArtistNames(track.artistName) { _ = tally(name) }
+                let artist = track.artistName
+                let names: [String]
+                if let known = separatedNames[artist] { names = known }
+                else {
+                    names = Self.splitArtistNames(artist)
+                    separatedNames[artist] = names
+                }
+                for name in names { _ = tally(name) }
             }
         }
         let top = order.enumerated()
@@ -628,25 +805,24 @@ extension AppleMusicCatalog {
 
         // 写真の分からない人は、カタログで名前の同じ人を探す
         let missing = top.filter { found[$0] == nil }.compactMap { key in names[key].map { (key, $0) } }
-        await withTaskGroup(of: (String, Artist?).self) { group in
-            for (key, name) in missing {
-                group.addTask {
-                    var request = MusicCatalogSearchRequest(term: name, types: [Artist.self])
-                    request.limit = 5
-                    let artists = (try? await request.response().artists) ?? []
-                    let match = artists.first { MusicTextMatching.normalized($0.name) == key }
-                        ?? artists.first { MusicTextMatching.matches($0.name, name) }
-                    return (key, match)
-                }
-            }
-            for await (key, artist) in group {
-                if let artist { found[key] = remember(artist) }
-            }
+        let matches = await MusicRecommendationRequests.loadInOrder(missing, limit: 4) { input in
+            let (key, name) = input
+            var request = MusicCatalogSearchRequest(term: name, types: [Artist.self])
+            request.limit = 5
+            guard let artists = try? await request.response().artists else { return (key, nil as Artist?, false) }
+            let match = artists.first { MusicTextMatching.normalized($0.name) == key }
+                ?? artists.first { MusicTextMatching.matches($0.name, name) }
+            return (key, match, true)
+        }
+        try Task.checkCancellation()
+        for (key, artist, succeeded) in matches {
+            if let artist { found[key] = remember(artist) }
+            if !succeeded { canCache = false }
         }
         // 同じ人が2回出ないように（ライブラリの名前とカタログの名前が少し違うとき）
         var seen = Set<String>()
         let result = top.compactMap { found[$0] }.filter { seen.insert($0.id).inserted }
-        playlistArtistsCache[id] = result
+        if canCache { playlistArtistsCache.insert(result, for: version) }
         return result
     }
 
@@ -663,36 +839,53 @@ extension AppleMusicCatalog {
     /// カタログのプレイリストをライブラリに足す
     func addPlaylistToLibrary(id: String) async throws {
         guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
-        let playlist = try await loadedPlaylist(id: id)
-        try await MusicLibrary.shared.add(playlist)
+        let playlist = try await loadedPlaylist(playlistKey(id: id, inLibrary: false))
+        try await MusicLibrary.shared.add(playlist.resource)
+        MusicLibrarySync.shared.libraryDidChange()
     }
 
     /// 読んだプレイリストの中の曲（ライブラリだけの曲は、カタログの ID で読めないので、ここから探す）
-    func loadedPlaylistTrack(id: String) -> Track? {
-        for tracks in playlistTracks.values {
-            if let track = tracks.first(where: { $0.id.rawValue == id }) { return track }
+    func loadedPlaylistTrack(id: String, libraryOnly: Bool = false) -> Track? {
+        playlistDetails.firstMatch { details in
+            if libraryOnly && details.libraryRevision == nil { return nil }
+            return details.track(id: id)
         }
-        return nil
     }
 
     /// プレイリストを、その曲から（シャッフルならばらばらに）アプリの中で再生する
-    func playPlaylist(id: String, from index: Int, shuffle: Bool) async throws {
-        _ = try await loadedPlaylist(id: id)
-        let tracks = playlistTracks[id] ?? []
-        guard !tracks.isEmpty else { throw AppleMusicError.notInCatalog }
-        let start = tracks.indices.contains(index) ? tracks[index] : tracks[0]
-        try await playInApp(ApplicationMusicPlayer.Queue(for: tracks, startingAt: start), shuffle: shuffle)
+    func playPlaylist(_ page: MusicPlaylistPage, from index: Int, shuffle: Bool) async throws {
+        try await playbackRequests.run { [self] request in
+            guard let queue = page.playbackQueue(from: index) else { throw AppleMusicError.notInCatalog }
+            try await playInApp(queue, request: request, shuffle: shuffle, requiresSubscription: !page.isFromLibrary,
+                                libraryTrackIDs: page.isFromLibrary ? Set(page.trackIDs) : nil)
+        }
     }
 
     /// ラジオ（ステーション）を再生する
     func playStation(id: String) async throws {
-        // 前に起動したときに残したホームから開くと、まだ読んでいない。カタログから読む
-        if stations[id] == nil, MusicLinks.isCatalogID(id) || id.hasPrefix("ra.") {
-            stations[id] = try? await MusicCatalogResourceRequest<Station>(matching: \.id, equalTo: MusicItemID(id))
+        try await playbackRequests.run { [self] request in
+            try await playStation(id: id, request: request)
+        }
+    }
+
+    private func playStation(id: String, request: PlaybackRequests.Request) async throws {
+        guard Self.isAuthorized else { throw AppleMusicError.notAuthorized }
+        var station = stationResources.value(for: id)
+        if station == nil {
+            station = try? await MusicCatalogResourceRequest<Station>(matching: \.id, equalTo: MusicItemID(id))
                 .response().items.first
         }
-        guard let station = stations[id] else { throw AppleMusicError.notInCatalog }
-        try await playInApp(ApplicationMusicPlayer.Queue(for: [station]), shuffle: nil)
+        try playbackRequests.check(request)
+        if station == nil, !MusicLinks.isCatalogID(id), !id.hasPrefix("ra."),
+           let country = try? await MusicDataRequest.currentCountryCode {
+            try playbackRequests.check(request)
+            station = try? await stations(path: "catalog/\(country)/stations?filter[identity]=personal")
+                .first { $0.id.rawValue == id }
+        }
+        try playbackRequests.check(request)
+        guard let station else { throw AppleMusicError.notInCatalog }
+        stationResources.insert(station, for: id)
+        try await playInApp(ApplicationMusicPlayer.Queue(for: [station]), request: request, shuffle: nil)
     }
 
     // MARK: - 読んだものを覚えておく
@@ -702,28 +895,57 @@ extension AppleMusicCatalog {
                        artwork: album.artwork)
     }
 
-    func remember(_ playlist: Playlist) -> MusicShelfItem {
-        playlists[playlist.id.rawValue] = playlist
-        var item = MusicShelfItem(id: playlist.id.rawValue, kind: .playlist, title: playlist.name,
+    func recentAlbumItem(_ album: Album, inLibrary: Bool) -> MusicShelfItem {
+        inLibrary ? rememberLibraryAlbum(album) : remember(album)
+    }
+
+    private func rememberLibraryAlbum(_ album: Album) -> MusicShelfItem {
+        rememberLibraryAlbumResource(album)
+        var item = remember(album)
+        item.isFromLibrary = true
+        return item
+    }
+
+    func rememberLibraryAlbumResource(_ album: Album) {
+        libraryAlbumResources.insert(album, for: album.id.rawValue, cost: max(1, album.tracks?.count ?? 0))
+    }
+
+    private func rememberLibrarySong(_ song: Song) -> MusicShelfItem {
+        libraryTrackResources.insert(.song(song), for: song.id.rawValue)
+        var item = Self.songShelfItem(song)
+        item.isFromLibrary = true
+        return item
+    }
+
+    func remember(_ playlist: Playlist, inLibrary: Bool = false) -> MusicShelfItem {
+        let id = playlist.id.rawValue
+        let key = PlaylistKey(id: id, inLibrary: inLibrary || id.hasPrefix("p.") || playlist.libraryAddedDate != nil)
+        playlists.insert(playlist, for: key, cost: max(1, playlist.tracks?.count ?? 0))
+        var item = MusicShelfItem(id: id, kind: .playlist, title: playlist.name,
                                   subtitle: playlist.curatorName ?? "プレイリスト", artwork: playlist.artwork)
+        item.isFromLibrary = key.inLibrary ? true : nil
         // あなた向けのミックスでは、入っているアーティストの名前（「A、B、C、およびその他」）が入る
         item.note = (playlist.shortDescription ?? playlist.standardDescription).flatMap(Self.plainNote)
         return item
     }
 
     private func remember(_ station: Station) -> MusicShelfItem {
-        stations[station.id.rawValue] = station
+        stationResources.insert(station, for: station.id.rawValue)
         return MusicShelfItem(id: station.id.rawValue, kind: .station, title: station.name, subtitle: "ステーション",
                               artwork: station.artwork)
     }
 
-    private func remember(_ song: Song) -> MusicShelfItem {
+    func remember(_ song: Song) -> MusicShelfItem {
         rememberSong(song)
-        return MusicShelfItem(id: song.id.rawValue, kind: .song, title: song.title, subtitle: song.artistName,
-                              artwork: song.artwork)
+        return Self.songShelfItem(song)
     }
 
-    private func remember(_ artist: Artist) -> MusicShelfItem {
+    private static func songShelfItem(_ song: Song) -> MusicShelfItem {
+        MusicShelfItem(id: song.id.rawValue, kind: .song, title: song.title, subtitle: song.artistName,
+                       artwork: song.artwork, albumTitle: song.albumTitle)
+    }
+
+    func remember(_ artist: Artist) -> MusicShelfItem {
         MusicShelfItem(id: artist.id.rawValue, kind: .artist, title: artist.name, subtitle: nil, artwork: artist.artwork)
     }
 
@@ -745,36 +967,73 @@ extension AppleMusicCatalog {
     }
 
     /// 曲まで読んだプレイリスト（曲は長くても続きを読む。多すぎる分は読まない）
-    private func loadedPlaylist(id: String) async throws -> Playlist {
-        if playlistTracks[id] != nil, let known = playlists[id] { return known }
-        if let running = playlistTasks[id] { return try await running.value }
-        let task = Task { @MainActor in try await fetchPlaylist(id: id) }
-        playlistTasks[id] = task
-        defer { playlistTasks[id] = nil }
-        return try await task.value
+    private func playlistKey(id: String, inLibrary: Bool) -> PlaylistKey {
+        PlaylistKey(id: id, inLibrary: inLibrary || id.hasPrefix("p."))
     }
 
-    private func fetchPlaylist(id: String) async throws -> Playlist {
-        var playlist = playlists[id]
-        if playlist == nil, !id.hasPrefix("p.") {
-            playlist = try await MusicCatalogResourceRequest<Playlist>(matching: \.id, equalTo: MusicItemID(id))
-                .response().items.first
+    private func loadedPlaylist(_ key: PlaylistKey) async throws -> PlaylistDetails {
+        try Task.checkCancellation()
+        let version = key.inLibrary ? MusicLibrarySync.shared.revision : nil
+        if let known = playlistDetails.value(for: key), known.libraryRevision == version { return known }
+        let request = PlaylistRequest(key: key, libraryRevision: version)
+        return try await playlistRequests.value(for: request) {
+            try await self.fetchPlaylist(request)
         }
-        if playlist == nil {
+    }
+
+    private func fetchPlaylist(_ lookup: PlaylistRequest) async throws -> PlaylistDetails {
+        let id = lookup.key.id
+        let libraryRevision = lookup.libraryRevision ?? MusicLibrarySync.shared.revision
+        if !lookup.key.inLibrary {
+            if let playlist = playlists.value(for: lookup.key) {
+                return try await loadPlaylistTracks(playlist, key: lookup.key, libraryRevision: nil)
+            }
+            do {
+                let playlist = try await MusicRequestDeadline.run(after: MusicLibrarySync.requestDeadline) {
+                    try await MusicCatalogResourceRequest<Playlist>(matching: \.id, equalTo: MusicItemID(id))
+                        .response().items.first
+                }
+                if let playlist {
+                    return try await loadPlaylistTracks(playlist, key: lookup.key, libraryRevision: nil)
+                }
+            } catch let error as MusicDataRequest.Error where error.status == 404 {
+                // ライブラリ出所を持たない旧ルートからも、ライブラリ項目を開ける。
+            }
+        }
+        try checkLibraryRevision(libraryRevision)
+        let found = try await MusicRequestDeadline.run(after: MusicLibrarySync.requestDeadline) {
             var request = MusicLibraryRequest<Playlist>()
             request.filter(matching: \.id, equalTo: MusicItemID(id))
-            playlist = try await request.response().items.first
+            return try await request.response().items.first
         }
-        guard let found = playlist else { throw AppleMusicError.notInCatalog }
-        let detailed = try await found.with([.tracks])
-        var tracks = detailed.tracks
-        var all = Array(tracks ?? [])
-        while all.count < 500, let next = try await tracks?.nextBatch() {
-            all += next
-            tracks = next
+        guard let playlist = found else { throw AppleMusicError.notInCatalog }
+        return try await loadPlaylistTracks(playlist, key: PlaylistKey(id: id, inLibrary: true), libraryRevision: libraryRevision)
+    }
+
+    private func loadPlaylistTracks(_ found: Playlist, key: PlaylistKey, libraryRevision: UInt64?) async throws -> PlaylistDetails {
+        if let libraryRevision { try checkLibraryRevision(libraryRevision) }
+        let detailed = try await MusicRequestDeadline.run(after: MusicLibrarySync.requestDeadline) {
+            try await found.with([.tracks], preferredSource: libraryRevision == nil ? .catalog : .library)
         }
-        playlists[id] = detailed
-        playlistTracks[id] = all
-        return detailed
+        let all = try await MusicPlaylistTrackPages.collect(detailed.tracks) {
+            if let libraryRevision { try checkLibraryRevision(libraryRevision) }
+        } nextPage: { batch in
+            guard batch.hasNextBatch else { return nil }
+            return try await MusicRequestDeadline.run(after: MusicLibrarySync.requestDeadline) {
+                try await batch.nextBatch()
+            }
+        }
+        var page = makePlaylistPage(detailed, id: key.id, tracks: all, inLibrary: key.inLibrary)
+        if let previous = playlistDetails.value(for: key)?.page,
+           previous.trackIDs == page.trackIDs,
+           previous.playbackTracks?.elementsEqual(all, by: { $0.artistName == $1.artistName }) == true {
+            page.artistsVersion = previous.artistsVersion
+        }
+        let indices = Dictionary(page.trackIDs.enumerated().lazy.map { ($0.element, $0.offset) },
+                                 uniquingKeysWith: { first, _ in first })
+        let details = PlaylistDetails(resource: found, page: page, libraryRevision: libraryRevision, trackIndices: indices)
+        if !key.inLibrary { playlists.insert(found, for: key, cost: max(1, found.tracks?.count ?? 0)) }
+        playlistDetails.insert(details, for: key, cost: all.count)
+        return details
     }
 }

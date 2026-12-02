@@ -12,10 +12,27 @@ public enum MusicTextMatching {
 
     /// 比べるための形
     public static func normalized(_ text: String) -> String {
-        let folded = text.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? text
-        return String(folded.lowercased().unicodeScalars.filter {
-            CharacterSet.alphanumerics.contains($0)
-        }.map(Character.init))
-    }
+        let bytes = text.utf8
+        if bytes.allSatisfy({ $0 < 0x80 }) {
+            // ASCII は幅変換の対象がないため、英数字だけを直接取り出す。
+            var result: [UInt8] = []
+            result.reserveCapacity(bytes.count)
+            for byte in bytes {
+                switch byte {
+                case 0x41...0x5A: result.append(byte + 0x20)
+                case 0x30...0x39, 0x61...0x7A: result.append(byte)
+                default: break
+                }
+            }
+            return String(decoding: result, as: UTF8.self)
+        }
 
+        let folded = text.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? text
+        let alphanumerics = CharacterSet.alphanumerics
+        var result = String()
+        for scalar in folded.lowercased().unicodeScalars where alphanumerics.contains(scalar) {
+            result.unicodeScalars.append(scalar)
+        }
+        return result
+    }
 }

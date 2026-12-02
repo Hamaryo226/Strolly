@@ -168,9 +168,42 @@ private struct StraightRouter: LegRouter {
     func route(from start: GeoPoint, to end: GeoPoint) async throws -> [GeoPoint]? { [start, end] }
 }
 
+private actor DelayedRails: RailNetworkProvider {
+    private let started: XCTestExpectation
+    private var waiting: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    init(started: XCTestExpectation) { self.started = started }
+
+    func network(southWest: GeoPoint, northEast: GeoPoint) async throws -> RailNetwork {
+        started.fulfill()
+        if !released { await withCheckedContinuation { waiting = $0 } }
+        return Line.network
+    }
+
+    func release() {
+        released = true
+        waiting?.resume()
+        waiting = nil
+    }
+}
+
 final class TransitMatcherTests: XCTestCase {
     private func route(_ points: [TimedCoordinate]) -> PlayRoute {
         PlayRoute(segments: [RouteSegment(songStartMs: 0, songEndMs: 600_000, points: points)], hasApproximateEdges: false)
+    }
+
+    func testCancellationWhileLoadingRailsDiscardsTheCorrection() async {
+        let input = route(Line.trip())
+        let firstRequest = expectation(description: "rail network request")
+        let rails = DelayedRails(started: firstRequest)
+        let work = Task { await TransitMatcher().match(input, rails: rails, using: StraightRouter()) }
+        await fulfillment(of: [firstRequest], timeout: 3)
+        work.cancel()
+        await rails.release()
+
+        let result = await work.value
+        XCTAssertEqual(result, TransitMatchResult(route: input, matchedLegs: 0, totalLegs: 0, railStretches: 0))
     }
 
     func testFindsOneRideAcrossStationStopAndTunnel() {

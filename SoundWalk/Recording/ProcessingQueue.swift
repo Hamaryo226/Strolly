@@ -14,6 +14,8 @@ import SwiftData
 @MainActor
 final class ProcessingQueue {
     var maxWait: TimeInterval = 30
+    /// ルートを作る前に、到着済みの位置サンプルを同じストアに反映させる。
+    var prepareLocationInputs: (() async throws -> Void)?
 
     private let context: ModelContext
     private let slicer: RouteSlicer
@@ -26,8 +28,16 @@ final class ProcessingQueue {
     /// 歩数を読んでいる最中の再生（同じ再生を二重に処理しない）
     private var processing: Set<UUID> = []
     private var latestLocationAt: [UUID: Date] = [:]
-    private var roadQueue: [UUID] = []
+    private var roadQueue: ArraySlice<PersistentIdentifier> = []
+    private var queuedRoadMatches: Set<PersistentIdentifier> = []
+    private var activeRoadBatch: Set<PersistentIdentifier> = []
+    private var matchingGeneration = 0
+    private var roadScan: Task<Void, Never>?
     private var roadWorker: Task<Void, Never>?
+    private var activeRouteMatch: Task<RouteMatchingWork.SaveResult, Never>?
+    private var pendingRouteChanges = RouteMaintenance(rawValue: UserDefaults.standard.integer(forKey: RouteMaintenance.pendingKey))
+    private var pendingRouteMigrations: Set<String> = []
+    private var routeMaintenance: Task<Void, Never>?
 
     private struct Waiting {
         let sessionID: UUID
@@ -52,7 +62,7 @@ final class ProcessingQueue {
     func enqueue(playID: UUID) {
         guard let play = fetchPlay(playID), play.status == .pending, let endedAt = play.endedAt else { return }
         // 補完した・あとから確かめた再生は過去のものなので、手元のサンプルですぐ処理する
-        guard !play.isEstimated, !play.isRecovered, let sessionID = play.session?.id else {
+        guard !play.isEstimated, !play.isRecovered, let sessionID = play.owningSessionID else {
             process(playID)
             return
         }
@@ -75,251 +85,278 @@ final class ProcessingQueue {
         if let latest = latestLocationAt[sessionID], latest >= timestamp { return }
         latestLocationAt[sessionID] = timestamp
         let ready = waiting.filter { $0.value.sessionID == sessionID && $0.value.endedAt <= timestamp }.map(\.key)
-        ready.forEach(process)
+        for id in ready { process(id) }
     }
 
     /// 記録終了時に呼ぶ。待機中のものを即処理する
     func flush(sessionID: UUID) {
         let targets = waiting.filter { $0.value.sessionID == sessionID }.map(\.key)
-        targets.forEach(process)
+        for id in targets { process(id) }
         latestLocationAt[sessionID] = nil
     }
 
     /// 起動時に呼ぶ。強制終了などで取り残された再生を片付ける
-    func recoverLeftovers() {
-        closeInterruptedSessions()
-        rematchSparseRoutesOnce()
-        let playing = TrackPlayStatus.playing.rawValue
-        let pending = TrackPlayStatus.pending.rawValue
-        // 立ち止まったまま聴いて「位置情報がありません」になっていたものも、もう一度処理する。
-        // 起動のたびに全部を処理し直すと、そうした曲がたまったとき（数千曲）に起動が何秒も止まるので、最近（7日以内）の曲だけ
-        // 処理し直すのは、前回の起動で処理し直したあとに記録した曲だけ（1曲につき1回）。
-        // 毎回処理し直すと、位置情報が届かなかった曲がたまったとき（数千曲）に、起動のたびに画面が長く止まる
-        // （別のアプリから戻ったときに iOS がアプリを終了していると、その間プレイヤーなどの画面が固まって見えた）
-        let failed = TrackPlayStatus.failed.rawValue
-        let noCoverage = Self.noCoverageReason
+    func recoverLeftovers(locationsRestored: Bool) -> Task<Void, Never> {
+        let checkedAt = Date()
         let retriedThrough = UserDefaults.standard.object(forKey: Self.noCoverageRetriedKey) as? Date ?? .distantPast
-        let retrySince = max(Date().addingTimeInterval(-Self.noCoverageRetryWindow), retriedThrough)
-        let leftovers = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
-            predicate: #Predicate { $0.statusRaw == playing || $0.statusRaw == pending
-                || ($0.statusRaw == failed && $0.failureReason == noCoverage && !$0.isEstimated
-                    && $0.observedAt >= retrySince) }))) ?? []
-        var retries: [UUID] = []
-        for play in leftovers {
-            if play.status == .playing {
-                play.status = .discarded
-                play.discardReason = .recordingStopped
-            } else {
-                if play.status == .failed { play.status = .pending }
-                retries.append(play.playID)
+        let retrySince = locationsRestored ? max(checkedAt.addingTimeInterval(-Self.noCoverageRetryWindow), retriedThrough) : nil
+        let container = context.container
+        let noCoverage = Self.noCoverageReason
+        let worker = Task.detached(priority: .utility) {
+            try InterruptedRecordingRecovery.recover(in: container, retrySince: retrySince, noCoverage: noCoverage)
+        }
+        let recovery = Task(priority: .utility) { [weak self] in
+            let result = await withTaskCancellationHandler { await worker.result } onCancel: { worker.cancel() }
+            guard !Task.isCancelled, let self else { return }
+            switch result {
+            case .success(let recovered):
+                if let error = recovered.saveError { AppEventLog.record("recordingRecoverySave", error) }
+                else if locationsRestored { UserDefaults.standard.set(checkedAt, forKey: Self.noCoverageRetriedKey) }
+                if recovered.didChangeRecords {
+                    RecordChanges.shared.changed(widgetPlayIDs: [], mapPlayIDs: [])
+                    RecordChanges.shared.playHistoryChanged()
+                }
+                self.processSavedPlays(recovered.pendingPlayIDs, defersMissingLocations: !locationsRestored)
+            case .failure(let error):
+                AppEventLog.record("recordingRecoverySave", error.localizedDescription)
             }
         }
-        // 先に保存してから1曲ずつ読む（保存していない変更があると、曲を読むたびに変更のある曲を全部調べて遅い）
-        save()
-        UserDefaults.standard.set(Date(), forKey: Self.noCoverageRetriedKey)
-        // 1曲ずつ順に処理し、曲の間で画面の描き直しに譲る（全部を一度に始めると、終わるまで操作を受け付けない）
-        Task { [weak self] in
-            for playID in retries {
-                guard let self else { return }
-                await self.processNow(playID)
+        prepareRouteMigrations()
+        enqueueUnmatchedRoutes()
+        return recovery
+    }
+
+    /// 位置が保存済みの曲を順に処理する。処理中の記録セッションには触れない。
+    func processSavedPlays(_ ids: [UUID], defersMissingLocations: Bool = false) {
+        guard !ids.isEmpty else { return }
+        Task(priority: .utility) { [weak self] in
+            for id in ids {
+                guard !Task.isCancelled, let self else { return }
+                await self.processNow(id, defersMissingLocations: defersMissingLocations)
                 try? await Task.sleep(for: .milliseconds(15))
             }
         }
-        attachMotionToRecentPlaysOnce()
-        recheckRailsOnce()
-        rematchBoundariesOnce()
-        rematchStillnessOnce()
-        recheckStationRidesOnce()
-        recheckRailGapsOnce()
-        enqueueUnmatchedRoutes()
-    }
-
-    /// 歩数・動きの種類を使うようになる前に処理した、iPhone に記録が残っている（7日以内の）ルートを、
-    /// 一度だけ補正し直す（許可がなければ、許可されたあとに起動したときに行う）
-    private func attachMotionToRecentPlaysOnce() {
-        let key = "motionRematchDone"
-        guard MotionHistory.isEnabled, !UserDefaults.standard.bool(forKey: key) else { return }
-        rematchRecentPlaysWithMotion()
-        UserDefaults.standard.set(true, forKey: key)
-    }
-
-    private func rematchRecentPlaysWithMotion() {
-        let processed = TrackPlayStatus.processed.rawValue
-        let since = Date().addingTimeInterval(-MotionHistory.retention + 3600)
-        let plays = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
-            predicate: #Predicate { $0.statusRaw == processed && $0.motionData == nil && $0.roadMatchRaw != nil }))) ?? []
-        for play in plays where (play.endedAt ?? .distantPast) > since {
-            play.roadMatch = nil
-        }
-        save()
     }
 
     /// 歩数・動きの種類を補正に使うかの切り替え。使ったルート・使えるルートを補正し直す
     func setMotionMatching(enabled: Bool) {
         UserDefaults.standard.set(enabled, forKey: MotionSettings.key)
-        let processed = TrackPlayStatus.processed.rawValue
-        let plays = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
-            predicate: #Predicate { $0.statusRaw == processed && $0.motionData != nil && $0.roadMatchRaw != nil }))) ?? []
-        plays.forEach { $0.roadMatch = nil }
-        save()
-        if enabled { rematchRecentPlaysWithMotion() }
-        enqueueUnmatchedRoutes()
+        scheduleRouteMaintenance(enabled ? [.rematchWithStoredMotion, .rematchWithRecentMotion] : .rematchWithStoredMotion)
     }
 
     /// 動きと運動の許可が出たとき
     func motionAuthorizationChanged() {
-        attachMotionToRecentPlaysOnce()
+        if MotionHistory.isEnabled, !UserDefaults.standard.bool(forKey: "motionRematchDone") {
+            scheduleRouteMaintenance(.rematchWithRecentMotion, migrations: ["motionRematchDone"])
+        } else {
+            matchingGeneration &+= 1
+            activeRouteMatch?.cancel()
+        }
         enqueueUnmatchedRoutes()
-    }
-
-    /// 点がまばらで直線になっていたルートを、時間から道を選ぶ補正で一度だけやり直す
-    /// （この補正より前に処理したルート。道沿い補正の待ちに入れ直す）
-    private func rematchSparseRoutesOnce() {
-        let key = "sparseRouteRematchDone"
-        guard !UserDefaults.standard.bool(forKey: key) else { return }
-        let processed = TrackPlayStatus.processed.rawValue
-        let plays = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
-            predicate: #Predicate { $0.statusRaw == processed && $0.roadMatchRaw != nil }))) ?? []
-        for play in plays {
-            guard let raw = play.rawRoute ?? play.route else { continue }
-            let sparse = raw.segments.contains { segment in
-                zip(segment.points, segment.points.dropFirst())
-                    .contains { $0.coordinate.distance(to: $1.coordinate) > RoadMatchConfig().sparseSpacing }
-            }
-            if sparse {
-                if play.rawRouteData == nil { play.rawRoute = raw }
-                play.roadMatch = nil
-            }
-        }
-        save()
-        UserDefaults.standard.set(true, forKey: key)
-    }
-
-    /// 処理落ち・iOSによる終了で閉じられなかった記録の回を、最後に位置を取った時刻で閉じる
-    /// （起動時、新しい回を始める前に呼ぶ）
-    private func closeInterruptedSessions() {
-        let open = (try? context.fetch(FetchDescriptor<RecordingSession>(
-            predicate: #Predicate { $0.endedAt == nil }))) ?? []
-        for session in open {
-            let id = session.id
-            var last = FetchDescriptor<LocationSample>(
-                predicate: #Predicate { $0.sessionID == id },
-                sortBy: [SortDescriptor(\.timestamp, order: .reverse)])
-            last.fetchLimit = 1
-            session.endedAt = (try? context.fetch(last).first?.timestamp) ?? session.startedAt
-        }
     }
 
     // MARK: - 処理本体
 
-    /// アプリが終了していた・あとから確かめた再生で、その場にいたかを確かめるために遡る長さ
-    private static let stillLookback: TimeInterval = 30 * 60
+    private static let routeSlicingQueue = DispatchQueue(label: "soundwalk.route-slicing", qos: .utility)
 
-    func process(_ playID: UUID) {
-        Task { [weak self] in await self?.processNow(playID) }
+    private struct RouteInput: Equatable, Sendable {
+        let start: Date
+        let end: Date
+        let sessionID: UUID?
+        let holdsPosition: Bool
+        let runsData: Data?
+
+        @MainActor init?(_ play: TrackPlayRecord) {
+            guard let start = play.startedAt, let end = play.endedAt else { return nil }
+            let sessionID = play.owningSessionID
+            guard play.isEstimated || sessionID != nil else { return nil }
+            self.start = start
+            self.end = end
+            self.sessionID = sessionID
+            holdsPosition = !play.isEstimated && !play.isRecovered && sessionID != nil
+            runsData = play.runsData
+        }
+    }
+
+    private struct CalculatedRoute: Sendable {
+        let data: Data?
+        let distance: Double
+        let bounds: (southWest: GeoPoint, northEast: GeoPoint)?
+        let motionData: Data?
+    }
+
+    private enum RouteCalculationError: Error { case flight, motionWindowChanged }
+
+    func process(_ playID: UUID, defersMissingLocations: Bool = false) {
+        Task { [weak self] in await self?.processNow(playID, defersMissingLocations: defersMissingLocations) }
     }
 
     /// 1曲を処理し終えるまで待つ（起動時の処理し直しで、1曲ずつ順に進めるため）
-    private func processNow(_ playID: UUID) async {
+    private func processNow(_ playID: UUID, defersMissingLocations: Bool) async {
         waiting.removeValue(forKey: playID)?.timeout.cancel()
         guard !processing.contains(playID),
               let play = fetchPlay(playID), play.status == .pending else { return }
+        let input = RouteInput(play)
         // 先にその時間帯の歩数と動きの種類を読む（iPhone に記録が残っていれば。読めなければ nil）
-        let past = play.isEstimated || play.isRecovered || play.session == nil
-        let window = play.startedAt.flatMap { start in
-            play.endedAt.map { (past ? start.addingTimeInterval(-Self.stillLookback) : start, $0) }
-        }
         processing.insert(playID)
-        let motion = if let window { await motionHistory.timeline(from: window.0, to: window.1) } else { MotionTimeline?.none }
-        processing.remove(playID)
-        process(playID, motion: motion)
-    }
-
-    private func process(_ playID: UUID, motion: MotionTimeline?) {
-        guard let play = fetchPlay(playID), play.status == .pending else { return }
-        guard let startedAt = play.startedAt, let endedAt = play.endedAt,
-              play.isEstimated || play.session != nil else {
-            markFailed(play, "再生情報が不完全です")
+        var needsRecalculation = false
+        defer {
+            processing.remove(playID)
+            if needsRecalculation { process(playID, defersMissingLocations: defersMissingLocations) }
+        }
+        let motion: MotionTimeline?
+        let motionStepStart: Date?
+        if let input, MotionHistory.isEnabled {
+            let start = input.holdsPosition ? input.start : input.start.addingTimeInterval(-RouteLocationSamples.recoveryLookback)
+            if !input.holdsPosition, MotionHistory.canReadSteps, Date().timeIntervalSince(start) < MotionHistory.retention {
+                motionStepStart = await recoveryMotionStepStart(for: input)
+            } else {
+                motionStepStart = nil
+            }
+            motion = await motionHistory.timeline(from: start, to: input.end, stepStart: motionStepStart)
+        } else {
+            motion = nil
+            motionStepStart = nil
+        }
+        do {
+            try await prepareLocationInputs?()
+        } catch {
+            // 未保存の位置で判定せず、書き込みを再試行する。
+            Task(priority: .utility) { [weak self] in
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled else { return }
+                self?.process(playID, defersMissingLocations: defersMissingLocations)
+            }
             return
         }
+        needsRecalculation = await calculateAndSaveRoute(playID, expectedInput: input, motion: motion,
+                                                         motionStepStart: motionStepStart,
+                                                         defersMissingLocations: defersMissingLocations)
+    }
 
-        let from = startedAt.addingTimeInterval(-slicer.maxEdgeGap)
-        let to = endedAt.addingTimeInterval(slicer.maxEdgeGap)
-        let descriptor: FetchDescriptor<LocationSample>
-        // 同じセッション＝その間ずっと位置を記録していた。サンプルがなければ動いていない
-        var held: [LocationSample] = []
-        if let sessionID = play.session?.id, !play.isEstimated, !play.isRecovered {
-            // 立ち止まったまま聴いた曲のために、区間より前の最後のサンプルも使う
-            var before = FetchDescriptor<LocationSample>(
-                predicate: #Predicate { $0.sessionID == sessionID && $0.timestamp < from },
-                sortBy: [SortDescriptor(\.timestamp, order: .reverse)])
-            before.fetchLimit = 1
-            held = (try? context.fetch(before)) ?? []
-            descriptor = FetchDescriptor(
-                predicate: #Predicate { $0.sessionID == sessionID && $0.timestamp >= from && $0.timestamp <= to },
-                sortBy: [SortDescriptor(\.timestamp)])
-        } else {
-            // 補完した再生はどのセッションにも属さないので、時刻だけで探す
-            descriptor = FetchDescriptor(
-                predicate: #Predicate { $0.timestamp >= from && $0.timestamp <= to },
-                sortBy: [SortDescriptor(\.timestamp)])
+    private func recoveryMotionStepStart(for input: RouteInput) async -> Date? {
+        let container = context.container
+        let maxEdgeGap = slicer.maxEdgeGap
+        let matchingContext = transitMatcher.config.contextWindow
+        return await Task.detached(priority: .utility) { () -> Date? in
+            // 再生区間が開始時刻より前にある旧データでは、従来の範囲を読む。
+            guard let data = input.runsData, let runs = try? JSONDecoder().decode([PlayRun].self, from: data),
+                  !runs.isEmpty, runs.allSatisfy({ $0.wallStart >= input.start && $0.wallEnd >= $0.wallStart }) else { return nil }
+            return try? RouteLocationSamples.recoveryStepStart(at: input.start, maxEdgeGap: maxEdgeGap,
+                                                               matchingContext: matchingContext, in: ModelContext(container))
+        }.value
+    }
+
+    /// true のときは入力が変わったので、処理中の印を外してからもう一度計算する。
+    private func calculateAndSaveRoute(_ playID: UUID, expectedInput: RouteInput?, motion: MotionTimeline?,
+                                       motionStepStart: Date?, defersMissingLocations: Bool) async -> Bool {
+        guard let play = fetchPlay(playID), play.status == .pending else { return false }
+        guard let input = RouteInput(play) else {
+            markFailed(play, "再生情報が不完全です")
+            return false
+        }
+        // 歩数を待つ間に再生区間が変わったら、同じ時間帯の歩数を読み直す。
+        guard input == expectedInput else { return true }
+
+        let container = context.container
+        let slicer = slicer
+        let deletions = RecordChanges.shared.deletions
+        let result: Result<CalculatedRoute, Error> = await withCheckedContinuation { continuation in
+            Self.routeSlicingQueue.async {
+                continuation.resume(returning: Result {
+                    try Self.calculateRoute(for: input, motion: motion, motionStepStart: motionStepStart,
+                                            slicer: slicer, in: container)
+                })
+            }
+        }
+        guard !Task.isCancelled, let play = fetchPlay(playID), play.status == .pending else { return false }
+        // 切り出し中に位置や記録を消した場合は、消す前のルートを保存しない。
+        guard deletions == RecordChanges.shared.deletions, RouteInput(play) == input else {
+            return true
         }
 
         do {
-            var samples = try (held + context.fetch(descriptor)).map(\.timedCoordinate)
-            var holds = !play.isEstimated && !play.isRecovered && play.session != nil
-            // アプリが終了していた間の再生でも、歩数がなく止まっていたと分かれば、最後に分かっていた地点で
-            // 聴いていたとみなせる（その地点から曲の終わりまで、ずっと歩いていなかったときだけ）
-            if !holds, let motion, samples.allSatisfy({ $0.timestamp > startedAt }) {
-                let lookback = startedAt.addingTimeInterval(-Self.stillLookback)
-                var last = FetchDescriptor<LocationSample>(
-                    predicate: #Predicate { $0.timestamp < startedAt && $0.timestamp >= lookback },
-                    sortBy: [SortDescriptor(\.timestamp, order: .reverse)])
-                last.fetchLimit = 1
-                if let anchor = try context.fetch(last).first?.timedCoordinate,
-                   motion.isStill(from: anchor.timestamp, to: endedAt) {
-                    if !samples.contains(anchor) { samples.insert(anchor, at: 0) }
-                    holds = true
-                }
-            }
-            let route = try slicer.slice(runs: play.runs, locations: samples, holdsPosition: holds)
-            // 飛行機の移動（平均で時速360km超。新幹線より速い）は記録しない
-            let seconds = route.segments.reduce(0) { $0 + $1.wallEnd.timeIntervalSince($1.wallStart) }
-            if seconds > 0, route.distanceMeters / seconds > Self.flightSpeed {
-                markFailed(play, Self.flightReason)
-                return
-            }
-            play.route = route
-            play.motion = motion
+            let route = try result.get()
+            play.motionData = route.motionData
             play.status = .processed
             play.processedAt = Date()
             play.failureReason = nil
             play.rawRoute = nil
             play.roadMatch = nil
             play.roadMatchedAt = nil
+            play.storeRoute(route.data, distance: route.distance, bounds: route.bounds)
             play.railStretchCount = 0
             play.railChecked = false
-            save()
-            RecordChanges.shared.changed()
-            // ウィジェットの今日の曲数・距離
-            WidgetBridge.refreshCounts(context: context)
-            SpotlightIndexer.reindex()
-            enqueueRoadMatch(playID)
+            let saved = save()
+            let changedIDs: Set<UUID>? = saved ? [playID] : nil
+            RecordChanges.shared.changed(widgetPlayIDs: changedIDs, mapPlayIDs: changedIDs)
+            SpotlightIndexer.recordCompleted(playID)
+            if saved { enqueueRoadMatch(play.persistentModelID) }
+        } catch RouteCalculationError.motionWindowChanged {
+            return true
         } catch RouteSliceError.noLocationCoverage {
-            markFailed(play, Self.noCoverageReason)
+            // 追記ファイルが読めなかった起動では、位置が戻るまで再生を処理待ちとして残す。
+            if !defersMissingLocations { markFailed(play, Self.noCoverageReason) }
+        } catch RouteCalculationError.flight {
+            markFailed(play, Self.flightReason)
         } catch {
             markFailed(play, error.localizedDescription)
         }
+        return false
+    }
+
+    private nonisolated static func calculateRoute(for input: RouteInput, motion: MotionTimeline?, motionStepStart: Date?,
+                                                    slicer: RouteSlicer, in container: ModelContainer) throws -> CalculatedRoute {
+        let context = ModelContext(container)
+        let start = input.start, end = input.end
+        let from = start.addingTimeInterval(-slicer.maxEdgeGap)
+        let to = end.addingTimeInterval(slicer.maxEdgeGap)
+        let order = [SortDescriptor(\LocationSample.timestamp)]
+        let coordinates: [PartialKeyPath<LocationSample>] = [\.timestamp, \.latitude, \.longitude]
+        let runs = input.runsData.flatMap { try? JSONDecoder().decode([PlayRun].self, from: $0) } ?? []
+        var samples: [TimedCoordinate] = []
+        var holdsPosition = input.holdsPosition
+        if let sessionID = input.sessionID, holdsPosition {
+            samples = try RouteLocationSamples.read(sessionID: sessionID, start: start, end: end, runs: runs,
+                                                    maxEdgeGap: slicer.maxEdgeGap, in: context)
+        } else {
+            var descriptor = FetchDescriptor<LocationSample>(
+                predicate: #Predicate { $0.timestamp >= from && $0.timestamp <= to }, sortBy: order)
+            descriptor.propertiesToFetch = coordinates
+            try context.enumerate(descriptor) { samples.append($0.timedCoordinate) }
+        }
+
+        // 復元した再生は、動きの記録でずっと止まっていたと分かる場合に、最後に分かっていた位置を使う。
+        if !holdsPosition, motion != nil || motionStepStart != nil, samples.first.map({ $0.timestamp > start }) ?? true,
+           let anchor = try RouteLocationSamples.recoveryAnchor(before: start, in: context) {
+            // 位置の保存・削除で計画より古い地点が必要になったときは、その区間の歩数も読み直す。
+            if let motionStepStart, anchor.timestamp < motionStepStart { throw RouteCalculationError.motionWindowChanged }
+            if motion?.isStill(from: anchor.timestamp, to: end) == true {
+                samples.insert(anchor, at: 0)
+                holdsPosition = true
+            }
+        }
+        let route = try slicer.slice(runs: runs, locations: samples, holdsPosition: holdsPosition)
+        let distance = route.distanceMeters
+        let seconds = route.segments.reduce(0) { $0 + $1.wallEnd.timeIntervalSince($1.wallStart) }
+        if seconds > 0, distance / seconds > Self.flightSpeed { throw RouteCalculationError.flight }
+        let encoder = JSONEncoder()
+        let data = try? encoder.encode(route)
+        return CalculatedRoute(data: data, distance: distance, bounds: data == nil ? nil : route.bounds,
+                               motionData: motion.flatMap { try? encoder.encode($0) })
     }
 
     // MARK: - 道沿い補正
 
-    func enqueueRoadMatch(_ playID: UUID) {
-        guard RoadMatchingSettings.isEnabled, !roadQueue.contains(playID) else { return }
-        roadQueue.append(playID)
-        if roadWorker == nil {
-            roadWorker = Task { [weak self] in await self?.drainRoadQueue() }
-        }
+    private func enqueueRoadMatch(_ recordID: PersistentIdentifier) {
+        guard RoadMatchingSettings.isEnabled, queuedRoadMatches.insert(recordID).inserted else { return }
+        roadQueue.append(recordID)
+        startRoadWorker()
+    }
+
+    private func startRoadWorker() {
+        guard pendingRouteChanges.isEmpty, roadWorker == nil, !roadQueue.isEmpty else { return }
+        roadWorker = Task(priority: .utility) { [weak self] in await self?.drainRoadQueue() }
     }
 
     /// 設定の切り替え。オフにしたらGPSのままのルートに戻し、オンにしたら未補正のものを補正する
@@ -329,121 +366,168 @@ final class ProcessingQueue {
             enqueueUnmatchedRoutes()
             return
         }
-        roadQueue.removeAll()
-        let processed = TrackPlayStatus.processed.rawValue
-        let plays = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
-            predicate: #Predicate { $0.statusRaw == processed && $0.rawRouteData != nil }))) ?? []
-        for play in plays {
-            play.route = play.rawRoute
-            play.rawRoute = nil
-            play.roadMatch = nil
-            play.railStretchCount = 0
-            play.railChecked = false
-            play.roadMatchedAt = Date()  // マップの再描画のきっかけにする
-        }
-        save()
+        scheduleRouteMaintenance(.restoreGPS)
     }
 
     /// 電車の区間を線路に合わせるかの切り替え。オンにしたら電車らしい区間のあるルートを見分け直し、
     /// オフにしたら線路に合わせたルートを道沿いの補正だけでやり直す
     func setRailMatching(enabled: Bool) {
         UserDefaults.standard.set(enabled, forKey: RailMatchingSettings.key)
-        let processed = TrackPlayStatus.processed.rawValue
-        let plays = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
-            predicate: #Predicate { $0.statusRaw == processed }))) ?? []
-        for play in plays {
-            if enabled {
-                play.railChecked = false
-            } else if play.railStretchCount > 0 {
-                play.roadMatch = nil
-                play.railStretchCount = 0
+        scheduleRouteMaintenance(enabled ? .recheckRails : .removeRailMatches)
+    }
+
+    private func scheduleRouteMaintenance(_ changes: RouteMaintenance, migrations: Set<String> = []) {
+        matchingGeneration &+= 1
+        pendingRouteChanges.formUnion(changes)
+        pendingRouteMigrations.formUnion(migrations)
+        UserDefaults.standard.set(pendingRouteChanges.rawValue, forKey: RouteMaintenance.pendingKey)
+        roadScan?.cancel()
+        roadScan = nil
+        activeRouteMatch?.cancel()
+        // 更新後に新しい順で候補を読んで、変更したルートを古い待ち行列の末尾に残さない。
+        roadQueue.removeAll()
+        queuedRoadMatches.removeAll()
+        startRouteMaintenance()
+    }
+
+    private func startRouteMaintenance() {
+        guard routeMaintenance == nil, !pendingRouteChanges.isEmpty else { return }
+        let container = context.container
+        let activeMatch = activeRouteMatch
+        routeMaintenance = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            // A canceled correction may already be saving. Apply the new settings after that write.
+            _ = await activeMatch?.value
+            var retryDelay: Duration = .seconds(5)
+            while !self.pendingRouteChanges.isEmpty {
+                let changes = self.pendingRouteChanges
+                do {
+                    let saved = try await Task.detached(priority: .utility) { try changes.apply(in: container) }.value
+                    saved.publish(to: .shared)
+                    // 補正を止めている間の要求は、同じ更新なら今回の保存で満たせる。
+                    guard changes == self.pendingRouteChanges else { continue }
+                    let defaults = UserDefaults.standard
+                    for key in self.pendingRouteMigrations { defaults.set(true, forKey: key) }
+                    self.pendingRouteMigrations.removeAll()
+                    self.pendingRouteChanges = []
+                    defaults.removeObject(forKey: RouteMaintenance.pendingKey)
+                } catch {
+                    // 途中まで保存できていた分も画面に知らせ、残りを再試行する。
+                    RecordChanges.shared.changed()
+                    if changes.contains(.restoreGPS) { RecordChanges.shared.playHistoryChanged() }
+                    AppEventLog.record("routeMaintenanceRetry", error.localizedDescription)
+                    try? await Task.sleep(for: retryDelay)
+                    retryDelay = min(retryDelay * 2, .seconds(60))
+                }
             }
+            self.routeMaintenance = nil
+            self.enqueueUnmatchedRoutes()
+            self.startRoadWorker()
         }
-        save()
-        enqueueUnmatchedRoutes()
     }
 
     private func enqueueUnmatchedRoutes() {
-        guard RoadMatchingSettings.isEnabled else { return }
-        let processed = TrackPlayStatus.processed.rawValue
-        // 未補正のものと、電車の区間を見分ける前に補正したもの（見分け直す）
-        let plays = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
-            predicate: #Predicate { $0.statusRaw == processed && ($0.roadMatchRaw == nil || !$0.railChecked) },
-            sortBy: [SortDescriptor(\.observedAt, order: .reverse)]))) ?? []
-        plays.forEach { enqueueRoadMatch($0.playID) }
+        roadScan?.cancel()
+        roadScan = nil
+        guard pendingRouteChanges.isEmpty, RoadMatchingSettings.isEnabled else { return }
+        let container = context.container
+        let generation = matchingGeneration
+        let checksRails = RailMatchingSettings.isEnabled
+        let scan = Task.detached(priority: .utility) {
+            try RouteMatchingWork.candidateIDs(in: container, checksRails: checksRails)
+        }
+        roadScan = Task(priority: .utility) { [weak self] in
+            let ids = await withTaskCancellationHandler(operation: { try? await scan.value },
+                                                        onCancel: { scan.cancel() })
+            guard !Task.isCancelled, let self else { return }
+            self.roadScan = nil
+            guard generation == self.matchingGeneration, RoadMatchingSettings.isEnabled, let ids else { return }
+            for id in ids where !self.activeRoadBatch.contains(id) && self.queuedRoadMatches.insert(id).inserted {
+                self.roadQueue.append(id)
+            }
+            self.startRoadWorker()
+        }
     }
 
     private func drainRoadQueue() async {
-        var railsUnavailable: [UUID] = []
-        while !roadQueue.isEmpty {
-            let playID = roadQueue.removeFirst()
-            guard RoadMatchingSettings.isEnabled,
-                  let queued = fetchPlay(playID), queued.status == .processed,
-                  let source = queued.rawRoute ?? queued.route else { continue }
+        var railsUnavailable = false
+        while pendingRouteChanges.isEmpty, RoadMatchingSettings.isEnabled, !roadQueue.isEmpty {
+            let generation = matchingGeneration
+            let deletions = RecordChanges.shared.deletions
+            // 経路データを保持するのは、次に補正する少数の記録だけ。
+            let ids = Array(roadQueue.prefix(16))
+            roadQueue.removeFirst(ids.count)
+            queuedRoadMatches.subtract(ids)
+            activeRoadBatch = Set(ids)
+            if roadQueue.startIndex >= max(1024, roadQueue.count) {
+                roadQueue = ArraySlice(Array(roadQueue))
+            }
+            let container = context.container
+            var inputs = (try? await Task.detached(priority: .utility) {
+                try RouteMatchingWork.readInputs(ids, in: container)
+            }.value) ?? [:]
 
-            // 歩数と動きの種類（処理したときに写したもの。前に処理した再生で記録が残っていれば、ここで読む）
-            var motion: MotionTimeline?
-            if MotionHistory.isEnabled {
-                motion = queued.motion
-                if motion == nil, let start = queued.startedAt, let end = queued.endedAt {
-                    motion = await motionHistory.timeline(from: start, to: end)
-                    if let motion, let stored = fetchPlay(playID) { stored.motion = motion }
+            for (index, recordID) in ids.enumerated() {
+                guard canSaveRouteMatch(generation: generation, deletions: deletions) else {
+                    requeueRoadMatches(ids[index...])
+                    break
+                }
+                defer { activeRoadBatch.remove(recordID) }
+                // 入力を読んだ後に同じ記録の更新が届いたら、再登録された処理に任せる。
+                guard let input = inputs.removeValue(forKey: recordID), !queuedRoadMatches.contains(recordID) else { continue }
+                let result = await matchRoute(recordID, input: input, generation: generation, deletions: deletions)
+                guard canSaveRouteMatch(generation: generation, deletions: deletions) else {
+                    requeueRoadMatches(ids[index...])
+                    break
+                }
+                switch result {
+                case .unchanged: break
+                case .stale: enqueueRoadMatch(recordID)
+                case let .corrected(distanceChanged, unavailable):
+                    railsUnavailable = railsUnavailable || unavailable
+                    let playID = input.playID
+                    let distancePlayIDs: Set<UUID> = distanceChanged ? [playID] : []
+                    RecordChanges.shared.changed(widgetPlayIDs: distancePlayIDs, mapPlayIDs: [playID],
+                                                 summaries: .plays(distancePlayIDs))
+                    if distanceChanged { RecordChanges.shared.playHistoryChanged([playID]) }
                 }
             }
-            guard let play = fetchPlay(playID), play.status == .processed else { continue }
-            let transitMatcher = transitMatcher.using(motion: motion)
-            var roadMatcher = roadMatcher
-            roadMatcher.motion = motion
-
-            // 曲の前後の位置（前後の曲を聴いていた間も）。電車に乗っている間を、曲で区切らずに続けて見分ける
-            // 道沿いの補正でも、曲の端を通った道を決めるのに使う
-            let nearby = surroundingLocations(of: play)
-
-            // 前に道沿い補正したルートで、電車らしい区間がなければ見分けたことにするだけ（補正し直さない）
-            let usesRails = RailMatchingSettings.isEnabled && transitMatcher.hasCandidates(source, context: nearby)
-            if play.roadMatch != nil && !usesRails {
-                play.railChecked = true
-                save()
-                continue
-            }
-
-            // 電車に乗っていた区間は線路に、歩いた区間は道に沿わせる
-            let result: TransitMatchResult
-            // 間引き・射影・線路の最短の道のりなどの計算は重いので、画面の動きを止めないよう別の所で行う
-            let (transit, roads, rails, router) = (transitMatcher, roadMatcher, railProvider, legRouter)
-            if usesRails {
-                result = await Task.detached(priority: .utility) {
-                    await transit.match(source, rails: rails, using: router, context: nearby)
-                }.value
-            } else {
-                result = await Task.detached(priority: .utility) {
-                    let road = await roads.match(source, using: router, context: nearby)
-                    return TransitMatchResult(route: road.route, matchedLegs: road.matchedLegs,
-                                              totalLegs: road.totalLegs, railStretches: 0)
-                }.value
-            }
-
-            // 待っている間に設定や状態が変わっていないか確かめてから書き込む
-            guard RoadMatchingSettings.isEnabled,
-                  let play = fetchPlay(playID), play.status == .processed else { continue }
-            if play.rawRouteData == nil { play.rawRoute = source }
-            // 道に合わせられなかった区間も、止まっていた間の揺れを抑えた形にはする（揺れたままの線を残さない）
-            if result.matchedLegs > 0 || result.route != source { play.route = result.route }
-            // 続けて聴いた前後の曲の、補正し終えた端と同じ所にする（曲の切れ目で道が途切れて見えないように）
-            joinNeighbors(of: play)
-            play.roadMatch = result.totalLegs == 0 ? .skipped
-                : result.matchedLegs == result.totalLegs ? .matched
-                : result.matchedLegs > 0 ? .partial : .unmatched
-            play.railStretchCount = result.matchedLegs > 0 ? result.railStretches : 0
-            // 線路を読めなかったときは、少し待って見分け直す（次に起動したときにも）
-            play.railChecked = !result.railsUnavailable
-            if result.railsUnavailable { railsUnavailable.append(playID) }
-            play.roadMatchedAt = Date()
-            save()
-            RecordChanges.shared.changed()
+            activeRoadBatch.removeAll()
         }
+        if roadQueue.isEmpty { roadQueue = [] }
         roadWorker = nil
-        if !railsUnavailable.isEmpty { retryRails(railsUnavailable) }
+        if railsUnavailable { retryRails() }
+    }
+
+    private func requeueRoadMatches(_ ids: ArraySlice<PersistentIdentifier>) {
+        // 設定の移行中は、移行後の候補走査が新しい順序と内容を決める。
+        guard pendingRouteChanges.isEmpty, RoadMatchingSettings.isEnabled else { return }
+        let retry = ids.filter { queuedRoadMatches.insert($0).inserted }
+        if !retry.isEmpty { roadQueue = (retry + roadQueue)[...] }
+    }
+
+    private func matchRoute(_ recordID: PersistentIdentifier, input: RouteMatchingWork.Input, generation: Int,
+                            deletions: Int) async -> RouteMatchingWork.SaveResult {
+        let container = context.container
+        let motion = MotionHistory.isEnabled ? motionHistory : nil
+        let rails = RailMatchingSettings.isEnabled ? railProvider : nil
+        let (transit, roads, router) = (transitMatcher, roadMatcher, legRouter)
+        let match = Task.detached(priority: .utility) { [weak self] () -> RouteMatchingWork.SaveResult in
+            guard let prepared = await RouteMatchingWork.prepare(
+                input: input, in: container, motionHistory: motion, transitMatcher: transit,
+                roadMatcher: roads, rails: rails, router: router
+            ), await self?.canSaveRouteMatch(generation: generation, deletions: deletions) == true
+            else { return .unchanged }
+            return prepared.save(recordID: recordID, in: container)
+        }
+        activeRouteMatch = match
+        let result = await match.value
+        activeRouteMatch = nil
+        return result
+    }
+
+    private func canSaveRouteMatch(generation: Int, deletions: Int) -> Bool {
+        generation == matchingGeneration && deletions == RecordChanges.shared.deletions && RoadMatchingSettings.isEnabled
     }
 
     private var railRetryTask: Task<Void, Never>?
@@ -451,124 +535,34 @@ final class ProcessingQueue {
     private static let railRetryDelay: Duration = .seconds(5 * 60)
 
     /// 線路を読めなかった曲を、しばらく待ってから見分け直す（電車に乗っている間に混んでいても、その日のうちに直す）
-    private func retryRails(_ playIDs: [UUID]) {
+    private func retryRails() {
         guard railRetryTask == nil else { return }
         railRetryTask = Task { [weak self] in
             try? await Task.sleep(for: Self.railRetryDelay)
             guard let self else { return }
             self.railRetryTask = nil
-            let processed = TrackPlayStatus.processed.rawValue
-            let waiting = (try? self.context.fetch(FetchDescriptor<TrackPlayRecord>(
-                predicate: #Predicate { $0.statusRaw == processed && !$0.railChecked && $0.roadMatchRaw != nil }))) ?? []
-            waiting.forEach { self.enqueueRoadMatch($0.playID) }
+            if RailMatchingSettings.isEnabled { self.enqueueUnmatchedRoutes() }
         }
     }
 
-    /// 続けて聴いたとみなす、前の曲の終わりと次の曲の始まりの間（秒）
-    private static let continuousGap: TimeInterval = 15
-    /// 端を合わせてよい距離（m）。これより離れていれば、間に記録の切れ目があったとみなして合わせない
-    private static let maxJoinShift: Double = 80
-
-    /// 前の曲の終点・次の曲の始点（道沿い補正を終えたもの）に、この曲の始点・終点を合わせる。
-    /// 後から補正した曲のほうが、先に補正し終えた隣の曲に合わせる
-    private func joinNeighbors(of play: TrackPlayRecord) {
-        guard var route = play.route, let start = play.startedAt, let end = play.endedAt else { return }
-        let processed = TrackPlayStatus.processed.rawValue
-        let id = play.playID
-        let from = start.addingTimeInterval(-3 * 3600), to = end.addingTimeInterval(3 * 3600)
-        let nearby = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
-            predicate: #Predicate { $0.statusRaw == processed && $0.roadMatchRaw != nil && $0.playID != id
-                && $0.observedAt >= from && $0.observedAt <= to }))) ?? []
-        let previous = nearby.filter { other in
-            guard let otherEnd = other.endedAt else { return false }
-            return otherEnd <= start.addingTimeInterval(1) && start.timeIntervalSince(otherEnd) <= Self.continuousGap
-        }.max { ($0.endedAt ?? .distantPast) < ($1.endedAt ?? .distantPast) }
-        let next = nearby.filter { other in
-            guard let otherStart = other.startedAt else { return false }
-            return otherStart >= end.addingTimeInterval(-1) && otherStart.timeIntervalSince(end) <= Self.continuousGap
-        }.min { ($0.startedAt ?? .distantFuture) < ($1.startedAt ?? .distantFuture) }
-        if let p = previous?.route?.segments.last?.points.last?.coordinate {
-            route = route.withStart(at: p, maxShift: Self.maxJoinShift)
+    /// 以前の補正方式からの移行をまとめ、同じ条件の走査を繰り返さない。
+    private func prepareRouteMigrations() {
+        let candidates: [(key: String, change: RouteMaintenance, enabled: Bool)] = [
+            ("sparseRouteRematchDone", .rematchSparseRoutes, true),
+            ("motionRematchDone", .rematchWithRecentMotion, MotionHistory.isEnabled),
+            ("boundaryRematchDone", .rematchRecentRoutes, RoadMatchingSettings.isEnabled),
+            ("stillnessRematchDone", .rematchRecentRoutes, RoadMatchingSettings.isEnabled),
+            ("railRecheckV2Done", .recheckRails, RailMatchingSettings.isEnabled),
+            ("railRecheckStationsDone", .recheckRails, RailMatchingSettings.isEnabled),
+            ("railRecheckGapsDone", .recheckRails, RailMatchingSettings.isEnabled),
+        ]
+        let missing = candidates.filter { $0.enabled && !UserDefaults.standard.bool(forKey: $0.key) }
+        if missing.isEmpty {
+            startRouteMaintenance()  // 前回の起動中に中断した設定変更。
+        } else {
+            let changes = missing.reduce(into: RouteMaintenance()) { $0.formUnion($1.change) }
+            scheduleRouteMaintenance(changes, migrations: Set(missing.map(\.key)))
         }
-        if let p = next?.route?.segments.first?.points.first?.coordinate {
-            route = route.withEnd(at: p, maxShift: Self.maxJoinShift)
-        }
-        if route != play.route { play.route = route }
-    }
-
-    /// 曲の前後 `contextWindow` 以内に記録した位置（曲の間の分は含めない）
-    private func surroundingLocations(of play: TrackPlayRecord) -> [TimedCoordinate] {
-        guard let start = play.startedAt, let end = play.endedAt else { return [] }
-        let window = transitMatcher.config.contextWindow
-        let from = start.addingTimeInterval(-window), to = end.addingTimeInterval(window)
-        let samples = (try? context.fetch(FetchDescriptor<LocationSample>(
-            predicate: #Predicate { $0.timestamp >= from && $0.timestamp <= to },
-            sortBy: [SortDescriptor(\.timestamp)]))) ?? []
-        return samples.filter { $0.timestamp < start || $0.timestamp > end }.map(\.timedCoordinate)
-    }
-
-    /// 曲の端を前後の位置も使って道に合わせ、続けて聴いた曲の端をそろえるようにしたので、最近（14日以内）の
-    /// ルートを一度だけ補正し直す（経路検索は1秒に1回なので、すべての記録はやり直さない。新しい順に行う）
-    private func rematchBoundariesOnce() {
-        let key = "boundaryRematchDone"
-        guard RoadMatchingSettings.isEnabled, !UserDefaults.standard.bool(forKey: key) else { return }
-        let processed = TrackPlayStatus.processed.rawValue
-        let since = Date().addingTimeInterval(-14 * 24 * 3600)
-        let plays = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
-            predicate: #Predicate { $0.statusRaw == processed && $0.roadMatchRaw != nil && $0.observedAt >= since }))) ?? []
-        for play in plays { play.roadMatch = nil }
-        save()
-        UserDefaults.standard.set(true, forKey: key)
-    }
-
-    /// 駅から駅への移動も電車の候補にした（`TransitMatcher.stationRideRanges`）ので、一度だけ見分け直す
-    private func recheckStationRidesOnce() {
-        let key = "railRecheckStationsDone"
-        guard RailMatchingSettings.isEnabled, !UserDefaults.standard.bool(forKey: key) else { return }
-        let processed = TrackPlayStatus.processed.rawValue
-        let plays = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
-            predicate: #Predicate { $0.statusRaw == processed && $0.railChecked }))) ?? []
-        for play in plays { play.railChecked = false }
-        save()
-        UserDefaults.standard.set(true, forKey: key)
-    }
-
-    /// 止まっていた間の GPS の揺れを抑えるようにした（`StillnessFilter`）ので、最近（14日）のルートを一度だけ補正し直す
-    private func rematchStillnessOnce() {
-        let key = "stillnessRematchDone"
-        guard RoadMatchingSettings.isEnabled, !UserDefaults.standard.bool(forKey: key) else { return }
-        let processed = TrackPlayStatus.processed.rawValue
-        let since = Date().addingTimeInterval(-14 * 24 * 3600)
-        let plays = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
-            predicate: #Predicate { $0.statusRaw == processed && $0.roadMatchRaw != nil && $0.observedAt >= since }))) ?? []
-        for play in plays { play.roadMatch = nil }
-        save()
-        UserDefaults.standard.set(true, forKey: key)
-    }
-
-    /// 乗っている途中の駅での長い停車・徐行・GPS の乱れで、間だけが道沿いになっていたのを直した
-    /// （`TransitMatcher.bridge` など）ので、一度だけ見分け直す
-    private func recheckRailGapsOnce() {
-        let key = "railRecheckGapsDone"
-        guard RailMatchingSettings.isEnabled, !UserDefaults.standard.bool(forKey: key) else { return }
-        let processed = TrackPlayStatus.processed.rawValue
-        let plays = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
-            predicate: #Predicate { $0.statusRaw == processed && $0.railChecked }))) ?? []
-        for play in plays { play.railChecked = false }
-        save()
-        UserDefaults.standard.set(true, forKey: key)
-    }
-
-    /// 電車の見分け方を変えた（前後の曲の位置も使う・GPS の揺れに強くした）ので、一度だけ見分け直す
-    private func recheckRailsOnce() {
-        let key = "railRecheckV2Done"
-        guard RailMatchingSettings.isEnabled, !UserDefaults.standard.bool(forKey: key) else { return }
-        let processed = TrackPlayStatus.processed.rawValue
-        let plays = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
-            predicate: #Predicate { $0.statusRaw == processed && $0.railChecked }))) ?? []
-        for play in plays { play.railChecked = false }
-        save()
-        UserDefaults.standard.set(true, forKey: key)
     }
 
     private static let noCoverageReason = "再生中の位置情報がありません"
@@ -578,7 +572,7 @@ final class ProcessingQueue {
     private static let noCoverageRetriedKey = "noCoverageRetriedThrough"
     private static let flightReason = "飛行機での移動は記録しません"
     /// これより速い平均の速さ（m/s）は飛行機とみなす
-    private static let flightSpeed: Double = 100
+    private nonisolated static let flightSpeed: Double = 100
 
     private func markFailed(_ play: TrackPlayRecord, _ reason: String) {
         play.status = .failed
@@ -587,13 +581,19 @@ final class ProcessingQueue {
         save()
     }
 
-    private func fetchPlay(_ playID: UUID) -> TrackPlayRecord? {
+    private func fetchPlay(_ playID: UUID, in context: ModelContext? = nil) -> TrackPlayRecord? {
         var descriptor = FetchDescriptor<TrackPlayRecord>(predicate: #Predicate { $0.playID == playID })
         descriptor.fetchLimit = 1
-        return try? context.fetch(descriptor).first
+        return try? (context ?? self.context).fetch(descriptor).first
     }
 
-    private func save() {
-        try? context.save()
+    @discardableResult
+    private func save() -> Bool {
+        do {
+            try RecordChanges.shared.savePlaybackChanges(in: context)
+            return true
+        } catch {
+            return false
+        }
     }
 }

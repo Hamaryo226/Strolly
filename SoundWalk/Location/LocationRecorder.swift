@@ -1,6 +1,8 @@
 import CoreLocation
 import CoreMotion
 import Foundation
+import SoundWalkCore
+import UIKit
 
 /// 位置情報の取得（常時記録）。曲を再生している間だけ連続で取り、何も再生していない間は止める。
 ///
@@ -21,11 +23,21 @@ import Foundation
 ///   なったら、すぐ最高精度に戻す
 @MainActor
 final class LocationRecorder: NSObject {
-    private let manager = CLLocationManager()
+    private lazy var manager: CLLocationManager = {
+        let manager = CLLocationManager()
+        manager.delegate = self
+        manager.activityType = .fitness
+        manager.pausesLocationUpdatesAutomatically = false
+        return manager
+    }()
     private var backgroundSession: CLBackgroundActivitySession?
-    private var continuation: AsyncStream<CLLocation>.Continuation?
+    private var continuation: AsyncStream<[CLLocation]>.Continuation?
     private(set) var isActive = true
     private var isRecording = false
+    private var isUpdatingLocation = false
+    private var needsForegroundRestart = false
+    private var appliedAuthorization: CLAuthorizationStatus?
+    private var monitorsSignificantChanges = false
 
     /// 眠っている間に大きく移動して起こされたとき（idle 中の位置の通知）
     var onWake: (() -> Void)?
@@ -36,59 +48,60 @@ final class LocationRecorder: NSObject {
     var maximumAccuracy: CLLocationAccuracy = 50
 
     /// 止まっているので GPS を弱めているか
-    private(set) var isResting = false
-    /// 再生中でも、これだけの間ほとんど動かなければ GPS を弱める（秒）
-    private let restAfter: TimeInterval = 90
+    private var isResting: Bool { restSchedule.isResting }
     /// これより動いていなければ止まっているとみなす（m）
     private let restRadius: CLLocationDistance = 20
     /// 弱めている間に、止まった地点からこれだけ離れたら動き出した（m）
     private let wakeRadius: CLLocationDistance = 40
-    /// 弱めている間に、止まった地点を届ける間隔（秒）
-    private let restBeatInterval: TimeInterval = 30
-    /// 止まっているかを測る地点と、そこに来た時刻
+    /// 止まっているかを測る地点と、次に確認する期限
     private var anchor: CLLocation?
-    private var anchorAt = Date()
+    private var restSchedule = LocationRestSchedule()
     private var restTask: Task<Void, Never>?
-    private let activityManager = CMMotionActivityManager()
+    private lazy var activityManager = CMMotionActivityManager()
     private var isWatchingActivity = false
-    /// 動きの判定が最後に「動いている」だった時刻
-    private var lastMovingActivityAt: Date?
 
-    override init() {
-        super.init()
-        manager.delegate = self
-        manager.activityType = .fitness
-        manager.pausesLocationUpdatesAutomatically = false
-    }
+    #if DEBUG
+    private static let profilesLocationUpdates = ProcessInfo.processInfo.arguments.contains("--profile-recording-location")
+    #endif
 
     var authorizationStatus: CLAuthorizationStatus { manager.authorizationStatus }
 
+    private var isAuthorized: Bool {
+        authorizationStatus == .authorizedAlways || authorizationStatus == .authorizedWhenInUse
+    }
+
     /// 「常に許可」ならバックグラウンドで起こされたときにも呼べる。
     /// 「使用中のみ許可」のときはフォアグラウンドで呼ぶこと（バックグラウンド継続の条件）
-    func start() -> AsyncStream<CLLocation> {
+    func start(active: Bool) -> AsyncStream<[CLLocation]> {
         stop()
         isRecording = true
-        let stream = AsyncStream<CLLocation> { continuation in
+        let stream = AsyncStream<[CLLocation]> { continuation in
             self.continuation = continuation
         }
-        isActive = false
-        setActive(true)
-        startRelaunchMonitoringIfAllowed()
+        isActive = active
+        appliedAuthorization = manager.authorizationStatus
+        updateRelaunchMonitoring()
+        if isAuthorized { applySamplingMode() }
         return stream
     }
 
     /// 記録中に「常に許可」へ変わったときにも呼ぶ
-    func startRelaunchMonitoringIfAllowed() {
-        guard isRecording, manager.authorizationStatus == .authorizedAlways,
-              CLLocationManager.significantLocationChangeMonitoringAvailable() else { return }
-        manager.startMonitoringSignificantLocationChanges()
+    private func updateRelaunchMonitoring() {
+        let shouldMonitor = isRecording && manager.authorizationStatus == .authorizedAlways
+            && CLLocationManager.significantLocationChangeMonitoringAvailable()
+        guard shouldMonitor != monitorsSignificantChanges else { return }
+        monitorsSignificantChanges = shouldMonitor
+        if shouldMonitor { manager.startMonitoringSignificantLocationChanges() }
+        else { manager.stopMonitoringSignificantLocationChanges() }
     }
 
     func stop() {
         isRecording = false
+        appliedAuthorization = nil
+        lastDeliveredAt = nil
         stopRestWatch()
-        manager.stopUpdatingLocation()
-        manager.stopMonitoringSignificantLocationChanges()
+        stopContinuousUpdates()
+        updateRelaunchMonitoring()
         manager.allowsBackgroundLocationUpdates = false
         manager.showsBackgroundLocationIndicator = false
         endBackgroundSession()
@@ -103,68 +116,117 @@ final class LocationRecorder: NSObject {
     /// しばらく位置が届いていないことがあるので、かけ直してすぐ今の地点を届けてもらう。
     /// 少し前に届いていれば、その点で足りるので何もしない
     func refreshFix(ifOlderThan age: TimeInterval = 5) {
-        guard isRecording, isActive else { return }
+        guard isRecording, isActive, isAuthorized else { return }
         // 弱めている間は止まった地点にいるので、その地点を今の時刻で届ける
         if isResting {
             deliverAnchor()
             return
         }
         if let lastDeliveredAt, Date().timeIntervalSince(lastDeliveredAt) < age { return }
-        manager.stopUpdatingLocation()
-        manager.startUpdatingLocation()
+        restartContinuousUpdates()
     }
 
     /// 再生中は連続で取る。再生していない間は止める（「使用中のみ」のときは精度を落として生かすだけ）
     func setActive(_ active: Bool) {
         guard isRecording, active != isActive else { return }
         isActive = active
-        if active {
+        guard isAuthorized else { return }
+        applySamplingMode()
+    }
+
+    private func applySamplingMode() {
+        if isActive {
             applyBackgroundMode()
-            isResting = false
-            anchor = nil
-            anchorAt = Date()
-            manager.desiredAccuracy = kCLLocationAccuracyBest
-            manager.distanceFilter = 5
-            startRestWatch()
+            configureActiveUpdates()
             // かけ直して、立ち止まっていてもすぐ今の地点が届くようにする
             // （届かないと、その場で聴いた曲の地点が分からない）
-            manager.stopUpdatingLocation()
-            manager.startUpdatingLocation()
-        } else if manager.authorizationStatus == .authorizedAlways {
-            stopRestWatch()
+            restartContinuousUpdates()
+        } else {
+            applyIdleMode()
+        }
+    }
+
+    private func applyIdleMode() {
+        stopRestWatch()
+        if manager.authorizationStatus == .authorizedAlways {
             // 止めて眠る。大幅な位置変化で起こしてもらう
-            manager.stopUpdatingLocation()
+            stopContinuousUpdates()
             manager.showsBackgroundLocationIndicator = false
             endBackgroundSession()
-            startRelaunchMonitoringIfAllowed()
         } else {
-            stopRestWatch()
             manager.desiredAccuracy = kCLLocationAccuracyKilometer
             manager.distanceFilter = 500
+            if !isUpdatingLocation {
+                applyBackgroundMode()
+                startContinuousUpdates()
+            }
         }
     }
 
     /// 前面に出たときに、連続の取得をかけ直す。iOS に起こされて裏で始めた取得は、そのまま裏に戻ると
     /// 眠らされることがある（電車で曲を聴いていても数分おきにしか位置が取れない）。前面で始め直しておく
     func restartInForeground() {
-        guard isRecording, isActive else { return }
+        guard isRecording, isAuthorized, needsForegroundRestart,
+              isActive || authorizationStatus == .authorizedWhenInUse else { return }
         applyBackgroundMode()
-        manager.stopUpdatingLocation()
+        restartContinuousUpdates()
+    }
+
+    private func restartContinuousUpdates() {
+        stopContinuousUpdates()
+        startContinuousUpdates()
+    }
+
+    private func stopContinuousUpdates() {
+        if isUpdatingLocation { manager.stopUpdatingLocation() }
+        isUpdatingLocation = false
+        needsForegroundRestart = false
+    }
+
+    private func startContinuousUpdates() {
         manager.startUpdatingLocation()
+        isUpdatingLocation = true
+        needsForegroundRestart = UIApplication.shared.applicationState == .background
+        #if DEBUG
+        if Self.profilesLocationUpdates {
+            AppEventLog.record("locationUpdatesStarted", "accuracy=\(manager.desiredAccuracy) distanceFilter=\(manager.distanceFilter)")
+        }
+        #endif
+    }
+
+    private func configureActiveUpdates() {
+        stopRestWatch()
+        manager.desiredAccuracy = kCLLocationAccuracyBest
+        manager.distanceFilter = 5
+        startActivityWatch()
     }
 
     /// 記録中に許可が変わったとき（「常に」になったら、表示を出さない取り方へ切り替える）
     func authorizationChanged() {
         guard isRecording else { return }
-        if isActive {
-            applyBackgroundMode()
-        } else if manager.authorizationStatus == .authorizedAlways {
-            // 「使用中のみ」の間は再生していなくても精度を落として取り続けていた。「常に」になったら止めて眠る
-            manager.stopUpdatingLocation()
+        let authorization = manager.authorizationStatus
+        let previous = appliedAuthorization
+        guard authorization != previous else { return }
+        appliedAuthorization = authorization
+        updateRelaunchMonitoring()
+        if !isAuthorized {
+            stopRestWatch()
+            lastDeliveredAt = nil
+            stopContinuousUpdates()
+            manager.allowsBackgroundLocationUpdates = false
             manager.showsBackgroundLocationIndicator = false
             endBackgroundSession()
+            return
         }
-        startRelaunchMonitoringIfAllowed()
+        if isActive {
+            applyBackgroundMode()
+            if !isUpdatingLocation {
+                configureActiveUpdates()
+                startContinuousUpdates()
+            }
+        } else {
+            applyIdleMode()
+        }
     }
 
     /// 裏で取り続けるための設定。「常に許可」なら表示を出さず、「使用中のみ」なら表示付きのセッションで続ける
@@ -175,7 +237,11 @@ final class LocationRecorder: NSObject {
             endBackgroundSession()
         } else {
             manager.showsBackgroundLocationIndicator = true
-            if backgroundSession == nil { backgroundSession = CLBackgroundActivitySession() }
+            if backgroundSession == nil {
+                // A background launch may rejoin an outstanding session.
+                backgroundSession = CLBackgroundActivitySession()
+                if UIApplication.shared.applicationState == .background { needsForegroundRestart = true }
+            }
         }
     }
 
@@ -197,26 +263,34 @@ final class LocationRecorder: NSObject {
 
     // MARK: - 止まっている間は GPS を弱める
 
-    private func startRestWatch() {
-        restTask?.cancel()
+    private func scheduleRestCheckIfNeeded() {
+        // 位置が続けて届いて期限が先に延びても、予約済みの確認を作り直さない。
+        guard restTask == nil, restSchedule.deadline != nil else { return }
         restTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(self?.restBeatInterval ?? 30))
-                guard !Task.isCancelled, let self, self.isRecording, self.isActive else { return }
-                if self.isResting {
-                    self.deliverAnchor()
-                } else if Date().timeIntervalSince(self.anchorAt) >= self.restAfter, !self.isMovingByActivity {
-                    self.enterRest()
+            let clock = ContinuousClock()
+            while !Task.isCancelled, let deadline = self?.restSchedule.deadline {
+                do { try await clock.sleep(until: deadline, tolerance: .seconds(1)) }
+                catch { return }
+                guard !Task.isCancelled, let self else { return }
+                guard self.isRecording, self.isActive, self.isAuthorized else {
+                    self.restTask = nil
+                    return
+                }
+                switch self.restSchedule.action(at: clock.now) {
+                case .reduceAccuracy: self.enterRest()
+                case .repeatAnchor: self.deliverAnchor()
+                case nil: break
                 }
             }
+            if !Task.isCancelled { self?.restTask = nil }
         }
-        startActivityWatch()
     }
 
     private func stopRestWatch() {
         restTask?.cancel()
         restTask = nil
-        isResting = false
+        anchor = nil
+        restSchedule = LocationRestSchedule()
         if isWatchingActivity {
             activityManager.stopActivityUpdates()
             isWatchingActivity = false
@@ -231,20 +305,14 @@ final class LocationRecorder: NSObject {
             guard let activity, activity.confidence != .low,
                   activity.walking || activity.running || activity.cycling || activity.automotive else { return }
             MainActor.assumeIsolated {
-                guard let self else { return }
-                self.lastMovingActivityAt = Date()
+                guard let self, self.isWatchingActivity else { return }
+                self.restSchedule.observeMovement(at: .now)
                 if self.isResting { self.leaveRest("motion") }
             }
         }
     }
 
-    private var isMovingByActivity: Bool {
-        guard let lastMovingActivityAt else { return false }
-        return Date().timeIntervalSince(lastMovingActivityAt) < restAfter
-    }
-
     private func enterRest() {
-        isResting = true
         manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
         manager.distanceFilter = 25
         AppEventLog.record("gps", "rest")
@@ -252,13 +320,14 @@ final class LocationRecorder: NSObject {
 
     private func leaveRest(_ reason: String) {
         guard isResting else { return }
-        isResting = false
-        anchorAt = Date()
+        restSchedule.leaveRest(at: .now)
+        restTask?.cancel()
+        restTask = nil
+        scheduleRestCheckIfNeeded()
         manager.desiredAccuracy = kCLLocationAccuracyBest
         manager.distanceFilter = 5
         // かけ直して、すぐ正確な地点を届けてもらう
-        manager.stopUpdatingLocation()
-        manager.startUpdatingLocation()
+        restartContinuousUpdates()
         AppEventLog.record("gps", "precise \(reason)")
     }
 
@@ -269,7 +338,7 @@ final class LocationRecorder: NSObject {
         let location = CLLocation(coordinate: anchor.coordinate, altitude: anchor.altitude,
                                   horizontalAccuracy: anchor.horizontalAccuracy, verticalAccuracy: anchor.verticalAccuracy,
                                   course: -1, speed: 0, timestamp: now)
-        continuation?.yield(location)
+        continuation?.yield([location])
         lastDeliveredAt = now
     }
 
@@ -290,7 +359,8 @@ final class LocationRecorder: NSObject {
         guard location.horizontalAccuracy <= maximumAccuracy else { return false }
         if let anchor, location.distance(from: anchor) <= restRadius { return true }
         anchor = location
-        anchorAt = Date()
+        restSchedule.setAnchor(at: .now)
+        scheduleRestCheckIfNeeded()
         return true
     }
 
@@ -298,22 +368,32 @@ final class LocationRecorder: NSObject {
         backgroundSession?.invalidate()
         backgroundSession = nil
     }
+
+    private func acceptsFix(_ location: CLLocation) -> Bool {
+        guard location.horizontalAccuracy >= 0 else { return false }
+        onFix?(location)
+        if isActive {
+            guard observeMovement(location) else { return false }
+        } else if location.horizontalAccuracy > maximumAccuracy {
+            return false
+        }
+        lastDeliveredAt = location.timestamp
+        return true
+    }
 }
 
 extension LocationRecorder: CLLocationManagerDelegate {
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         MainActor.assumeIsolated {
+            guard isRecording else { return }
             if !isActive { onWake?() }
-            for location in locations where location.horizontalAccuracy >= 0 {
-                onFix?(location)
-                if isActive, isRecording {
-                    guard observeMovement(location) else { continue }
-                } else if location.horizontalAccuracy > maximumAccuracy {
-                    continue
-                }
-                continuation?.yield(location)
-                lastDeliveredAt = location.timestamp
+            // 複数の位置が一度に届いたときは、順番を保ったまま同じまとまりで保存側へ渡す。
+            if locations.count == 1 {
+                if acceptsFix(locations[0]) { continuation?.yield(locations) }
+                return
             }
+            let accepted = locations.filter(acceptsFix)
+            if !accepted.isEmpty { continuation?.yield(accepted) }
         }
     }
 

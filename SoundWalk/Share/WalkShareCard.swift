@@ -6,7 +6,7 @@ import SwiftUI
 /// 道は1色（アプリのルートの青）で描く
 struct WalkShareData {
     /// 地図に描く1曲の道
-    struct Song {
+    struct Song: Sendable {
         let title: String
         let artist: String
         var artworkURL: URL?
@@ -58,14 +58,14 @@ struct WalkShareData {
     func color(_ index: Int) -> Color { singleColor ? Self.routeColor : RoutePalette.color(at: index) }
 
     /// 1日の記録の画面の曲（聴いた順）とルートから作る
-    init(day: Date, plays: [TrackPlayRecord], routes: [DayRoute], timeSpan: String?) {
+    init(day: Date, plays: [DayRecordPlay], routes: [DayRoute], distanceMeters: Double, timeSpan: String?) {
         let byID = Dictionary(routes.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let songs = plays.enumerated().map { index, play in
             let route = byID[play.playID]
             return Song(title: play.title, artist: play.artist, artworkURL: play.artworkURL,
                         colorIndex: route?.colorIndex ?? index, trackID: play.trackID, lines: route?.lines ?? [])
         }
-        self.init(day: day, songs: songs, distanceMeters: plays.compactMap(\.distanceMeters).reduce(0, +), timeSpan: timeSpan)
+        self.init(day: day, songs: songs, distanceMeters: distanceMeters, timeSpan: timeSpan)
     }
 
     /// 1日の散歩（聴いた順の曲）
@@ -128,16 +128,7 @@ enum WalkShareMap {
 
     /// avoid: 印を置かない所（上に重ねる日付の板など）
     static func render(_ data: WalkShareData, size: CGSize, dark: Bool, maxPins: Int, avoid: CGRect = .null) async -> Rendered? {
-        var rect = MKMapRect.null
-        for song in data.songs {
-            for line in song.lines {
-                for p in line {
-                    let point = MKMapPoint(p.clCoordinate)
-                    rect = rect.union(MKMapRect(x: point.x, y: point.y, width: 1, height: 1))
-                }
-            }
-        }
-        guard !rect.isNull else { return nil }
+        guard let rect = RouteMapBounds.covering(data.songs.lazy.flatMap(\.lines)) else { return nil }
         // 印のジャケットが上にはみ出さないよう、上を広めに空ける
         let padX = rect.width * 0.2 + 300
         let padY = rect.height * 0.2 + 300
@@ -148,7 +139,7 @@ enum WalkShareMap {
         options.scale = 3
         options.traitCollection = UITraitCollection(userInterfaceStyle: dark ? .dark : .light)
         options.pointOfInterestFilter = .excludingAll
-        guard let shot = try? await MKMapSnapshotter(options: options).start() else { return nil }
+        guard let shot = await RouteSnapshot.capture(options) else { return nil }
 
         let image = UIGraphicsImageRenderer(size: size).image { context in
             shot.image.draw(at: .zero)
@@ -158,9 +149,13 @@ enum WalkShareMap {
             // 縁取り（全部の線の下に先に描き、線が交わっても色の線が途切れないように）
             cg.setStrokeColor(UIColor.white.withAlphaComponent(dark ? 0.75 : 0.95).cgColor)
             cg.setLineWidth(8)
-            for song in data.songs { stroke(song.lines, in: cg, shot: shot) }
+            for song in data.songs {
+                guard !Task.isCancelled else { return }
+                stroke(song.lines, in: cg, shot: shot)
+            }
             cg.setLineWidth(4.5)
             for song in data.songs {
+                guard !Task.isCancelled else { return }
                 cg.setStrokeColor(UIColor(data.color(song.colorIndex)).cgColor)
                 stroke(song.lines, in: cg, shot: shot)
             }
@@ -177,6 +172,7 @@ enum WalkShareMap {
                 cg.strokeEllipse(in: circle.insetBy(dx: 1, dy: 1))
             }
         }
+        guard !Task.isCancelled else { return nil }
         return Rendered(image: image, pins: pins(data, shot: shot, size: size, max: maxPins, avoid: avoid))
     }
 
@@ -446,8 +442,9 @@ struct WalkShareView: View {
     @State private var artworks: [URL: UIImage] = [:]
     @State private var tint: Color = .gray
     /// 撮った地図（形と、昼・夜の色ごと。選び直したときに撮り直さない）
-    @State private var maps: [String: WalkShareMap.Rendered] = [:]
-    @State private var image: UIImage?
+    @State private var maps: [ShareCardRenderSelection.Map: WalkShareMap.Rendered] = [:]
+    @State private var failedMap: ShareCardRenderSelection.Map?
+    @State private var rendered: ShareCardRenderSelection.Image?
     @State private var loaded = false
 
     @MainActor
@@ -455,11 +452,23 @@ struct WalkShareView: View {
         ShareSheetPresenter.present { close in WalkShareView(data: data, onClose: close) }
     }
 
+    private var selection: ShareCardRenderSelection { .init(format: format, style: style) }
+    private var mapRequest: ShareCardRenderSelection.Map? { loaded && data.hasRoute ? selection.map : nil }
+
+    private var readySelection: ShareCardRenderSelection? {
+        guard loaded else { return nil }
+        if let mapRequest, maps[mapRequest] == nil, failedMap != mapRequest { return nil }
+        return selection
+    }
+
     var body: some View {
+        let mapRequest = mapRequest
+        let readySelection = readySelection
         NavigationStack {
             ScrollView {
                 VStack(spacing: 24) {
-                    ShareCardPreviewImage(image: image, format: format)
+                    ShareCardImagePreview(format: format, selection: readySelection, source: .walk,
+                                          rendered: $rendered, card: makeCard)
                         .frame(maxHeight: 420)
                         .padding(.horizontal, format == .square ? 24 : 60)
                     ShareCardOptions(format: $format, style: $style, tint: tint)
@@ -469,16 +478,14 @@ struct WalkShareView: View {
             }
             .background(Color(uiColor: .systemGroupedBackground))
             .safeAreaInset(edge: .bottom) {
-                Button {
-                    if let image { ActivityShare.present(image: image, title: data.shareTitle, url: nil) }
-                } label: {
-                    Label("画像を共有", systemImage: "square.and.arrow.up")
+                ShareCardExportButton(selection: readySelection, rendered: rendered, source: .walk,
+                                      title: data.shareTitle, card: makeCard) { preparing in
+                    Label(preparing ? "画像を準備中…" : "画像を共有", systemImage: "square.and.arrow.up")
                         .font(.headline)
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
-                .disabled(image == nil)
                 .padding(.horizontal, 20)
                 .padding(.vertical, 12)
                 .background(Color(uiColor: .systemGroupedBackground))
@@ -490,10 +497,13 @@ struct WalkShareView: View {
             }
         }
         .task { await load() }
-        .task(id: "\(format)-\(style)") { await render() }
+        .task(id: mapRequest) {
+            if let mapRequest { await prepareMap(mapRequest) }
+        }
     }
 
     private func load() async {
+        guard !loaded else { return }
         // 最初は画面の明るさに合わせる
         style = colorScheme == .dark ? .dark : .light
         // ジャケットの URL がない曲は、カタログから読み直す（多すぎるときは、画像に出しやすい前のほうの曲だけ）
@@ -506,44 +516,54 @@ struct WalkShareView: View {
                 if let url { urls[id] = url }
             }
         }
+        guard !Task.isCancelled else { return }
         data.fill(artwork: urls)
-        await loadArtworks(data.artworkURLs)
-        // 背景のぼかしには大きめのジャケット
-        if let first = data.artworkURLs.first, let large = await ArtworkCache.shared.image(first, pixels: 800) {
-            artworks[first] = large
-        }
-        tint = ShareTint.color(of: data.artworkURLs.first.flatMap { artworks[$0] }, fallbackKey: data.title)
+        let artworkURLs = data.artworkURLs
+        await loadArtworks(artworkURLs, background: artworkURLs.first)
+        guard !Task.isCancelled else { return }
+        tint = ShareTint.color(of: artworkURLs.first.flatMap { artworks[$0] }, fallbackKey: data.title)
         loaded = true
-        await render()
     }
 
     /// まだ読んでいないジャケットを、まとめて読む
-    private func loadArtworks(_ urls: [URL]) async {
+    private func loadArtworks(_ urls: [URL], background: URL? = nil) async {
         let missing = Set(urls).subtracting(artworks.keys)
+        guard !missing.isEmpty, !Task.isCancelled else { return }
         await withTaskGroup(of: (URL, UIImage?).self) { group in
             for url in missing {
-                group.addTask { (url, await ArtworkCache.shared.image(url, pixels: 360)) }
+                group.addTask {
+                    if url == background, let large = await ArtworkCache.shared.image(url, pixels: 800) {
+                        return (url, large)
+                    }
+                    return (url, await ArtworkCache.shared.image(url, pixels: 360))
+                }
             }
             for await (url, image) in group {
+                guard !Task.isCancelled else { return }
                 if let image { artworks[url] = image }
             }
         }
     }
 
-    private func render() async {
-        guard loaded else { return }
-        let format = format, style = style
-        let key = "\(format)-\(style.isDark)"
-        if maps[key] == nil, data.hasRoute,
-           let map = await WalkShareMap.render(data, size: WalkShareCard.mapSize(format), dark: style.isDark,
-                                               maxPins: WalkShareCard.maxPins(format), avoid: WalkShareCard.pinAvoid(format)) {
-            maps[key] = map
+    private func prepareMap(_ request: ShareCardRenderSelection.Map) async {
+        guard !Task.isCancelled, request == mapRequest, maps[request] == nil else { return }
+        if failedMap == request { failedMap = nil }
+        let format = request.format
+        let map = await WalkShareMap.render(data, size: WalkShareCard.mapSize(format), dark: request.isDark,
+                                            maxPins: WalkShareCard.maxPins(format), avoid: WalkShareCard.pinAvoid(format))
+        guard !Task.isCancelled, request == mapRequest else { return }
+        // 地図を撮ってから、その地図の印で使うジャケットを読む。
+        await loadArtworks(map?.pins.compactMap(\.artworkURL) ?? [])
+        guard !Task.isCancelled, request == mapRequest else { return }
+        if let map {
+            maps[request] = map
+        } else {
+            failedMap = request
         }
-        // 地図の上の印のジャケット（地図を撮ってみるまで、どの曲に印を立てるか分からない）
-        await loadArtworks(maps[key]?.pins.compactMap(\.artworkURL) ?? [])
-        // 撮っている間に選び直していたら、新しいほうで描く
-        guard format == self.format, style == self.style else { return }
-        image = ShareCardRenderer.image(WalkShareCard(data: data, map: maps[key], artworks: artworks, tint: tint,
-                                                      style: style, format: format), format: format)
+    }
+
+    private func makeCard(_ selection: ShareCardRenderSelection) -> WalkShareCard {
+        WalkShareCard(data: data, map: maps[selection.map], artworks: artworks, tint: tint,
+                      style: selection.style, format: selection.format)
     }
 }

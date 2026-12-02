@@ -19,6 +19,31 @@ final class PlaybackTrackerTests: XCTestCase {
         assertRunsAreContiguous(events)
     }
 
+    func testArtworkArrivingAfterPlaybackStartsIsKeptWithoutSplittingThePlay() throws {
+        let start = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        var tracker = PlaybackTracker(recordingStartedAt: start)
+        var track = TrackInfo(id: "library-track", title: "Song", artist: "Artist", durationMs: 10_000)
+        _ = tracker.ingest(.init(observedAt: start, content: .track(track), isPlaying: true))
+        let playID = try XCTUnwrap(tracker.nowPlaying?.playID)
+        XCTAssertNil(tracker.nowPlaying?.track.artworkURL)
+
+        let artwork = try XCTUnwrap(URL(string: "https://example.com/cover.jpg"))
+        track.artworkURL = artwork
+        let updated = tracker.ingest(.init(observedAt: start + 4, content: .track(track), progressMs: 4_000, isPlaying: true))
+        XCTAssertTrue(updated.isEmpty)
+        XCTAssertEqual(tracker.nowPlaying?.playID, playID)
+        XCTAssertEqual(tracker.nowPlaying?.track.artworkURL, artwork)
+
+        track.artworkURL = nil
+        let events = tracker.ingest(.init(observedAt: start + 10, content: .track(track), progressMs: 10_000))
+        let completed = try XCTUnwrap(completedPlays(events).first)
+        XCTAssertEqual(completed.playID, playID)
+        XCTAssertEqual(completed.track.artworkURL, artwork)
+        XCTAssertEqual(completed.runs.count, 1)
+        XCTAssertEqual(completed.startedAt, start)
+        XCTAssertEqual(completed.endedAt, start + 10)
+    }
+
     func testPauseIsAllowedAndSplitsRuns() throws {
         let events = simulate(queue: [A, B], actions: [(40, .pause), (100, .resume)], until: 500)
         XCTAssertEqual(outcomes(events), [.completed("A"), .completed("B")])

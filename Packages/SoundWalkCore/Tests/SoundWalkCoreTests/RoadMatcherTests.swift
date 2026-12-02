@@ -105,6 +105,30 @@ private struct DeadEndRouter: LegRouter {
     }
 }
 
+private actor DelayedRoadRouter: LegRouter {
+    private let started: XCTestExpectation
+    private var waiting: CheckedContinuation<Void, Never>?
+    private var released = false
+    private(set) var requestCount = 0
+
+    init(started: XCTestExpectation) { self.started = started }
+
+    func route(from start: GeoPoint, to end: GeoPoint) async throws -> [GeoPoint]? {
+        requestCount += 1
+        if requestCount == 1 {
+            started.fulfill()
+            if !released { await withCheckedContinuation { waiting = $0 } }
+        }
+        return nil
+    }
+
+    func release() {
+        released = true
+        waiting?.resume()
+        waiting = nil
+    }
+}
+
 final class RoadMatcherTests: XCTestCase {
     private let matcher = RoadMatcher()
 
@@ -115,6 +139,21 @@ final class RoadMatcherTests: XCTestCase {
 
     private func position(_ points: [TimedCoordinate], at t: Date) -> GeoPoint {
         PlayRoute.interpolate(points, at: t)!
+    }
+
+    func testCancellationDuringDirectionsStopsFurtherRequests() async {
+        let input = route(Street.walk().gps)
+        let firstRequest = expectation(description: "first walking directions request")
+        let router = DelayedRoadRouter(started: firstRequest)
+        let work = Task { [matcher] in await matcher.match(input, using: router) }
+        await fulfillment(of: [firstRequest], timeout: 3)
+        work.cancel()
+        await router.release()
+        let result = await work.value
+        let requests = await router.requestCount
+
+        XCTAssertEqual(requests, 1)
+        XCTAssertEqual(result, RoadMatchResult(route: input, matchedLegs: 0, totalLegs: 0))
     }
 
     /// 建物の中・地下を歩いて位置が届かなかった間は、両端とその間の時間から道を選んでつなぐ（直線のままにしない）
@@ -426,5 +465,30 @@ final class LineSimplifierTests: XCTestCase {
         let simplified = LineSimplifier.simplify(east + north, toleranceMeters: 2)
         XCTAssertEqual(simplified.count, 3)
         XCTAssertEqual(simplified[1], east.last)
+    }
+
+    func testCancelsWhileSimplifyingALine() {
+        let line = (0..<5_000).map {
+            GeoPoint(latitude: $0.isMultiple(of: 2) ? 35 : 35.0001, longitude: 139 + Double($0) * 0.00001)
+        }
+        var checks = 0
+        XCTAssertThrowsError(try LineSimplifier.simplify(line, toleranceMeters: 2) {
+            checks += 1
+            if checks == 3 { throw CancellationError() }
+        }) { error in
+            XCTAssertTrue(error is CancellationError)
+            XCTAssertEqual(checks, 3)
+        }
+    }
+
+    func testKeepsTheSameBoundaryAndFirstTiedPointWithCoincidentEndpoints() {
+        let origin = GeoPoint(latitude: 35, longitude: 139)
+        let peak = GeoPoint(latitude: 35.0001, longitude: 139.0001)
+        let line = [origin, peak, peak, origin]
+        let offset = Geo.Plane(origin: origin).xy(peak)
+        let distance = hypot(offset.x, offset.y)
+        XCTAssertEqual(Geo.douglasPeucker(line, tolerance: distance), [0, 3])
+        XCTAssertEqual(Geo.douglasPeucker(line, tolerance: distance.nextDown), [0, 1, 3])
+        XCTAssertEqual(Geo.douglasPeucker(line, tolerance: distance.nextUp), [0, 3])
     }
 }

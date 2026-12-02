@@ -24,21 +24,25 @@ final class RecordingCoordinator {
     private(set) var isPausedAtHome = false
     private var recordingCrossfade: TimeInterval = 0
     /// 今日歩いた軌跡（地図に薄く描く）。間が空いたところで分ける
-    private(set) var trail: [[CLLocationCoordinate2D]] = []
-    /// 地図に描く軌跡（trail の点を、見た目が変わらない程度に減らしたもの。地図の描き直しを軽くする）。
-    /// 位置が来るたびに作り直すのは、伸びていく最後の線だけ
-    private(set) var displayTrail: [[CLLocationCoordinate2D]] = []
-    /// 軌跡の点を省くときの誤差（メートル）
-    private static let trailSimplifyMeters: Double = 2
+    @ObservationIgnored private var trail = RecordingTrail(limit: RecordingCoordinator.maxTrailPoints, gap: RecordingCoordinator.trailGap)
+    private(set) var displayTrail: [RecordingTrailStroke] = []
 
     private let context: ModelContext
+    private let inputWriter: RecordingInputWriter
+    @ObservationIgnored private var inputRevision = 0
+    @ObservationIgnored private var submittedInputRevision = 0
+    @ObservationIgnored private var committedInputRevision = 0
+    @ObservationIgnored private var observedInputSaves = 0
+    @ObservationIgnored private var inputSaveError: String?
+    @ObservationIgnored private var pendingLocationSave: Task<Void, Never>?
     private var source: any MusicSource
     private let processingQueue: ProcessingQueue
     private let locationRecorder: LocationRecorder
+    private let checkpoints: RecordingCheckpoints
     private var tracker: PlaybackTracker?
     private var session: RecordingSession?
     private var locationTask: Task<Void, Never>?
-    private var playbackTask: Task<Void, Never>?
+    private let playbackSampler = PlaybackSampler()
     /// 再生状態が届かなくなっていないか見張る
     private var watchdogTask: Task<Void, Never>?
     /// 最後に再生状態が届いた時刻
@@ -52,34 +56,29 @@ final class RecordingCoordinator {
     /// 最後に残した再生状態（残す間隔を決める）
     private var lastStoredSnapshot: PlaybackSnapshot?
     private var lastPlayingAt: Date?
-    private var lastSavedAt = Date.distantPast
-    /// 位置だけ届いている間（ログイン前・通信できない間）の保存間隔
-    private let locationSaveInterval: TimeInterval = 30
+    /// 再生状態が変わらない間にも、受け取った位置はここまでに保存する。
+    private static let locationSaveInterval: Duration = .seconds(30)
 
     /// 何も再生しなくなってから位置の取得を止めるまで（一時停止をはさんでもすぐには止めない）
     private let preciseHoldInterval: TimeInterval = 60
     /// 軌跡を分ける間隔
-    private let trailGap: TimeInterval = 120
-    private let maxTrailPoints = 5000
-
-    /// 曲の始まりと終わりの間で位置を取り直す所（曲の長さに対する割合）。始点・終点だけだと、位置が
-    /// あまり届かなかった曲は2点を結ぶしかなく、道の補正もどの道を通ったか決めにくい。間に3点あれば、
-    /// 区切った区間ごとに道を選べる
-    private let checkpointFractions: [Double] = [0.25, 0.5, 0.75]
-    private var checkpointTask: Task<Void, Never>?
-    /// 区切りの点を取っている再生と、取り終えた区切り
-    private var checkpointPlayID: UUID?
-    private var checkpointsDone: Set<Int> = []
+    private static let trailGap: TimeInterval = 120
+    private static let maxTrailPoints = 5000
 
     init(context: ModelContext, source: any MusicSource, processingQueue: ProcessingQueue,
          locationRecorder: LocationRecorder) {
         self.context = context
+        self.inputWriter = RecordingInputWriter(container: context.container)
         self.source = source
         self.processingQueue = processingQueue
         self.locationRecorder = locationRecorder
+        checkpoints = RecordingCheckpoints { [weak locationRecorder] in locationRecorder?.refreshFix() }
         HomePresence.shared.onChange = { [weak self] in self?.homePresenceChanged() }
         locationRecorder.onFix = { HomePresence.shared.observe($0) }
-
+        processingQueue.prepareLocationInputs = { [weak self] in
+            guard let self else { return }
+            try await self.flushInputs()
+        }
     }
 
     func start(crossfade: TimeInterval) {
@@ -93,6 +92,7 @@ final class RecordingCoordinator {
         tracker = PlaybackTracker(recordingStartedAt: now, config: TrackerConfig(crossfade: crossfade))
         isRecording = true
         lastError = nil
+        lastStoredSnapshot = nil
         lastSnapshotWasIdle = false
         // 起動時点で再生中かもしれないので高精度から始め、何も再生していなければ落とす
         lastPlayingAt = now
@@ -100,11 +100,12 @@ final class RecordingCoordinator {
         locationRecorder.onWake = { [weak self] in self?.woke() }
         loadTodayTrail()
 
-        let locations = locationRecorder.start()
+        let locations = locationRecorder.start(active: !isPausedAtHome)
         setLocating(!isPausedAtHome)
+        if isPausedAtHome { HomePresence.shared.refreshHomeState(reusingRecent: true) }
         locationTask = Task { [weak self] in
-            for await location in locations {
-                self?.record(location)
+            for await batch in locations {
+                self?.record(batch)
             }
         }
 
@@ -122,7 +123,8 @@ final class RecordingCoordinator {
         watchdogTask = Task { [weak self] in
             var lastTick = Date()
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(10))
+                do { try await Task.sleep(for: .seconds(10)) }
+                catch { return }
                 // 10秒ごとのはずが大きく空いた＝その間 iOS に眠らされていた（開発用のログに残す）
                 let slept = Date().timeIntervalSince(lastTick) - 10
                 if slept > 50 { AppEventLog.record("suspended", "seconds=\(Int(slept))") }
@@ -168,30 +170,24 @@ final class RecordingCoordinator {
     }
 
     private func startPlayback() {
-        playbackTask?.cancel()
-        let snapshots = source.snapshots()
-        playbackTask = Task { [weak self] in
-            for await snapshot in snapshots {
-                self?.handle(snapshot)
-            }
-            // ストリームが終わった＝アクセスが取り消されたなど
-            if let self, self.isRecording, !Task.isCancelled {
-                self.lastError = "再生情報を取得できなくなりました。ミュージックへのアクセスを確かめてください"
-            }
-        }
+        playbackSampler.start(source: source) { [weak self] in self?.handle($0) }
+    }
+
+    /// 操作後の1回分を現在の監視に予約する。
+    func refreshPlayback(after delay: DispatchTimeInterval = .nanoseconds(0)) {
+        playbackSampler.refresh(after: delay)
     }
 
     func stop() {
         guard isRecording else { return }
-        playbackTask?.cancel()
+        playbackSampler.stop()
         locationTask?.cancel()
         watchdogTask?.cancel()
         watchdogTask = nil
-        checkpointTask?.cancel()
-        checkpointTask = nil
-        playbackTask = nil
+        checkpoints.reset()
         locationTask = nil
         locationRecorder.stop()
+        flushWhenBackgrounding()
         endWakeTask()
         AppEventLog.record("recordingStopped")
 
@@ -267,24 +263,28 @@ final class RecordingCoordinator {
         tracker = PlaybackTracker(recordingStartedAt: next.startedAt, config: TrackerConfig(crossfade: recordingCrossfade))
         lastStoredSnapshot = nil
         lastSnapshotWasIdle = false
-        lastTrailAt = nil
-        checkpointTask?.cancel()
+        trail.endLine()
+        startsNewTrailLine = true
+        checkpoints.reset()
         isPausedAtHome = paused
         setLocating(!paused)
         save()
     }
 
     /// 前面に出たとき。裏で起こされて始めた位置の連続取得を、前面でかけ直す
-    func appBecameActive() {
-        if displayTrailIsStale {
-            refreshDisplayTrail(all: true)
-            displayTrailIsStale = false
-        }
+    func appBecameActive(refreshPlayback: Bool, reloadTrail: Bool) {
+        loadTodayTrail(force: reloadTrail && trailRead == nil)
+        renderTrailIfNeeded()
         guard isRecording else { return }
-        HomePresence.shared.requestFix()
+        HomePresence.shared.refreshHomeState()
         locationRecorder.restartInForeground()
         // 裏にいた間に曲が変わっていても、次の読み取り（2秒ごと）を待たずにすぐ今の曲を読む
-        restartPlayback()
+        if lastError != nil { restartPlayback() }
+        else if refreshPlayback { self.refreshPlayback() }
+    }
+
+    func appNoLongerActive() {
+        cancelTrailRender()
     }
 
     private func updatePrecision(with snapshot: PlaybackSnapshot) {
@@ -295,7 +295,6 @@ final class RecordingCoordinator {
                   snapshot.observedAt.timeIntervalSince(lastPlayingAt ?? .distantPast) > preciseHoldInterval {
             setLocating(false)
         }
-        endWakeTask()
     }
 
     // MARK: - 眠っている間に起こされたとき
@@ -310,7 +309,7 @@ final class RecordingCoordinator {
         wakeTask = UIApplication.shared.beginBackgroundTask(withName: "CheckPlayback") { [weak self] in
             self?.endWakeTask()
         }
-        restartPlayback()  // 次の周期を待たずにすぐ確かめる
+        refreshPlayback()  // 次の周期を待たずにすぐ確かめる
     }
 
     private func endWakeTask() {
@@ -324,109 +323,204 @@ final class RecordingCoordinator {
     /// 日付が変わっていたら、今日の軌跡を読み直す（前の日の足跡を今日の地図に残さない）。
     /// 記録はずっと続くので、日をまたいでも記録を始め直さない。前面に戻ったときにも呼ぶ
     func refreshTrailIfNewDay() {
-        guard let trailDay, !Calendar.current.isDateInToday(trailDay) else { return }
+        guard let trailDay, Calendar.current.dateInterval(of: .day, for: .now) != trailDay else { return }
         loadTodayTrail()
+        WidgetBridge.refreshCountsIfNeeded()
     }
 
-    /// 今の軌跡がどの日のものか
-    private var trailDay: Date?
+    @ObservationIgnored private var trailDay: DateInterval?
+    @ObservationIgnored private var trailHasLoadedHistory = false
+    @ObservationIgnored private var trailRead: TrailRead?
+    @ObservationIgnored private var startsNewTrailLine = false
+
+    /// ストアの読み出しを予約したあとに届いた位置。保存の順序や線を分ける指示もこの順で反映する。
+    private struct TrailRead {
+        struct Update {
+            let point: TimedCoordinate
+            let startsNewLine: Bool
+        }
+
+        let id = UUID()
+        var updates: ArraySlice<Update> = []
+
+        mutating func append(_ point: TimedCoordinate, startsNewLine: Bool, limit: Int) {
+            updates.append(Update(point: point, startsNewLine: startsNewLine))
+            if updates.count > limit {
+                updates.removeFirst()
+                if updates.startIndex >= limit { updates = Array(updates)[...] }
+            }
+        }
+    }
 
     /// 今日の軌跡を読み直す（記録を消したとき）
-    func reloadTodayTrail() {
-        loadTodayTrail()
+    func reloadTodayTrail(clearDisplayed: Bool = false) {
+        loadTodayTrail(force: true, clearDisplayed: clearDisplayed)
     }
 
-    private func loadTodayTrail() {
-        let from = Calendar.current.startOfDay(for: Date())
-        trailDay = from
-        let descriptor = FetchDescriptor<LocationSample>(
-            predicate: #Predicate { $0.timestamp >= from },
-            sortBy: [SortDescriptor(\.timestamp)])
-        trail = []
-        lastTrailAt = nil
-        for sample in (try? context.fetch(descriptor)) ?? [] {
-            appendTrail(CLLocationCoordinate2D(latitude: sample.latitude, longitude: sample.longitude),
-                        at: sample.timestamp, refreshDisplay: false)
+    private func loadTodayTrail(force: Bool = false, clearDisplayed: Bool = false) {
+        guard let day = Calendar.current.dateInterval(of: .day, for: .now) else { return }
+        let newDay = trailDay != day
+        if force || newDay || clearDisplayed {
+            cancelTrailRender()
+            trailRead = nil
+            trailHasLoadedHistory = false
         }
-        refreshDisplayTrail(all: true)
-    }
 
-    /// 地図に描く軌跡を作り直す。all でなければ、最後の線だけ（線の数が変わったときは全部）
-    private func refreshDisplayTrail(all: Bool) {
-        func simplified(_ line: [CLLocationCoordinate2D]) -> [CLLocationCoordinate2D] {
-            LineSimplifier.simplify(line.map { GeoPoint(latitude: $0.latitude, longitude: $0.longitude) },
-                                    toleranceMeters: Self.trailSimplifyMeters)
-                .map(\.clCoordinate)
+        if newDay || clearDisplayed {
+            trail = RecordingTrail(limit: Self.maxTrailPoints, gap: Self.trailGap)
+            if !displayTrail.isEmpty { displayTrail = [] }
         }
-        if all || displayTrail.count != trail.count || displayTrail.isEmpty {
-            displayTrail = trail.map(simplified)
-        } else if let last = trail.last {
-            displayTrail[displayTrail.count - 1] = simplified(last)
+        trailDay = day
+        // 記録・保存には表示用の履歴が不要。地図を開いたときだけ読み込む。
+        guard trailViewers > 0, UIApplication.shared.applicationState == .active,
+              !trailHasLoadedHistory, trailRead == nil else { return }
+        cancelTrailRender()
+        let read = TrailRead()
+        trailRead = read
+        // 読み出しをキューに入れた後の位置は、上のメモリ側の更新にだけ記録する。
+        inputWriter.readTrail(day: day, limit: Self.maxTrailPoints, gap: Self.trailGap) { [weak self] loaded in
+            self?.finishTrailRead(id: read.id, day: day, loaded: loaded)
         }
     }
 
-    private var lastTrailAt: Date?
+    #if DEBUG
+    func latestTrailCoordinate() async -> CLLocationCoordinate2D? {
+        guard let day = Calendar.current.dateInterval(of: .day, for: .now) else { return nil }
+        if trailDay == day, trailHasLoadedHistory { return trail.segments.last?.points.last?.clCoordinate }
+        return await withCheckedContinuation { continuation in
+            inputWriter.readTrail(day: day, limit: 1, gap: Self.trailGap) { loaded in
+                continuation.resume(returning: loaded?.segments.last?.points.last?.clCoordinate)
+            }
+        }
+    }
+    #endif
+
+    private func finishTrailRead(id: UUID, day: DateInterval, loaded: RecordingTrail?) {
+        guard let read = trailRead, read.id == id else { return }
+        trailRead = nil
+        guard Calendar.current.dateInterval(of: .day, for: .now) == day else {
+            loadTodayTrail()
+            return
+        }
+        if var loaded {
+            for update in read.updates {
+                if update.startsNewLine { loaded.endLine() }
+                loaded.append(update.point)
+            }
+            if startsNewTrailLine { loaded.endLine() }
+            trail = loaded
+            trailHasLoadedHistory = true
+        }
+        requestTrailRender()
+    }
+
     /// ウィジェットに最後に渡した今の曲
     private var widgetSentNowPlaying: NowPlaying?
-    /// 裏にいる間に軌跡が伸びて、地図に描く線がまだ追いついていない
-    private var displayTrailIsStale = false
+    @ObservationIgnored private var trailRenderTask: Task<Void, Never>?
+    @ObservationIgnored private var trailRenderGeneration = 0
+    @ObservationIgnored private var trailNeedsRender = false
+    @ObservationIgnored private var trailViewers = 0
 
-    private func appendTrail(_ coordinate: CLLocationCoordinate2D, at timestamp: Date, refreshDisplay: Bool = true) {
-        // 記録中に日付が変わった。前の日の足跡は消して、今日の分から描き始める
-        if let trailDay, !Calendar.current.isDate(timestamp, inSameDayAs: trailDay) {
-            trail = []
-            lastTrailAt = nil
-            self.trailDay = Calendar.current.startOfDay(for: timestamp)
+    /// 表示中の地図の .task から呼ぶ。離れたらキャンセルされ、最後の地図を閉じたとき表示用の計算を止める。
+    func observeTrailWhileVisible() async {
+        guard !Task.isCancelled else { return }
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        trailViewers += 1
+        defer {
+            continuation.finish()
+            trailViewers -= 1
+            if trailViewers == 0 { cancelTrailRender() }
         }
-        if let last = lastTrailAt, timestamp.timeIntervalSince(last) <= trailGap, !trail.isEmpty {
-            trail[trail.count - 1].append(coordinate)
-        } else {
-            trail.append([coordinate])
+        loadTodayTrail()
+        renderTrailIfNeeded()
+        for await _ in stream {}
+    }
+
+    private func cancelTrailRender() {
+        guard let task = trailRenderTask else { return }
+        trailRenderGeneration &+= 1
+        task.cancel()
+        trailRenderTask = nil
+        trailNeedsRender = true
+    }
+
+    private func requestTrailRender() {
+        trailNeedsRender = true
+        renderTrailIfNeeded()
+    }
+
+    private func renderTrailIfNeeded() {
+        guard trailNeedsRender, trailRenderTask == nil, trailRead == nil, trailViewers > 0,
+              UIApplication.shared.applicationState == .active else { return }
+        let segments = trail.segments
+        let previous = displayTrail
+        let generation = trailRenderGeneration
+        trailNeedsRender = false
+        let worker = Task.detached(priority: .utility) {
+            try RecordingTrailStroke.update(segments, reusing: previous)
         }
-        lastTrailAt = timestamp
-        // 古い方から捨てる
-        var total = trail.reduce(0) { $0 + $1.count }
-        var trimmed = false
-        while total > maxTrailPoints, !trail.isEmpty {
-            let overflow = total - maxTrailPoints
-            trimmed = true
-            if trail[0].count <= overflow {
-                total -= trail.removeFirst().count
-            } else {
-                trail[0].removeFirst(overflow)
-                total -= overflow
+        trailRenderTask = Task { [weak self] in
+            let result = await withTaskCancellationHandler { try? await worker.value } onCancel: { worker.cancel() }
+            guard let self, let result, generation == self.trailRenderGeneration, !Task.isCancelled else { return }
+            self.trailRenderTask = nil
+            if self.trailViewers == 0 || UIApplication.shared.applicationState != .active {
+                self.trailNeedsRender = true
+            } else if result != self.displayTrail {
+                self.displayTrail = result
             }
+            self.renderTrailIfNeeded()
         }
-        // 地図に描く線は、裏にいる間は作り直さない（見えないのに点を減らす計算を位置が来るたびにしていた）。前面に戻ったときにまとめて作る
-        if refreshDisplay {
-            if UIApplication.shared.applicationState == .background {
-                displayTrailIsStale = true
-            } else {
-                refreshDisplayTrail(all: trimmed || displayTrailIsStale)
-                displayTrailIsStale = false
-            }
-        }
+    }
+
+    private func appendTrailPoint(_ point: TimedCoordinate) {
+        let startsNewLine = startsNewTrailLine
+        startsNewTrailLine = false
+        // 初めて地図を開くまでは、保存に渡した位置の表示用コピーを持たない。
+        guard trailHasLoadedHistory || trailRead != nil || trailViewers > 0 else { return }
+        trailRead?.append(point, startsNewLine: startsNewLine, limit: Self.maxTrailPoints)
+        let geometryRevision = trail.geometryRevision
+        trail.append(point)
+        if trail.geometryRevision != geometryRevision { requestTrailRender() }
     }
 
     // MARK: - 入力処理
 
-    private func record(_ location: CLLocation) {
-        activity.locations += 1
-        guard !HomePresence.shared.pausesRecording, let session else { return }
-        let sample = LocationSample(
-            sessionID: session.id,
-            timestamp: location.timestamp,
-            latitude: location.coordinate.latitude,
-            longitude: location.coordinate.longitude,
-            horizontalAccuracy: location.horizontalAccuracy,
-            speed: location.speed)
-        sample.session = session
-        context.insert(sample)
-        appendTrail(location.coordinate, at: location.timestamp)
-        // 位置は高頻度なので保存は基本スナップショット側のタイミングにまとめる（未保存でもfetchには含まれる）。
-        // 再生情報が届かない間も失われないよう、一定間隔で保存する
-        processingQueue.locationRecorded(at: location.timestamp, sessionID: session.id)
-        if Date().timeIntervalSince(lastSavedAt) > locationSaveInterval { save() }
+    private func record(_ locations: [CLLocation]) {
+        activity.locations += locations.count
+        guard let first = locations.first, !HomePresence.shared.pausesRecording, let session else { return }
+        let now = Date()
+        if trailDay.map({ !($0.start <= now && now < $0.end) }) ?? true {
+            loadTodayTrail()
+        }
+        if locations.count == 1 {
+            let fix = Self.fix(first)
+            stageInput(.location(session.id, fix))
+            didStageLocation(fix.point, sessionID: session.id)
+        } else {
+            let fixes = locations.map(Self.fix)
+            let firstRevision = inputRevision + 1
+            inputRevision += fixes.count
+            inputWriter.stageLocations(fixes, sessionID: session.id, firstRevision: firstRevision) { [weak self] result in
+                self?.didWriteInputs(result)
+            }
+            for fix in fixes { didStageLocation(fix.point, sessionID: session.id) }
+        }
+        scheduleLocationSave()
+    }
+
+    private static func fix(_ location: CLLocation) -> RecordingInputWriter.Fix {
+        let coordinate = location.coordinate
+        let point = TimedCoordinate(timestamp: location.timestamp,
+                                    coordinate: GeoPoint(latitude: coordinate.latitude, longitude: coordinate.longitude))
+        return .init(point: point, accuracy: location.horizontalAccuracy, speed: location.speed)
+    }
+
+    private func didStageLocation(_ point: TimedCoordinate, sessionID: UUID) {
+        // 日付が変わってから届いた前日の位置も保存する。今日の地図には今日の位置だけを足す。
+        if let day = trailDay, day.start <= point.timestamp, point.timestamp < day.end {
+            appendTrailPoint(point)
+        }
+        processingQueue.locationRecorded(at: point.timestamp, sessionID: sessionID)
     }
 
     /// 再生状態を残す間隔（秒）。状態が変わらない間はこの間隔でだけ残す（判定のテストもこの間隔で回している）
@@ -435,6 +529,12 @@ final class RecordingCoordinator {
     private func handle(_ snapshot: PlaybackSnapshot) {
         activity.snapshots += 1
         guard let session, tracker != nil else { return }
+        defer {
+            if wakeTask != .invalid {
+                flushWhenBackgrounding()
+                endWakeTask()
+            }
+        }
         lastSnapshot = snapshot
         lastSnapshotReceivedAt = Date()
         updatePrecision(with: snapshot)
@@ -450,56 +550,28 @@ final class RecordingCoordinator {
         let changed = snapshot.content != lastStoredSnapshot?.content || snapshot.isPlaying != lastStoredSnapshot?.isPlaying
         let due = snapshot.observedAt.timeIntervalSince(lastStoredSnapshot?.observedAt ?? .distantPast)
             >= Self.snapshotStoreInterval - 0.5
-        if !(isIdle && lastSnapshotWasIdle), changed || due {
-            let record = PlaybackSnapshotRecord(snapshot)
-            record.session = session
-            context.insert(record)
+        let storesSnapshot = !(isIdle && lastSnapshotWasIdle) && (changed || due)
+        if storesSnapshot {
+            stageInput(.playback(session.id, snapshot))
             lastStoredSnapshot = snapshot
         }
         lastSnapshotWasIdle = isIdle
 
         let events = tracker?.ingest(snapshot) ?? []
         apply(events)
-        nowPlaying = tracker?.nowPlaying
-        // ウィジェットに今日の様子を渡す（曲・再生中かが変わったときと、曲を記録し終えたときだけ書く）
-        if nowPlaying?.track.id != widgetSentNowPlaying?.track.id || nowPlaying?.isPlaying != widgetSentNowPlaying?.isPlaying
-            || events.contains(where: { if case .completed = $0 { return true } else { return false } }) {
+        let updated = tracker?.nowPlaying
+        if let updated, updated.isEligible, updated.playID == nowPlaying?.playID,
+           nowPlaying?.track.artworkURL == nil, let artwork = updated.track.artworkURL {
+            fetchPlay(updated.playID)?.artworkURL = artwork
+        }
+        nowPlaying = updated
+        // 再生表示を更新し、完走した曲の集計は保存後の通知で更新する。
+        if nowPlaying?.track != widgetSentNowPlaying?.track || nowPlaying?.isPlaying != widgetSentNowPlaying?.isPlaying {
             widgetSentNowPlaying = nowPlaying
-            WidgetBridge.update(context: context, nowPlaying: nowPlaying)
+            WidgetBridge.update(nowPlaying: nowPlaying)
         }
-        scheduleCheckpoint(after: snapshot)
-        save()
-    }
-
-    // MARK: - 曲の途中の区切りの点
-
-    /// 次の区切り（曲の 1/4・1/2・3/4）に来たら位置を取り直す。再生状態が届くたびに測り直す
-    /// （一時停止・シークで時間がずれても、再生位置から決め直す）
-    private func scheduleCheckpoint(after snapshot: PlaybackSnapshot) {
-        checkpointTask?.cancel()
-        checkpointTask = nil
-        guard snapshot.isPlaying, let now = nowPlaying, now.isEligible,
-              let duration = snapshot.track?.durationMs, duration > 0 else { return }
-        if now.playID != checkpointPlayID {
-            checkpointPlayID = now.playID
-            checkpointsDone = []
-        }
-        // 今の再生位置（取得してからの時間を足す）
-        let position = Double(snapshot.progressMs) / 1000 + Date().timeIntervalSince(snapshot.observedAt)
-        // とうに過ぎた区切り（通信が途切れていた等）は取り直しても意味がないので飛ばす
-        for (index, fraction) in checkpointFractions.enumerated()
-        where fraction * Double(duration) / 1000 < position - 15 {
-            checkpointsDone.insert(index)
-        }
-        guard let next = checkpointFractions.indices.first(where: { !checkpointsDone.contains($0) }) else { return }
-        let wait = checkpointFractions[next] * Double(duration) / 1000 - position
-        checkpointTask = Task { [weak self] in
-            if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
-            guard !Task.isCancelled, let self, self.checkpointPlayID == now.playID else { return }
-            self.checkpointsDone.insert(next)
-            self.locationRecorder.refreshFix()
-            // 次の区切りは、次に届く再生状態で決める（区切り同士は曲の 1/4 離れている）
-        }
+        checkpoints.update(after: snapshot, nowPlaying: updated)
+        save(flushingInputs: storesSnapshot)
     }
 
     private func apply(_ events: [TrackerEvent]) {
@@ -508,20 +580,21 @@ final class RecordingCoordinator {
             case .started(let playID, let track, let eligible, let at):
                 // 記録対象外（途中から始まっていた等）は保存しない
                 guard eligible else { continue }
-                let play = TrackPlayRecord(playID: playID, track: track, observedAt: at)
-                play.session = session
+                let play = TrackPlayRecord(playID: playID, track: track, observedAt: at, sessionID: session?.id)
                 context.insert(play)
 
             case .completed(let completed):
                 guard let play = fetchPlay(completed.playID) else { continue }
+                if play.artworkURL == nil { play.artworkURL = completed.track.artworkURL }
                 play.runs = completed.runs
                 play.startedAt = completed.startedAt
                 play.endedAt = completed.endedAt
                 play.status = .pending
                 processingQueue.enqueue(playID: completed.playID)
 
-            case .discarded(let playID, _, let reason, _):
+            case .discarded(let playID, let track, let reason, _):
                 guard let play = fetchPlay(playID) else { continue }
+                if play.artworkURL == nil { play.artworkURL = track.artworkURL }
                 play.status = .discarded
                 play.discardReason = reason
             }
@@ -534,15 +607,122 @@ final class RecordingCoordinator {
         return try? context.fetch(descriptor).first
     }
 
-    /// 変わったものがあるときだけ書く（再生状態は2秒おきに届くが、たいていは何も残さないので、毎回書くと裏で無駄に電池を使う）
-    private func save() {
-        lastSavedAt = Date()
-        guard context.hasChanges else { return }
+    private func save(flushingInputs: Bool = true) {
+        let hasChanges = context.hasChanges
+        defer {
+            // 監視で同じ再生状態を読み取っただけなら、位置は次の保存にまとめる。
+            if flushingInputs || hasChanges || inputSaveError != nil { submitInputs() }
+        }
+        guard hasChanges else { return }
         activity.saves += 1
         do {
-            try context.save()
+            try RecordChanges.shared.savePlaybackChanges(in: context)
         } catch {
             lastError = "保存に失敗しました: \(error.localizedDescription)"
         }
+    }
+
+    private var hasUncommittedInputs: Bool { inputRevision > committedInputRevision }
+
+    private func stageInput(_ input: RecordingInputWriter.Input) {
+        inputRevision += 1
+        inputWriter.stage(input, revision: inputRevision) { [weak self] result in self?.didWriteInputs(result) }
+    }
+
+    /// InterruptedRecordingRecovery が経路を再計算する前に、前回の位置をストアへ戻す。
+    func restorePendingLocations() async -> Bool {
+        let result = await inputWriter.flush(retryOnFailure: true)
+        didWriteInputs(result)
+        if let error = result.error { AppEventLog.record("locationRecoverySave", error) }
+        if result.saves > 0 { reloadTodayTrail() }
+        return result.restoredJournal && result.error == nil
+    }
+
+    /// 次の位置や再生イベントを待たず、最初の位置を受け取った時刻から保存期限を決める。
+    private func scheduleLocationSave() {
+        guard pendingLocationSave == nil else { return }
+        let deadline = ContinuousClock.now.advanced(by: Self.locationSaveInterval)
+        pendingLocationSave = Task(priority: .utility) { [weak self] in
+            do { try await Task.sleep(until: deadline) }
+            catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.pendingLocationSave = nil
+            self.save()
+        }
+    }
+
+    private func submitInputs() {
+        pendingLocationSave?.cancel()
+        pendingLocationSave = nil
+        guard inputRevision > submittedInputRevision || (inputSaveError != nil && hasUncommittedInputs) else { return }
+        submittedInputRevision = inputRevision
+        inputWriter.submit { [weak self] result in self?.didWriteInputs(result) }
+    }
+
+    private func didWriteInputs(_ result: RecordingInputWriter.WriteResult) {
+        if result.saves > observedInputSaves {
+            activity.saves += result.saves - observedInputSaves
+            observedInputSaves = result.saves
+        }
+        // 追記ファイルの復元に失敗しても、同じ処理で保存できた入力は確定済みとして扱う。
+        committedInputRevision = max(committedInputRevision, result.committedRevision)
+        if committedInputRevision == inputRevision, let inputSaveError {
+            if lastError == inputSaveError { lastError = nil }
+            self.inputSaveError = nil
+        }
+        guard let error = result.error, result.attemptedRevision > committedInputRevision else { return }
+        let message = "保存に失敗しました: \(error)"
+        inputSaveError = message
+        if lastError != message { lastError = message }
+    }
+
+    func flushInputs() async throws {
+        guard hasUncommittedInputs else { return }
+        pendingLocationSave?.cancel()
+        pendingLocationSave = nil
+        let retry = inputRevision > submittedInputRevision || inputSaveError != nil
+        submittedInputRevision = inputRevision
+        let result = await inputWriter.flush(retryOnFailure: retry)
+        didWriteInputs(result)
+        if let error = result.error { throw InputSaveError(description: error) }
+    }
+
+    func flushInputsSynchronously() -> Bool {
+        pendingLocationSave?.cancel()
+        pendingLocationSave = nil
+        submittedInputRevision = inputRevision
+        let result = inputWriter.flushSynchronously()
+        didWriteInputs(result)
+        return result.error == nil
+    }
+
+    func deleteDay(_ day: DateInterval) async throws -> [UUID] {
+        try await inputWriter.deleteDay(day) { didWriteInputs($0) }
+    }
+
+    @ObservationIgnored private var inputBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+
+    func flushWhenBackgrounding() {
+        guard hasUncommittedInputs, inputBackgroundTask == .invalid else { return }
+        inputBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "SaveRecordingInputs") { [weak self] in
+            self?.endInputBackgroundTask()
+        }
+        let taskID = inputBackgroundTask
+        Task { [weak self] in
+            guard let self else { return }
+            try? await self.flushInputs()
+            if self.inputBackgroundTask == taskID { self.endInputBackgroundTask() }
+        }
+    }
+
+    private func endInputBackgroundTask() {
+        guard inputBackgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(inputBackgroundTask)
+        inputBackgroundTask = .invalid
+    }
+
+    private struct InputSaveError: LocalizedError {
+        let description: String
+        var errorDescription: String? { description }
     }
 }

@@ -1,19 +1,33 @@
 import SoundWalkCore
 import SwiftUI
 
+struct PlayDetailFacts: Sendable {
+    let distanceMeters: Double
+    let pausePositions: [Int]
+    let hasUnknownStretch: Bool
+    let hasApproximateEdges: Bool
+
+    init(route: PlayRoute) {
+        distanceMeters = route.distanceMeters
+        pausePositions = route.segments.dropLast().map(\.songEndMs)
+        hasUnknownStretch = route.unknownStretchCount > 0
+        hasApproximateEdges = route.hasApproximateEdges
+    }
+}
+
 /// 曲詳細。シークバーを動かすと、その瞬間にいた地点にマップ上のピンが移動する。
 /// マップ上で選択中のルートをタップすると、逆にシークバーがその地点の曲内位置に合う（MapScreen側で処理）。
 /// まとまりから開いたときは、下の点（1曲で1つ）でまとまりの中の曲を切り替えられる。
 struct PlayDetailSheet: View {
     let overlay: PlayOverlay
+    let facts: PlayDetailFacts
     @Binding var scrubMs: Double
     /// まとまりから開いたときの、まとまりの曲（再生した順）。1曲だけなら点は出さない
-    var siblings: [UUID] = []
-    var onSwitch: (UUID) -> Void = { _ in }
+    let siblings: MapClusterItems?
+    let measuring: Bool
+    let onSwitch: (UUID) -> Void
 
     private var duration: Double { Double(max(overlay.durationMs, 1)) }
-    /// 一時停止した曲内位置
-    private var pausePositions: [Int] { overlay.route.segments.dropLast().map(\.songEndMs) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -29,16 +43,16 @@ struct PlayDetailSheet: View {
             details
                 .id(overlay.id)
                 .transition(.blurReplace)
-            if siblings.count > 1 {
-                PageDots(count: siblings.count, current: Binding(
-                    get: { siblings.firstIndex(of: overlay.id) ?? 0 },
-                    set: { onSwitch(siblings[$0]) }))
+            if let siblings, siblings.overlays.count > 1 {
+                PageDots(count: siblings.overlays.count, current: Binding(
+                    get: { siblings.indices[overlay.id] ?? 0 },
+                    set: { onSwitch(siblings.overlays[$0].id) }))
                     .frame(maxWidth: .infinity)
             }
         }
         .padding(.horizontal, 20)
         .padding(.top, 16)
-        .animation(.snappy(duration: 0.25), value: overlay.id)
+        .animation(measuring ? nil : .snappy(duration: 0.25), value: overlay.id)
     }
 
     private var seekBar: some View {
@@ -59,10 +73,16 @@ struct PlayDetailSheet: View {
 
     private var header: some View {
         HStack(spacing: 12) {
-            SizedArtworkImage(url: overlay.artworkURL) { phase in
-                if let image = phase.image { image.resizable().scaledToFill() } else {
-                    overlay.color.opacity(0.25)
-                        .overlay(Image(systemName: "music.note").foregroundStyle(overlay.color))
+            Group {
+                if measuring {
+                    Color.clear
+                } else {
+                    SizedArtworkImage(url: overlay.artworkURL) { phase in
+                        if let image = phase.image { image.resizable().scaledToFill() } else {
+                            overlay.color.opacity(0.25)
+                                .overlay(Image(systemName: "music.note").foregroundStyle(overlay.color))
+                        }
+                    }
                 }
             }
             .frame(width: 52, height: 52)
@@ -114,7 +134,7 @@ struct PlayDetailSheet: View {
     /// シークバーの上に一時停止した位置の目印を置く
     private var pauseTicks: some View {
         GeometryReader { geo in
-            ForEach(pausePositions, id: \.self) { ms in
+            ForEach(facts.pausePositions, id: \.self) { ms in
                 Image(systemName: "pause.fill")
                     .font(.system(size: 7))
                     .foregroundStyle(.secondary)
@@ -131,7 +151,7 @@ struct PlayDetailSheet: View {
     private var details: some View {
         HStack(spacing: 14) {
             Label("\(TimeText.clock(overlay.startedAt))〜\(TimeText.clock(overlay.endedAt))", systemImage: "clock")
-            Label(TimeText.distance(overlay.route.distanceMeters), systemImage: "figure.walk")
+            Label(TimeText.distance(facts.distanceMeters), systemImage: "figure.walk")
             if overlay.isEstimated {
                 Label("推定", systemImage: "clock.arrow.circlepath")
                     .help("アプリが止まっていた間の曲を、再生履歴から補いました。シーク・スキップは確かめていません")
@@ -140,14 +160,14 @@ struct PlayDetailSheet: View {
                 Label("途切れを補完", systemImage: "antenna.radiowaves.left.and.right.slash")
                     .help("再生の途中で通信が切れたかアプリが止まった曲を、再生履歴で最後まで聴いたと確かめました。途切れた間のルートは前後の位置をつないでいます")
             }
-            if !pausePositions.isEmpty {
-                Label("一時停止\(pausePositions.count)回", systemImage: "pause.circle")
+            if !facts.pausePositions.isEmpty {
+                Label("一時停止\(facts.pausePositions.count)回", systemImage: "pause.circle")
             }
-            if overlay.route.unknownStretchCount > 0 {
+            if facts.hasUnknownStretch {
                 Label("一部位置不明", systemImage: "building.2")
                     .help("建物の中や地下などで位置が届かなかった区間は、前後の地点とその間の時間から、いちばんありそうな道でつないでいます（道が見つからないときは直線）")
             }
-            if overlay.route.hasApproximateEdges {
+            if facts.hasApproximateEdges {
                 Image(systemName: "location.slash")
                     .help("開始・終了地点の一部は近くの位置情報で代用しています")
             }

@@ -9,9 +9,7 @@ final class RecordingSession {
     var startedAt: Date
     var endedAt: Date?
 
-    @Relationship(deleteRule: .cascade, inverse: \LocationSample.session)
-    var locations: [LocationSample] = []
-
+    // 旧ストアの再生状態はリレーションに残っているため、削除時も一緒に消す。
     @Relationship(deleteRule: .cascade, inverse: \PlaybackSnapshotRecord.session)
     var snapshots: [PlaybackSnapshotRecord] = []
 
@@ -22,18 +20,45 @@ final class RecordingSession {
         self.id = id
         self.startedAt = startedAt
     }
+
+    func deleteWithInputs(in context: ModelContext) throws -> [UUID] {
+        let sessionID = id
+        let samples = FetchDescriptor<LocationSample>(predicate: #Predicate { $0.sessionID == sessionID })
+        let snapshots = FetchDescriptor<PlaybackSnapshotRecord>(predicate: #Predicate { $0.sessionID == sessionID })
+        var recordedPlays = FetchDescriptor<TrackPlayRecord>(predicate: #Predicate { $0.sessionID == sessionID })
+        recordedPlays.propertiesToFetch = [\.playID]
+        var removedPlayIDs = plays.map(\.playID)
+        for sample in try context.fetch(samples) { context.delete(sample) }
+        for snapshot in try context.fetch(snapshots) { context.delete(snapshot) }
+        for play in try context.fetch(recordedPlays) {
+            removedPlayIDs.append(play.playID)
+            context.delete(play)
+        }
+        context.delete(self)
+        return removedPlayIDs
+    }
 }
 
 @Model
 final class LocationSample {
-    /// 時間範囲での検索を速く・単純にするため、リレーションとは別にIDも持つ
+    @available(iOS 18, macOS 15, *)
+    #Index<LocationSample>([\.sessionID, \.timestamp], [\.timestamp])
+
+    private static var locationIndexesHash: String? {
+        if #available(iOS 18, macOS 15, *) { return "locationSessionAndDateIndexes" }
+        return nil
+    }
+
+    /// 保存のたびに過去の位置を読み直さず、セッションと時刻で必要な範囲だけを引く。
+    @Attribute(hashModifier: LocationSample.locationIndexesHash)
     var sessionID: UUID
     var timestamp: Date
     var latitude: Double
     var longitude: Double
     var horizontalAccuracy: Double
     var speed: Double
-    var session: RecordingSession?
+    /// 同じセッションの追記ファイルを復元するとき、保存済みの位置を見分ける。
+    var journalRevision: Int?
 
     init(sessionID: UUID, timestamp: Date, latitude: Double, longitude: Double,
          horizontalAccuracy: Double, speed: Double) {
@@ -53,16 +78,31 @@ final class LocationSample {
 /// 読み取った生の再生状態。判定ロジックを改良したときに再処理できるよう残しておく
 @Model
 final class PlaybackSnapshotRecord {
-    var observedAt: Date
+    @available(iOS 18, macOS 15, *)
+    #Index<PlaybackSnapshotRecord>([\.sessionID, \.observedAt])
+
+    private static var snapshotIndexesHash: String? {
+        if #available(iOS 18, macOS 15, *) { return "snapshotSessionAndDateIndex" }
+        return nil
+    }
+
+    // 旧ストアにも軽量マイグレーションで索引を追加する。
+    @Attribute(hashModifier: PlaybackSnapshotRecord.snapshotIndexesHash) var observedAt: Date
     /// "track" / "other" / "idle"
     var contentKind: String
     var contentID: String?
     var progressMs: Int
     var isPlaying: Bool
+    /// 新しい入力はIDだけで紐付け、セッション内の再生状態を保存のたびに読み直さない。
+    var sessionID: UUID?
+    /// 旧ストアの行を読み出すために残す。
     var session: RecordingSession?
 
+    var owningSessionID: UUID? { sessionID ?? session?.id }
+
     /// バックアップから戻すとき（`RecordBackup`）
-    init(observedAt: Date, contentKind: String, contentID: String?, progressMs: Int, isPlaying: Bool) {
+    init(sessionID: UUID? = nil, observedAt: Date, contentKind: String, contentID: String?, progressMs: Int, isPlaying: Bool) {
+        self.sessionID = sessionID
         self.observedAt = observedAt
         self.contentKind = contentKind
         self.contentID = contentID
@@ -70,7 +110,8 @@ final class PlaybackSnapshotRecord {
         self.isPlaying = isPlaying
     }
 
-    init(_ snapshot: PlaybackSnapshot) {
+    init(_ snapshot: PlaybackSnapshot, sessionID: UUID) {
+        self.sessionID = sessionID
         observedAt = snapshot.observedAt
         progressMs = snapshot.progressMs
         isPlaying = snapshot.isPlaying
@@ -88,7 +129,7 @@ final class PlaybackSnapshotRecord {
     }
 }
 
-enum TrackPlayStatus: String, Codable {
+enum TrackPlayStatus: String, Codable, Sendable {
     /// 再生中（まだ完走か分からない）
     case playing
     /// 完走が確定し、位置情報との突き合わせ待ち
@@ -115,6 +156,16 @@ enum RoadMatchStatus: String, Codable {
 /// 1回の再生。完走したものだけが pending → processed に進む
 @Model
 final class TrackPlayRecord {
+    @available(iOS 18, macOS 15, *)
+    #Index<TrackPlayRecord>([\.statusRaw, \.observedAt], [\.observedAt, \.playID], [\.sessionID],
+                            [\.statusRaw, \.trackID, \.observedAt])
+
+    // 索引を使えるOSでは、保存済みのストアにも軽量マイグレーションで索引を追加する。
+    private static var recordIndexesHash: String? {
+        if #available(iOS 18, macOS 15, *) { return "recordDateHistoryAndTrackIndexes" }
+        return nil
+    }
+
     @Attribute(.unique) var playID: UUID
     var trackID: String
     var title: String
@@ -124,7 +175,7 @@ final class TrackPlayRecord {
     var artworkURL: URL?
     var sourceRaw: String
 
-    var statusRaw: String
+    @Attribute(hashModifier: TrackPlayRecord.recordIndexesHash) var statusRaw: String
     var discardReasonRaw: String?
     var observedAt: Date
     var startedAt: Date?
@@ -146,6 +197,12 @@ final class TrackPlayRecord {
     // ステップ4: 位置情報との突き合わせ結果
     /// 表示に使う PlayRoute をJSONで保持（道沿い補正後。補正前はGPSのまま）
     var routeData: Data?
+    // 近隣検索の候補を絞るための表示ルートの範囲。既存の記録は読み取った時点で補う。
+    var routeBoundsSource: Date?
+    var routeSouth: Double?
+    var routeWest: Double?
+    var routeNorth: Double?
+    var routeEast: Double?
     var distanceMeters: Double?
     var processedAt: Date?
     var failureReason: String?
@@ -158,10 +215,16 @@ final class TrackPlayRecord {
     /// 再生した時間帯の歩数と動きの種類（iPhone の記録は7日で消えるので、処理したときに写しておく）
     var motionData: Data?
 
+    /// 新しい再生はIDで位置記録と紐付ける。
+    var sessionID: UUID?
+    /// 旧ストアの再生はリレーションからセッションを引く。
     var session: RecordingSession?
 
-    init(playID: UUID, track: TrackInfo, observedAt: Date) {
+    var owningSessionID: UUID? { sessionID ?? session?.id }
+
+    init(playID: UUID, track: TrackInfo, observedAt: Date, sessionID: UUID? = nil) {
         self.playID = playID
+        self.sessionID = sessionID
         trackID = track.id
         title = track.title
         artist = track.artist
@@ -191,9 +254,39 @@ final class TrackPlayRecord {
     var route: PlayRoute? {
         get { routeData.flatMap { try? JSONDecoder().decode(PlayRoute.self, from: $0) } }
         set {
-            routeData = newValue.flatMap { try? JSONEncoder().encode($0) }
-            distanceMeters = newValue?.distanceMeters
+            storeRoute(newValue.flatMap { try? JSONEncoder().encode($0) }, decoded: newValue)
         }
+    }
+
+    var routeBoundsRevision: Date { roadMatchedAt ?? processedAt ?? .distantPast }
+
+    /// 表示する再生が決まっているときは、状態の索引を走査せず一意の再生IDから引く。
+    static func processedRecords(withIDs ids: [UUID], fetching properties: [PartialKeyPath<TrackPlayRecord>],
+                                 in context: ModelContext) throws -> [TrackPlayRecord] {
+        guard !ids.isEmpty else { return [] }
+        let processed = TrackPlayStatus.processed.rawValue
+        var descriptor = FetchDescriptor<TrackPlayRecord>(predicate: #Predicate { ids.contains($0.playID) })
+        descriptor.propertiesToFetch = properties + [\.statusRaw]
+        descriptor.includePendingChanges = false
+        return try context.fetch(descriptor).filter { $0.statusRaw == processed }
+    }
+
+    func storeRoute(_ data: Data?, decoded route: PlayRoute?) {
+        storeRoute(data, distance: route?.distanceMeters, bounds: data == nil ? nil : route?.bounds)
+    }
+
+    func storeRoute(_ data: Data?, distance: Double?, bounds: (southWest: GeoPoint, northEast: GeoPoint)?) {
+        routeData = data
+        distanceMeters = distance
+        storeRouteBounds(bounds)
+    }
+
+    func storeRouteBounds(_ bounds: (southWest: GeoPoint, northEast: GeoPoint)?) {
+        routeBoundsSource = routeBoundsRevision
+        routeSouth = bounds?.southWest.latitude
+        routeWest = bounds?.southWest.longitude
+        routeNorth = bounds?.northEast.latitude
+        routeEast = bounds?.northEast.longitude
     }
 
     var motion: MotionTimeline? {

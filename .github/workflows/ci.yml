@@ -43,12 +43,11 @@ jobs:
 
   app-build:
     name: App build (iOS Simulator)
-    # アプリは iOS 26 の API（タブの下のアクセサリなど）を使うので、Xcode 26 の SDK で作る。
-    # macos-15 の Xcode 16 では作れない（Xcode 27 はまだランナーにない。iOS 27 の所は実行時の確認だけなので 26 で作れる）
-    runs-on: macos-26
+    # iOS 27 の AVAudioSession API をコンパイルし、実機と同じ iOS 27.2 系でタブを検証する。
+    runs-on: xcode-27
     timeout-minutes: 30
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
       - uses: actions/checkout@v5
       - name: Install XcodeGen
@@ -78,9 +77,34 @@ jobs:
             if [ -n "$line" ]; then echo "::notice title=Build warning::${line}"; fi
           done || true
           exit $status
+      - name: Check floating tab bar geometry while scrolling
+        run: |
+          simulator=$(xcrun simctl create 'Strolly Tab Bar CI' \
+            com.apple.CoreSimulator.SimDeviceType.iPhone-17 com.apple.CoreSimulator.SimRuntime.iOS-27-2)
+          xcrun simctl bootstatus "$simulator" -b
+          xcrun simctl ui "$simulator" appearance dark
+          xcodebuild test \
+            -project SoundWalk.xcodeproj \
+            -scheme Strolly \
+            -destination "id=$simulator" \
+            -derivedDataPath build \
+            -parallel-testing-enabled NO \
+            -resultBundlePath tab-bar.xcresult \
+            -only-testing:BottomBarUITests/BottomBarGeometryTests/testHomeDockKeepsHeightAndPositionWhileScrolling \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee tab-bar-test.log
       - name: Upload log
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: app-build-log
-          path: app-build.log
+          path: |
+            app-build.log
+            tab-bar-test.log
+      - name: Upload tab bar test result
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tab-bar-test-result
+          path: tab-bar.xcresult
+          if-no-files-found: ignore

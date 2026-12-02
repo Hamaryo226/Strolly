@@ -1,6 +1,8 @@
 #if DEBUG
+import Combine
 import CoreLocation
 import Foundation
+import Observation
 import SoundWalkCore
 import UIKit
 import SwiftData
@@ -16,13 +18,17 @@ enum DemoSettings {
     static let playbackKey = "debugDemoPlayback"
     private static let sessionsKey = "debugDemoSessionIDs"
     static var isPlayerAppearanceDemo: Bool { ProcessInfo.processInfo.arguments.contains("--player-appearance-demo") }
+    static var playerArtworkVideo: URL? {
+        guard isPlayerAppearanceDemo, ProcessInfo.processInfo.arguments.contains("--player-artwork-video-fixture") else { return nil }
+        return URL.documentsDirectory.appendingPathComponent("player-artwork-fixture.mp4")
+    }
     static var artistAppearance: ArtistRef? {
         let args = ProcessInfo.processInfo.arguments
         guard let index = args.firstIndex(of: "--artist-appearance-demo"), index + 1 < args.count,
               AppleMusicPayload.isCatalogID(args[index + 1]) else { return nil }
         return ArtistRef(id: args[index + 1], name: "アーティスト")
     }
-    static var isAppearanceDemo: Bool { isPlayerAppearanceDemo || artistAppearance != nil || PhotoVideoShareDemo.isEnabled }
+    static var isAppearanceDemo: Bool { MusicWorkspaceDemo.isEnabled || isPlayerAppearanceDemo || artistAppearance != nil || PhotoVideoShareDemo.isEnabled || ShareEditorDemo.isEnabled }
 
     static var isPlaybackEnabled: Bool {
         get { isAppearanceDemo || UserDefaults.standard.bool(forKey: playbackKey) }
@@ -39,22 +45,96 @@ enum DemoSettings {
 
 /// 曲を順に再生しているふりをする
 @MainActor
+@Observable
 final class DemoPlayer {
     static let shared = DemoPlayer()
 
     /// 疑似再生の曲の長さ（ルートが早く出るよう短くする）
-    static let songLength: TimeInterval = 30
+    nonisolated static let songLength: TimeInterval = 30
 
-    private(set) var tracks: [TrackInfo] = DemoTracks.builtIn
-    private var index = 0
+    @ObservationIgnored private(set) var tracks: [TrackInfo] = DemoTracks.builtIn
+    @ObservationIgnored private(set) var hasSelectedTrack = false
+    @ObservationIgnored private var index = 0
     /// 今の曲の0秒目が鳴っていた時刻（再生中）
-    private var songZero = Date()
+    @ObservationIgnored private var songZero = Date()
     /// 一時停止中の位置（ミリ秒）
-    private var pausedAtMs: Int?
-    private var saved: Set<String> = []
+    @ObservationIgnored private var pausedAtMs: Int? {
+        didSet { transportFeedback.observe(playing: pausedAtMs == nil) }
+    }
+    @ObservationIgnored let transportFeedback = PlaybackTransportFeedback(observed: true)
+    @ObservationIgnored private var saved: Set<String> = []
+    @ObservationIgnored private var finiteQueue = false
+    @ObservationIgnored private var recommendationSession: UInt64 = 0
+    @ObservationIgnored private var waitingRecommendationSession: UInt64?
+    @ObservationIgnored let queueChanges = PassthroughSubject<Void, Never>()
+    private(set) var queueRevision: UInt64 = 0
+
+    var currentQueueTrackID: String? {
+        waitingRecommendationSession == recommendationSession ? nil : tracks[index].id
+    }
+
+    var queueContext: RecommendationContinuation.Context {
+        .init(session: recommendationSession, revision: queueRevision,
+              entryID: "\(recommendationSession)-\(index)", queuedIDs: Set(tracks.map(\.id)), remaining: tracks.count - index - 1)
+    }
+
+    private func queueDidChange(replacing: Bool = false) {
+        if replacing { recommendationSession &+= 1 }
+        queueRevision &+= 1
+        queueChanges.send(())
+    }
+
+    func startRecommendation(id: String) {
+        guard let seed = MusicWorkspaceDemo.tracks.first(where: { $0.id == id }) else { return }
+        hasSelectedTrack = true
+        finiteQueue = true; tracks = [seed]; index = 0; songZero = .now; pausedAtMs = nil
+        let delaysStart = MusicRecommendationsDemo.delaysStart
+        if delaysStart { waitingRecommendationSession = recommendationSession &+ 1 }
+        queueDidChange(replacing: true)
+        guard delaysStart else { return }
+        let session = recommendationSession
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard let self, recommendationSession == session else { return }
+            waitingRecommendationSession = nil
+            queueChanges.send(())
+        }
+    }
+    func playAlbum(_ album: MusicAlbum, fromTrack trackID: String, shuffle: Bool) {
+        let albumTracks = album.tracks.map {
+            TrackInfo(id: $0.id, title: $0.title, artist: $0.artist, album: album.name,
+                      durationMs: $0.durationMs, artworkURL: album.artworkURL)
+        }
+        guard let start = albumTracks.firstIndex(where: { $0.id == trackID }) else { return }
+        hasSelectedTrack = true
+        finiteQueue = true
+        if shuffle {
+            tracks = [albumTracks[start]] + albumTracks.enumerated().filter { $0.offset != start }.map(\.element).shuffled()
+            index = 0
+        } else { tracks = albumTracks; index = start }
+        songZero = .now; pausedAtMs = nil
+        queueDidChange(replacing: true)
+    }
+    func appendRecommendations(ids: [String], expected: RecommendationContinuation.Context) -> Bool {
+        guard queueContext == expected else { return false }
+        let catalog = Dictionary(MusicWorkspaceDemo.tracks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let added = ids.compactMap { catalog[$0] }
+        guard !added.isEmpty else { return false }
+        tracks += added
+        queueDidChange()
+        return true
+    }
 
     /// 記録済みの曲（本物のジャケット付き）があればそれを使う
     func load(from context: ModelContext) {
+        defer { queueDidChange(replacing: true) }
+        if MusicWorkspaceDemo.isEnabled {
+            tracks = MusicWorkspaceDemo.tracks
+            index = 0
+            songZero = .now
+            pausedAtMs = nil
+            return
+        }
         if DemoSettings.isPlayerAppearanceDemo {
             tracks = DemoTracks.playerAppearance
             index = 0
@@ -62,17 +142,12 @@ final class DemoPlayer {
             pausedAtMs = nil
             return
         }
-        let records = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
-            sortBy: [SortDescriptor(\.observedAt, order: .reverse)]))) ?? []
-        var seen = Set<String>()
-        let fromHistory = records.filter { $0.artworkURL != nil && seen.insert($0.trackID).inserted }
-            .prefix(20)
-            .map { record in
-                TrackInfo(id: record.trackID, title: record.title, artist: record.artist, album: record.album,
-                          durationMs: Int(Self.songLength * 1000), artworkURL: record.artworkURL, source: .appleMusic)
-            }
         // 読み込みを遅らせて確かめるときは、色のジャケットの見本の曲を使う
-        if fromHistory.count >= 3, DemoTracks.artworkDelay == nil { tracks = Array(fromHistory) }
+        if DemoTracks.artworkDelay == nil,
+           let fromHistory = try? LocalMusicHistory.demoPlaybackTracks(in: context, durationMs: Int(Self.songLength * 1000)),
+           fromHistory.count >= 3 {
+            tracks = fromHistory
+        }
         index = 0
         songZero = Date()
         pausedAtMs = nil
@@ -88,7 +163,13 @@ final class DemoPlayer {
     /// 曲の終わりまで来たら次の曲へ（自然な曲送り）
     private func advanceIfNeeded(at now: Date) {
         guard pausedAtMs == nil else { return }
+        let previousIndex = index
+        defer { if index != previousIndex { queueDidChange() } }
         while now.timeIntervalSince(songZero) * 1000 >= Double(tracks[index].durationMs) {
+            if finiteQueue && index + 1 >= tracks.count {
+                pausedAtMs = tracks[index].durationMs - 1
+                return
+            }
             songZero = songZero.addingTimeInterval(Double(tracks[index].durationMs) / 1000)
             index = (index + 1) % tracks.count
         }
@@ -97,8 +178,11 @@ final class DemoPlayer {
     func handle(_ command: PlayerCommand) {
         let now = Date()
         advanceIfNeeded(at: now)
+        let previousIndex = index
+        defer { if index != previousIndex { queueDidChange() } }
         switch command {
         case .next:
+            if finiteQueue && index + 1 >= tracks.count { return }
             index = (index + 1) % tracks.count
             songZero = now
             pausedAtMs = pausedAtMs == nil ? nil : 0
@@ -121,9 +205,23 @@ final class DemoPlayer {
         }
     }
 
+    func selectTrack(id: String) {
+        defer { queueDidChange(replacing: true) }
+        if finiteQueue {
+            tracks = MusicWorkspaceDemo.tracks
+            finiteQueue = false
+        }
+        guard let next = tracks.firstIndex(where: { $0.id == id }) else { return }
+        hasSelectedTrack = true
+        index = next
+        songZero = .now
+        pausedAtMs = nil
+    }
+
     /// 次に再生する曲
     var upNext: [TrackInfo] {
-        (1..<min(tracks.count, 11)).map { tracks[(index + $0) % tracks.count] }
+        if finiteQueue { return Array(tracks.dropFirst(index + 1)) }
+        return (1..<min(tracks.count, 11)).map { tracks[(index + $0) % tracks.count] }
     }
 
     func isSaved(_ trackID: String) -> Bool { saved.contains(trackID) }
@@ -133,21 +231,12 @@ final class DemoPlayer {
     }
 }
 
-/// `DemoPlayer` の再生状態を流す
+/// `DemoPlayer` の再生状態を読む
 struct DemoMusicSource: MusicSource {
     var interval: TimeInterval = 3
 
-    func snapshots() -> AsyncStream<PlaybackSnapshot> {
-        AsyncStream { continuation in
-            let task = Task { @MainActor in
-                while !Task.isCancelled {
-                    continuation.yield(DemoPlayer.shared.snapshot())
-                    try? await Task.sleep(for: .seconds(interval))
-                }
-                continuation.finish()
-            }
-            continuation.onTermination = { _ in task.cancel() }
-        }
+    @MainActor func snapshot() -> PlaybackSnapshot {
+        DemoPlayer.shared.snapshot()
     }
 }
 
@@ -286,12 +375,12 @@ enum DemoRecords {
             let sample = LocationSample(sessionID: session.id, timestamp: time,
                                         latitude: coordinate.latitude, longitude: coordinate.longitude,
                                         horizontalAccuracy: 6, speed: speed)
-            sample.session = session
             context.insert(sample)
         }
 
         // 曲。歩いている4曲のあとは、立ち止まって3曲（位置の更新は来ない＝最後の地点に留まる）
         var songStart = start
+        var playIDs: [UUID] = []
         for i in 0..<(walkingSongs + standingSongs) {
             var track = tracks[i % tracks.count]
             track.durationMs = Int(songSeconds * 1000)
@@ -306,29 +395,37 @@ enum DemoRecords {
             } else {
                 runs = [PlayRun(songStartMs: 0, songEndMs: track.durationMs, wallStart: songStart, wallEnd: songEnd)]
             }
-            let play = TrackPlayRecord(playID: UUID(), track: track, observedAt: runs[0].wallStart)
-            play.session = session
+            let play = TrackPlayRecord(playID: UUID(), track: track, observedAt: runs[0].wallStart, sessionID: session.id)
             play.runs = runs
             play.startedAt = runs.first?.wallStart
             play.endedAt = runs.last?.wallEnd
             play.status = .pending
             context.insert(play)
+            playIDs.append(play.playID)
             songStart = runs.last!.wallEnd
         }
-        try? context.save()
-        processingQueue.recoverLeftovers()
+        do {
+            try RecordChanges.shared.savePlaybackChanges(in: context)
+            processingQueue.processSavedPlays(playIDs)
+        } catch {
+            AppEventLog.record("demoRecordsSave", error.localizedDescription)
+        }
     }
 
     /// デモで作った記録だけを消す（本物の記録は消さない）
-    static func removeAll(context: ModelContext) {
+    static func removeAll(context: ModelContext) throws {
         let ids = DemoSettings.sessionIDs
+        var removedPlays: [UUID] = []
         for id in ids {
             var descriptor = FetchDescriptor<RecordingSession>(predicate: #Predicate { $0.id == id })
             descriptor.fetchLimit = 1
-            if let session = try? context.fetch(descriptor).first { context.delete(session) }
+            if let session = try context.fetch(descriptor).first {
+                removedPlays.append(contentsOf: try session.deleteWithInputs(in: context))
+            }
         }
+        try context.save()
         DemoSettings.sessionIDs = []
-        try? context.save()
+        SpotlightIndexer.remove(removedPlays)
     }
 }
 

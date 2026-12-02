@@ -20,6 +20,7 @@ struct PlayerArtwork: View {
             .overlay {
                 if let playback, let player = playback.player {
                     PlayerArtworkMovie(player: player, playback: playback)
+                        .id(ObjectIdentifier(player))
                         .opacity(playback.isMotionReady ? 1 : 0)
                         .animation(.easeInOut(duration: 0.45), value: playback.isMotionReady)
                         .allowsHitTesting(false)
@@ -49,7 +50,7 @@ private struct PlayerArtworkMovie: View {
     var body: some View {
         ZStack {
             // 向きやレイアウトが変わってAVPlayerLayerをつなぎ直す間も、同じ動画フレームを残す。
-            PlayerArtworkFrame(playback: playback)
+            if !ready { PlayerArtworkFrame(playback: playback) }
             PlayerArtworkVideoLayer(player: player) { ready = $0 }
                 .opacity(ready ? 1 : 0)
         }
@@ -91,6 +92,7 @@ private struct PlayerArtworkVideoLayer: UIViewRepresentable {
         private var videoLayer: AVPlayerLayer { layer as! AVPlayerLayer }
         private var observation: NSKeyValueObservation?
         private var onReady: ((Bool) -> Void)?
+        private var bindingID = UUID()
 
         func bind(_ player: AVPlayer, onReady: @escaping (Bool) -> Void) {
             self.onReady = onReady
@@ -98,14 +100,20 @@ private struct PlayerArtworkVideoLayer: UIViewRepresentable {
             observation = nil
             videoLayer.player = player
             videoLayer.videoGravity = .resizeAspectFill
+            let bindingID = UUID()
+            self.bindingID = bindingID
             observation = videoLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
                 let ready = layer.isReadyForDisplay
-                DispatchQueue.main.async { self?.onReady?(ready) }
+                DispatchQueue.main.async {
+                    guard let self, self.bindingID == bindingID else { return }
+                    self.onReady?(ready)
+                }
             }
         }
 
         func unbind() {
             observation = nil
+            bindingID = UUID()
             onReady = nil
             videoLayer.player = nil
         }

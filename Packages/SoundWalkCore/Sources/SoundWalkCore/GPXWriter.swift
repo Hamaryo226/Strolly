@@ -14,29 +14,70 @@ public enum GPXWriter {
     }
 
     public static func gpx(name: String, tracks: [Track], creator: String = "Footnote") -> String {
-        let time = ISO8601DateFormatter()
-        time.formatOptions = [.withInternetDateTime]
-        var lines = [
-            #"<?xml version="1.0" encoding="UTF-8"?>"#,
-            #"<gpx version="1.1" creator="\#(escape(creator))" xmlns="http://www.topografix.com/GPX/1/1">"#,
-            "  <metadata><name>\(escape(name))</name></metadata>",
-        ]
-        for track in tracks where !track.route.segments.isEmpty {
-            lines.append("  <trk>")
-            lines.append("    <name>\(escape(track.name))</name>")
+        let writer = Encoder()
+        var document = header(name: name, creator: creator)
+        for track in tracks {
+            writer.write(track, checkCancellation: {}) { document += $0 }
+        }
+        document += footer
+        return document
+    }
+
+    /// 読み込んだ曲を順に書き込む。呼び出し側がファイルを閉じ、失敗時は途中の内容を片付ける。
+    public static func write(to file: FileHandle, name: String, creator: String = "Footnote",
+                             tracks: (_ append: (Track) throws -> Void) throws -> Void) throws {
+        try Task.checkCancellation()
+        let writer = Encoder()
+        let chunkSize = 64 * 1024
+        var bytes = Data(capacity: chunkSize)
+        func append(_ fragment: String) throws {
+            bytes.append(contentsOf: fragment.utf8)
+            if bytes.count >= chunkSize {
+                try file.write(contentsOf: bytes)
+                bytes.removeAll(keepingCapacity: true)
+            }
+        }
+        try append(header(name: name, creator: creator))
+        try tracks { track in
+            try writer.write(track, checkCancellation: { try Task.checkCancellation() }, append: append)
+        }
+        try Task.checkCancellation()
+        try append(footer)
+        if !bytes.isEmpty { try file.write(contentsOf: bytes) }
+    }
+
+    private static let footer = "</gpx>\n"
+
+    private static func header(name: String, creator: String) -> String {
+        #"<?xml version="1.0" encoding="UTF-8"?>"# + "\n" +
+        #"<gpx version="1.1" creator="\#(escape(creator))" xmlns="http://www.topografix.com/GPX/1/1">"# + "\n" +
+        "  <metadata><name>\(escape(name))</name></metadata>\n"
+    }
+
+    private struct Encoder {
+        private let time: ISO8601DateFormatter
+
+        init() {
+            time = ISO8601DateFormatter()
+            time.formatOptions = [.withInternetDateTime]
+        }
+
+        func write(_ track: Track, checkCancellation: () throws -> Void, append: (String) throws -> Void) rethrows {
+            try checkCancellation()
+            guard !track.route.segments.isEmpty else { return }
+            try append("  <trk>\n    <name>\(escape(track.name))</name>\n")
             for segment in track.route.segments where !segment.points.isEmpty {
-                lines.append("    <trkseg>")
-                for point in segment.points {
+                try append("    <trkseg>\n")
+                for (index, point) in segment.points.enumerated() {
+                    if index.isMultiple(of: 256) { try checkCancellation() }
                     let lat = String(format: "%.7f", point.coordinate.latitude)
                     let lon = String(format: "%.7f", point.coordinate.longitude)
-                    lines.append(#"      <trkpt lat="\#(lat)" lon="\#(lon)"><time>\#(time.string(from: point.timestamp))</time></trkpt>"#)
+                    try append(#"      <trkpt lat="\#(lat)" lon="\#(lon)"><time>\#(time.string(from: point.timestamp))</time></trkpt>"# + "\n")
                 }
-                lines.append("    </trkseg>")
+                try append("    </trkseg>\n")
             }
-            lines.append("  </trk>")
+            try append("  </trk>\n")
         }
-        lines.append("</gpx>")
-        return lines.joined(separator: "\n") + "\n"
     }
 
     static func escape(_ text: String) -> String {

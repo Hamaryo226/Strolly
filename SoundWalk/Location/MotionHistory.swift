@@ -14,8 +14,10 @@ final class MotionHistory: Sendable {
     static let retention: TimeInterval = 7 * 24 * 3600
 
     static var isAvailable: Bool {
-        CMPedometer.isStepCountingAvailable() || CMMotionActivityManager.isActivityAvailable()
+        canReadSteps || CMMotionActivityManager.isActivityAvailable()
     }
+
+    static var canReadSteps: Bool { CMPedometer.isStepCountingAvailable() }
 
     static var authorization: CMAuthorizationStatus { CMPedometer.authorizationStatus() }
 
@@ -36,22 +38,28 @@ final class MotionHistory: Sendable {
     }
 
     /// その時間帯の歩数（`bucketLength` ごと）と動きの種類。読めなければ nil
-    func timeline(from start: Date, to end: Date) async -> MotionTimeline? {
-        guard Self.isEnabled, end > start,
+    func timeline(from start: Date, to end: Date, stepStart: Date? = nil) async -> MotionTimeline? {
+        guard !Task.isCancelled, Self.isEnabled, end > start,
               Date().timeIntervalSince(start) < Self.retention else { return nil }
         let end = min(end, Date())
-        async let steps = stepBuckets(from: start, to: end)
+        async let steps = stepBuckets(from: stepStart ?? start, to: end)
         async let activities = activitySpans(from: start, to: end)
         let timeline = MotionTimeline(steps: await steps, activities: await activities, end: end)
-        return timeline.isEmpty ? nil : timeline
+        return Task.isCancelled || timeline.isEmpty ? nil : timeline
+    }
+
+    /// 古い区間を省くときも、残りの20秒区間は従来と同じ時刻で問い合わせる。
+    static func bucketStart(containing time: Date, from start: Date) -> Date {
+        let buckets = (max(0, time.timeIntervalSince(start)) / bucketLength).rounded(.down)
+        return start.addingTimeInterval(buckets * bucketLength)
     }
 
     private func stepBuckets(from start: Date, to end: Date) async -> [StepBucket] {
-        guard CMPedometer.isStepCountingAvailable() else { return [] }
+        guard Self.canReadSteps else { return [] }
         let pedometer = CMPedometer()
         var buckets: [StepBucket] = []
         var t = start
-        while t < end {
+        while t < end && !Task.isCancelled {
             let next = min(t.addingTimeInterval(Self.bucketLength), end)
             let data: CMPedometerData? = await withCheckedContinuation { continuation in
                 pedometer.queryPedometerData(from: t, to: next) { data, _ in continuation.resume(returning: data) }
@@ -66,7 +74,7 @@ final class MotionHistory: Sendable {
     }
 
     private func activitySpans(from start: Date, to end: Date) async -> [ActivitySpan] {
-        guard CMMotionActivityManager.isActivityAvailable() else { return [] }
+        guard !Task.isCancelled, CMMotionActivityManager.isActivityAvailable() else { return [] }
         let manager = CMMotionActivityManager()
         // その時刻に続いていた動き（もっと前に始まった）も分かるよう、少し前から読む
         let activities: [CMMotionActivity] = await withCheckedContinuation { continuation in
@@ -74,6 +82,7 @@ final class MotionHistory: Sendable {
                 continuation.resume(returning: list ?? [])
             }
         }
+        guard !Task.isCancelled else { return [] }
         var spans: [ActivitySpan] = []
         for activity in activities {
             let kind = Self.kind(of: activity)

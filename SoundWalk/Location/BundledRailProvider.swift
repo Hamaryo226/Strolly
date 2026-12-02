@@ -88,6 +88,7 @@ final class BundledRailProvider: RailNetworkProvider {
     }
 
     func network(southWest: GeoPoint, northEast: GeoPoint) async throws -> RailNetwork {
+        try Task.checkCancellation()
         // 広すぎる範囲は読まない（長距離の移動。線路が多すぎて、合わせるのに時間がかかる）
         guard southWest.distance(to: northEast) <= 60_000, !data.isEmpty else { throw Failure() }
         let y0 = Int32((southWest.latitude / Self.tileLat).rounded(.down))
@@ -96,12 +97,16 @@ final class BundledRailProvider: RailNetworkProvider {
         let x1 = Int32((northEast.longitude / Self.tileLon).rounded(.down))
         var lineIDs = Set<Int>()
         for y in y0...y1 {
+            try Task.checkCancellation()
             for x in x0...x1 {
                 guard let tile = tiles[TileKey(y: y, x: x)] else { continue }
                 for i in 0..<tile.count { lineIDs.insert(Int(Self.u32(data, idsOffset + (tile.start + i) * 4))) }
             }
         }
-        let lines = lineIDs.sorted().map(line(at:))
+        let lines = try lineIDs.sorted().map { id in
+            try Task.checkCancellation()
+            return line(at: id)
+        }
         // 駅は、読んだ升目の中にあるもの
         let south = Double(y0) * Self.tileLat, north = Double(y1 + 1) * Self.tileLat
         let west = Double(x0) * Self.tileLon, east = Double(x1 + 1) * Self.tileLon

@@ -1,10 +1,11 @@
 import MapKit
 import SoundWalkCore
+import SwiftData
 import SwiftUI
 
 /// 地図を長押しした辺りで聴いた曲（全部の日から）。よく聴いた順に並べ、1曲ずつ・まとめて再生できる
-struct NearbySongs: Identifiable {
-    struct Song: Identifiable {
+struct NearbySongs: Identifiable, Sendable {
+    struct Song: Identifiable, Sendable {
         var id: String { trackID }
         let trackID: String
         let title: String
@@ -18,18 +19,22 @@ struct NearbySongs: Identifiable {
     let radiusMeters: Double
     let songs: [Song]
 
-    /// plays のうち、ルートが point から radius 以内を通る曲をまとめる
-    static func find(near point: GeoPoint, radius: Double, plays: [TrackPlayRecord],
-                     lines: (TrackPlayRecord) -> [[CLLocationCoordinate2D]]) -> NearbySongs {
+    /// 履歴のうち、ルートが point から radius 以内を通る曲をまとめる
+    static func find(near point: GeoPoint, radius: Double, history: MapHistorySnapshot?,
+                     in container: ModelContainer, routes: MapRouteCache) throws -> NearbySongs {
         let center = MKMapPoint(point.clCoordinate)
         // MKMapPoint の1単位が何メートルか（その緯度で）
         let pointsPerMeter = MKMapPointsPerMeterAtLatitude(point.latitude)
         let limit = radius * pointsPerMeter
         let box = MKMapRect(x: center.x - limit, y: center.y - limit, width: limit * 2, height: limit * 2)
-        var groups: [String: [TrackPlayRecord]] = [:]
-        for play in plays {
-            let passes = lines(play).contains { line in
-                zip(line, line.dropFirst()).contains { a, b in
+        let area = NearbyRouteArea(point: point, radius: radius, rect: box)
+        let candidates = try history?.nearbyCandidates(in: area, boundsForUnindexed: routes.indexedBounds)
+            ?? MapHistoryUpdate.nearbyCandidates(in: area, container: container, boundsForUnindexed: routes.indexedBounds)
+        var groups: [String: (latest: MapPlayRecord, count: Int)] = [:]
+        try routes.forEach(candidates, in: container) { _, play, geometry in
+            let passes = geometry.lines.contains { geometry in
+                let line = geometry.coordinates
+                return zip(line, line.dropFirst()).contains { a, b in
                     let pa = MKMapPoint(a), pb = MKMapPoint(b)
                     // 先に、線の端を囲む四角が範囲にかかるかで外す（ほとんどの曲はここで外れる）
                     let segmentBox = MKMapRect(x: min(pa.x, pb.x), y: min(pa.y, pb.y),
@@ -38,12 +43,13 @@ struct NearbySongs: Identifiable {
                     return distance(from: center, toSegment: pa, pb) <= limit
                 } || (line.count == 1 && MKMapPoint(line[0]).distance(to: center) <= radius)
             }
-            if passes { groups[play.trackID, default: []].append(play) }
+            guard passes else { return }
+            let existing = groups[play.trackID, default: (play, 0)]
+            groups[play.trackID] = (existing.latest.observedAt < play.observedAt ? play : existing.latest, existing.count + 1)
         }
-        let songs = groups.values.compactMap { plays -> Song? in
-            guard let latest = plays.max(by: { $0.observedAt < $1.observedAt }) else { return nil }
+        let songs = groups.values.map { latest, count in
             return Song(trackID: latest.trackID, title: latest.title, artist: latest.artist, artworkURL: latest.artworkURL,
-                        count: plays.count, lastHeard: latest.startedAt ?? latest.observedAt)
+                        count: count, lastHeard: latest.startedAt ?? latest.observedAt)
         }
         .sorted { $0.count != $1.count ? $0.count > $1.count : $0.lastHeard > $1.lastHeard }
         return NearbySongs(radiusMeters: radius, songs: songs)

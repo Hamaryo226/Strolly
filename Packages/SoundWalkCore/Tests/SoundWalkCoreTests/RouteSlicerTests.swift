@@ -80,6 +80,20 @@ final class RouteSlicerTests: XCTestCase {
         XCTAssertEqual(bounds.northEast.longitude, Walk.position(at: 130).longitude, accuracy: 1e-9)
     }
 
+    func testBoundsSkipEmptySegmentsAndIncludeSingletons() throws {
+        let empty = RouteSegment(songStartMs: 0, songEndMs: 0, points: [])
+        let first = GeoPoint(latitude: 8, longitude: 10)
+        let last = GeoPoint(latitude: -4, longitude: 15)
+        func segment(_ point: GeoPoint) -> RouteSegment {
+            RouteSegment(songStartMs: 0, songEndMs: 0, points: [.init(timestamp: .distantPast, coordinate: point)])
+        }
+        let route = PlayRoute(segments: [empty, segment(first), empty, segment(last), empty], hasApproximateEdges: false)
+        let bounds = try XCTUnwrap(route.bounds)
+        XCTAssertEqual(bounds.southWest, GeoPoint(latitude: -4, longitude: 10))
+        XCTAssertEqual(bounds.northEast, GeoPoint(latitude: 8, longitude: 15))
+        XCTAssertNil(PlayRoute(segments: [empty, empty], hasApproximateEdges: false).bounds)
+    }
+
     func testMissingSamplesNearStartUsesNearestSampleAsApproximation() throws {
         let route = try slicer.slice(runs: [Walk.run(song: 0...60_000, wall: 10...70)],
                                      locations: Walk.samples(from: 20))
@@ -120,6 +134,18 @@ final class RouteSlicerTests: XCTestCase {
         let route = try slicer.slice(runs: [Walk.run(song: 0...60_000, wall: 10...70)],
                                      locations: Array(Walk.samples().reversed()))
         XCTAssertEqual(route.distanceMeters, 84, accuracy: 0.5)
+    }
+
+    func testRepeatedTimestampsStayInsideTheCorrectRuns() throws {
+        let locations = Walk.samples(to: 40).flatMap { [$0, $0] }
+        let runs = [Walk.run(song: 0...8_000, wall: 4...12),
+                    Walk.run(song: 8_000...8_000, wall: 20...20),
+                    Walk.run(song: 8_000...20_000, wall: 24...36)]
+        let route = try slicer.slice(runs: runs, locations: locations)
+        XCTAssertEqual(route.segments.map { segment in
+            segment.points.map { $0.timestamp.timeIntervalSince(Walk.base) }
+        }, [[4, 8, 8, 12], [20, 20], [24, 28, 28, 32, 32, 36]])
+        XCTAssertEqual(try slicer.slice(runs: runs, locations: locations.reversed()), route)
     }
 
     func testRouteRoundTripsThroughJSON() throws {

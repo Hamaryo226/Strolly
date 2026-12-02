@@ -4,9 +4,42 @@ import SoundWalkCore
 import SwiftData
 import SwiftUI
 
+enum HomeRoute: Hashable {
+    case settings, appleMusic, audioQuality, musicConnection
+    case recording, homeRecording, recordingLimits, notifications, lyrics
+    case data, records, playHistory, backup, externalServices, developer, movementLog
+
+    // 各ページはナビゲーションパスで区別される。遷移先に他の設定ページのビュー型を持ち込まない。
+    func destination(playCount: SettingsPlayCount) -> some View {
+        page(playCount: playCount).settingsPage()
+    }
+
+    private func page(playCount: SettingsPlayCount) -> AnyView {
+        switch self {
+        case .settings: AnyView(HistoryView(playCount: playCount))
+        case .appleMusic: AnyView(AppleMusicSettingsView())
+        case .audioQuality: AnyView(AppleMusicAudioQualityView())
+        case .musicConnection: AnyView(AppleMusicConnectionSettingsView())
+        case .recording: AnyView(RecordingSettingsView())
+        case .homeRecording: AnyView(HomeRecordingSettings())
+        case .recordingLimits: AnyView(RecordingLimitsView())
+        case .notifications: AnyView(NotificationSettingsView())
+        case .lyrics: AnyView(LyricsSettingsView())
+        case .data: AnyView(DataSettingsView(playCount: playCount))
+        case .records: AnyView(RecordsView())
+        case .playHistory: AnyView(PlayHistoryView())
+        case .backup: AnyView(RecordBackupView())
+        case .externalServices: AnyView(ExternalServicesView())
+        case .developer: AnyView(DeveloperSettingsView())
+        case .movementLog: AnyView(MovementLogExportView())
+        }
+    }
+}
+
 /// 設定。iOS の設定アプリと同じく、まとまりごとの項目ボタンを並べ、中身は1つ下のページに置く
 /// （Apple Music・記録とルート・通知・歌詞・データ）。設定の中では下のタブバーを出さない
 struct HistoryView: View {
+    let playCount: SettingsPlayCount
     /// 「1.0 (2)」の形のバージョン
     private static let version: String = {
         let info = Bundle.main.infoDictionary
@@ -18,9 +51,6 @@ struct HistoryView: View {
     @Environment(AppModel.self) private var model
     @AppStorage("onboardingCompleted") private var onboardingCompleted = true
     @AppStorage(LyricsSettings.key) private var showsLyrics = true
-    @Environment(\.modelContext) private var modelContext
-    /// 再生履歴の件数（開いたとき・戻ってきたとき・記録が変わったときに数える。`@Query` で全部を読まない）
-    @State private var playCount = 0
     @Environment(\.dismiss) private var dismiss
     /// 開発者向けのページを出すか（デバッグビルドと TestFlight のビルド）
     @State private var showsDeveloperTools = BuildChannel.isDebug
@@ -28,28 +58,20 @@ struct HistoryView: View {
     var body: some View {
         List {
             Section {
-                NavigationLink {
-                    AppleMusicSettingsView()
-                } label: {
+                NavigationLink(value: HomeRoute.appleMusic) {
                     SettingLabel("Apple Music", symbol: "music.note", tint: .pink) {
                         Text(model.musicAccessStatus == .authorized ? "許可" : "未許可")
                     }
                 }
-                NavigationLink {
-                    RecordingSettingsView()
-                } label: {
+                NavigationLink(value: HomeRoute.recording) {
                     SettingLabel("記録とルート", symbol: "record.circle", tint: .red) {
                         Text(model.isAutoRecordingEnabled ? "常時記録" : "オフ")
                     }
                 }
-                NavigationLink {
-                    NotificationSettingsView()
-                } label: {
+                NavigationLink(value: HomeRoute.notifications) {
                     SettingLabel("通知とライブアクティビティ", symbol: "bell.badge.fill", tint: .orange)
                 }
-                NavigationLink {
-                    LyricsSettingsView()
-                } label: {
+                NavigationLink(value: HomeRoute.lyrics) {
                     SettingLabel("歌詞", symbol: "quote.bubble", tint: .purple) {
                         Text(showsLyrics ? "オン" : "オフ")
                     }
@@ -57,16 +79,12 @@ struct HistoryView: View {
             }
 
             Section {
-                NavigationLink {
-                    DataSettingsView(playCount: playCount)
-                } label: {
+                NavigationLink(value: HomeRoute.data) {
                     SettingLabel("データ", symbol: "square.stack.3d.up.fill", tint: .blue) {
-                        Text("\(playCount)件")
+                        SettingsPlayCountLabel(model: playCount)
                     }
                 }
-                NavigationLink {
-                    ExternalServicesView().settingsPage()
-                } label: {
+                NavigationLink(value: HomeRoute.externalServices) {
                     SettingLabel("外部に送る情報", symbol: "hand.raised.fill", tint: .gray)
                 }
             }
@@ -82,9 +100,7 @@ struct HistoryView: View {
             // 開発・デバッグ用の項目は1ページにまとめ、デバッグビルドと TestFlight のビルドだけに出す（App Store では出さない）
             if showsDeveloperTools {
                 Section {
-                    NavigationLink {
-                        DeveloperSettingsView().settingsPage()
-                    } label: {
+                    NavigationLink(value: HomeRoute.developer) {
                         SettingLabel("開発者向け", symbol: "hammer.fill", tint: .gray)
                     }
                 } footer: {
@@ -105,19 +121,21 @@ struct HistoryView: View {
             }
         }
         .navigationTitle("設定")
-        .settingsPage()
-        .onAppear { countPlays() }
-        .onChange(of: RecordChanges.shared.version) { countPlays() }
-        .task {
-            if !showsDeveloperTools, await BuildChannel.isTestFlight() { showsDeveloperTools = true }
+        .modifier(SettingsPlayCountRefresh(model: playCount))
+        #if !DEBUG
+        .taskAfterNavigationAppearance(id: true) {
+            guard !showsDeveloperTools else { return }
+            let testFlight = await BuildChannel.isTestFlight()
+            if !Task.isCancelled, testFlight { showsDeveloperTools = true }
         }
+        #endif
     }
 }
 
 extension View {
-    /// 設定の中のページ。下のタブバー（と再生中の曲のバー）を出さない
+    /// 設定内では、ホームのナビゲーションが下のバーを隠すので余白も不要。
     func settingsPage() -> some View {
-        toolbar(.hidden, for: .tabBar)
+        environment(\.appBottomBarClearance, 0)
     }
 }
 
@@ -126,6 +144,7 @@ private struct AppleMusicSettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openURL) private var openURL
     @AppStorage(AutoPlay.key) private var autoPlay = true
+    @State private var isVisible = false
 
     var body: some View {
         List {
@@ -142,31 +161,45 @@ private struct AppleMusicSettingsView: View {
                         if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                     }
                 } else {
-                    AppleMusicMembershipRow()
+                    AppleMusicMembershipRow(checksSubscription: isVisible)
                 }
             } footer: {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("SoundWalkで再生した曲を記録します。再生にはApple Musicのメンバーシップが必要です。Apple Accountは、iPhoneでサインインしているものを使います。")
-                    Text("SoundWalkで聴いた曲を「ミュージック」の「最近再生した項目」に反映するには、iPhoneの設定アプリで「ミュージック」を開き、「視聴履歴を使用」をオンにしてください。")
+                    Text("SoundWalkで再生した曲を記録します。再生にはApple Musicのメンバーシップが必要です。ミュージックで利用中のApple Accountを使います。")
                 }
+            }
+            Section {
+                LabeledContent("再生方式", value: "アプリ単独で再生")
+                Text("SoundWalk専用のキューで再生します。")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            } header: {
+                Text("再生と視聴履歴")
+            } footer: {
+                Text("「最近再生した項目」への反映には、iPhoneの設定 > アプリ > ミュージック >「視聴履歴を使用」をオンにしてください。集中モードのミュージックフィルタで履歴を無効にしている場合も反映されません。")
+            }
+            Section {
+                NavigationLink(value: HomeRoute.audioQuality) {
+                    SettingLabel(AppleMusicAudioQualityView.title, symbol: "waveform", tint: .pink)
+                }
+                .accessibilityIdentifier("settings.music.audioQuality")
             }
             Section {
                 Toggle(isOn: $autoPlay) {
-                    SettingLabel("自動再生", symbol: "infinity", tint: .pink)
+                    SettingLabel("おすすめを自動で追加", symbol: "infinity", tint: .pink)
                 }
             } footer: {
-                Text("次に流れる曲がなくなったら、今の曲と最近聴いた曲から、似たアーティストや同じジャンルのおすすめの曲を続けて流します。")
+                Text("SoundWalkの再生キューの最後に、おすすめを追加します。")
             }
             Section {
-                NavigationLink {
-                    AppleMusicConnectionSettingsView()
-                } label: {
+                NavigationLink(value: HomeRoute.musicConnection) {
                     SettingLabel("歌詞・動画と認証", symbol: "key.fill", tint: .pink)
                 }
             }
         }
         .navigationTitle("Apple Music")
-        .settingsPage()
+        .onNavigationVisibilityChange { visible in
+            if isVisible != visible { isVisible = visible }
+        }
     }
 }
 
@@ -185,9 +218,7 @@ private struct RecordingSettingsView: View {
                     set: { enabled in Task { await model.setAutoRecording(enabled) } })) {
                     SettingLabel("常時記録", symbol: "record.circle", tint: .red)
                 }
-                NavigationLink {
-                    HomeRecordingSettings()
-                } label: {
+                NavigationLink(value: HomeRoute.homeRecording) {
                     SettingLabel("自宅で記録を休む", symbol: "house.fill", tint: .teal) {
                         Text(HomePresence.shared.status)
                     }
@@ -266,15 +297,12 @@ private struct RecordingSettingsView: View {
             }
 
             Section {
-                NavigationLink {
-                    RecordingLimitsView().settingsPage()
-                } label: {
+                NavigationLink(value: HomeRoute.recordingLimits) {
                     SettingLabel("記録できる場面・できない場面", symbol: "questionmark.circle", tint: .indigo)
                 }
             }
         }
         .navigationTitle("記録とルート")
-        .settingsPage()
     }
 
     private func openSystemSettings() {
@@ -326,7 +354,6 @@ private struct NotificationSettingsView: View {
         }
         .navigationTitle("通知とライブアクティビティ")
         .navigationBarTitleDisplayMode(.inline)
-        .settingsPage()
     }
 }
 
@@ -371,27 +398,22 @@ private struct LyricsSettingsView: View {
 
         }
         .navigationTitle("歌詞")
-        .settingsPage()
     }
 }
 
 /// 設定 > データ（記録・再生履歴・バックアップ）
 private struct DataSettingsView: View {
-    let playCount: Int
+    let playCount: SettingsPlayCount
 
     var body: some View {
         List {
             Section {
-                NavigationLink {
-                    RecordsView().settingsPage()
-                } label: {
+                NavigationLink(value: HomeRoute.records) {
                     SettingLabel("記録", symbol: "map", tint: .green)
                 }
-                NavigationLink {
-                    PlayHistoryView().settingsPage()
-                } label: {
+                NavigationLink(value: HomeRoute.playHistory) {
                     SettingLabel("再生履歴", symbol: "clock", tint: .blue) {
-                        Text("\(playCount)件")
+                        SettingsPlayCountLabel(model: playCount)
                     }
                 }
             } footer: {
@@ -399,15 +421,13 @@ private struct DataSettingsView: View {
             }
 
             Section {
-                NavigationLink {
-                    RecordBackupView().settingsPage()
-                } label: {
+                NavigationLink(value: HomeRoute.backup) {
                     SettingLabel("バックアップ", symbol: "externaldrive", tint: .gray)
                 }
             }
         }
         .navigationTitle("データ")
-        .settingsPage()
+        .modifier(SettingsPlayCountRefresh(model: playCount))
     }
 }
 
@@ -443,32 +463,43 @@ struct SettingLabel<Trailing: View>: View {
 /// 記録は数千件になるので、新しい方から200件ずつ読み、下まで見たら続きを読む
 struct PlayHistoryView: View {
     @Environment(\.modelContext) private var modelContext
-    @State private var plays: [TrackPlayRecord] = []
-    @State private var limit = Self.pageSize
-    @State private var hasMore = false
-    @State private var loaded = false
+    @State private var history = PlayHistoryLoader()
+    @State private var retry = 0
 
-    private static let pageSize = 200
+    private struct Refresh: Equatable {
+        let revision: PlayHistoryLoader.Revision
+        let retry: Int
+    }
 
     var body: some View {
+        let revision = history.revision
         List {
-            if loaded && plays.isEmpty {
-                Text("まだ記録がありません").foregroundStyle(.secondary)
+            if history.refreshFailed {
+                Button("再生履歴をもう一度読み込む", systemImage: "arrow.clockwise") { retry += 1 }
             }
-            ForEach(plays) { play in
-                PlayRow(play: play)
-            }
-            if hasMore {
-                ProgressView()
-                    .frame(maxWidth: .infinity)
-                    .onAppear {
-                        limit += Self.pageSize
-                        load()
+            if let page = history.page {
+                if page.entries.isEmpty && !history.refreshFailed {
+                    Text("まだ記録がありません").foregroundStyle(.secondary)
+                }
+                ForEach(page.entries) { play in
+                    PlayRow(play: play)
+                        .accessibilityIdentifier("history.record.\(play.id)")
+                }
+                if let cursor = page.next {
+                    if history.nextPageFailed {
+                        Button("以前の再生履歴をもう一度読み込む", systemImage: "arrow.clockwise") { history.retryNextPage() }
+                    } else {
+                        ProgressView()
+                            .frame(maxWidth: .infinity)
+                            .accessibilityLabel("以前の再生履歴を読み込み中")
+                            .task(id: cursor) { await history.loadNext(after: cursor, in: modelContext.container) }
                     }
+                }
             }
         }
-        .onAppear { load() }
-        .onChange(of: RecordChanges.shared.version) { load() }
+        .taskAfterNavigationAppearance(id: Refresh(revision: revision, retry: retry)) {
+            await history.refresh(revision, in: modelContext.container)
+        }
         .navigationTitle("再生履歴")
         .toolbar {
             // 曲名などの情報の提供元
@@ -478,7 +509,7 @@ struct PlayHistoryView: View {
 }
 
 private struct PlayRow: View {
-    let play: TrackPlayRecord
+    let play: PlayHistoryEntry
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -529,7 +560,8 @@ private struct PlayRow: View {
 
 /// Apple Music のメンバーシップの有無。登録していなければ、その場で登録の画面を出せる
 private struct AppleMusicMembershipRow: View {
-    @State private var subscription: MusicSubscription?
+    let checksSubscription: Bool
+    @State private var subscription = AppleMusicCatalog.shared.subscription
     @State private var showsOffer = false
 
     var body: some View {
@@ -544,8 +576,10 @@ private struct AppleMusicMembershipRow: View {
             }
         }
         .musicSubscriptionOffer(isPresented: $showsOffer)
-        .task {
+        .task(id: checksSubscription) {
+            guard checksSubscription, !Task.isCancelled else { return }
             await AppleMusicCatalog.shared.refreshSubscription()
+            guard !Task.isCancelled else { return }
             subscription = AppleMusicCatalog.shared.subscription
             for await update in MusicSubscription.subscriptionUpdates {
                 subscription = update
@@ -555,19 +589,55 @@ private struct AppleMusicMembershipRow: View {
 }
 
 
-private extension HistoryView {
-    func countPlays() {
-        playCount = (try? modelContext.fetchCount(FetchDescriptor<TrackPlayRecord>())) ?? 0
+/// 設定トップと「データ」で、同じ記録件数を同じ更新番号につき一度だけ読む。
+@MainActor @Observable
+final class SettingsPlayCount {
+    private(set) var count: Int?
+    @ObservationIgnored private var loadedVersion: Int?
+    @ObservationIgnored private var request: (version: Int, task: Task<Void, Never>)?
+
+    func load(version: Int, in container: ModelContainer) async {
+        guard !Task.isCancelled, version == RecordChanges.shared.playCountVersion else { return }
+        if loadedVersion == version { return }
+        if let request, request.version == version {
+            await request.task.value
+            return
+        }
+        request?.task.cancel()
+        let task = Task(priority: .utility) { [weak self] in
+            let worker = Task.detached(priority: .utility) {
+                try Task.checkCancellation()
+                return try ModelContext(container).fetchCount(FetchDescriptor<TrackPlayRecord>())
+            }
+            let count = await withTaskCancellationHandler { try? await worker.value } onCancel: { worker.cancel() }
+            guard let self, !Task.isCancelled else { return }
+            self.request = nil
+            guard RecordChanges.shared.playCountVersion == version, let count else { return }
+            self.loadedVersion = version
+            if self.count != count { self.count = count }
+        }
+        request = (version, task)
+        await task.value
     }
 }
 
-private extension PlayHistoryView {
-    func load() {
-        var descriptor = FetchDescriptor<TrackPlayRecord>(sortBy: [SortDescriptor(\.observedAt, order: .reverse)])
-        descriptor.fetchLimit = limit + 1
-        let fetched = (try? modelContext.fetch(descriptor)) ?? []
-        hasMore = fetched.count > limit
-        plays = Array(fetched.prefix(limit))
-        loaded = true
+private struct SettingsPlayCountLabel: View {
+    let model: SettingsPlayCount
+
+    var body: some View {
+        let count = model.count
+        Text(count.map { "\($0)件" } ?? "")
+            .accessibilityHidden(count == nil)
+    }
+}
+
+private struct SettingsPlayCountRefresh: ViewModifier {
+    let model: SettingsPlayCount
+    @Environment(\.modelContext) private var modelContext
+
+    func body(content: Content) -> some View {
+        content.taskAfterNavigationAppearance(id: RecordChanges.shared.playCountVersion) {
+            await model.load(version: RecordChanges.shared.playCountVersion, in: modelContext.container)
+        }
     }
 }

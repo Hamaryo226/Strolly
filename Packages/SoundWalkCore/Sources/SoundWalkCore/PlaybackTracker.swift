@@ -124,6 +124,7 @@ public struct PlaybackTracker {
 
     private mutating func advanceSameTrack(_ s: PlaybackSnapshot, events: inout [TrackerEvent]) {
         guard var play = active else { return }
+        if play.track.artworkURL == nil { play.track.artworkURL = s.track?.artworkURL }
         let prev = play.last
         let dt = s.observedAt.timeIntervalSince(prev.observedAt)
         // 応答が遅かった観測は時刻がずれている恐れがあるので、その分だけ許容差を広げる
@@ -323,7 +324,7 @@ public struct PlaybackTracker {
 
 private struct ActivePlay {
     let id: UUID
-    let track: TrackInfo
+    var track: TrackInfo
     /// まだ記録対象か。完走・破棄が確定したらfalse（以後イベントは出さないが、同じ曲の継続は追跡する）
     var isEligible: Bool
     var phase: Phase

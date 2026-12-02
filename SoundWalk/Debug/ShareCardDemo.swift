@@ -40,7 +40,7 @@ enum ShareCardDemo {
 
     /// 見本の散歩の曲を、記録と同じ形（`TrackPlayRecord`）でメモリだけの入れ物に入れて、週の振り返りを作る
     @MainActor
-    private static func demoRecap(_ walk: WalkShareData) -> WeeklyRecap? {
+    private static func demoRecap(_ walk: WalkShareData) -> (WeeklyRecap, [[GeoPoint]])? {
         guard let container = try? ModelContainer(for: Schema(PersistenceSchema.models),
                                                   configurations: ModelConfiguration(isStoredInMemoryOnly: true)) else { return nil }
         let context = container.mainContext
@@ -68,7 +68,9 @@ enum ShareCardDemo {
             }
         }
         try? context.save()
-        return WeeklyRecap(period: .week, start: start, context: context)
+        guard let (recap, routes) = try? WeeklyRecap.load(period: .week, start: start, context: context),
+              let lines = try? routes.load(in: context) else { return nil }
+        return (recap, lines)
     }
 
     /// bright なら明るい写真の代わり（昼の色の地図を斜めから）
@@ -118,8 +120,8 @@ enum ShareCardDemo {
             }
         }
         // 週の振り返り（見本の散歩の曲を、何日かに分けて何回か聴いたもの）
-        if let recap = demoRecap(walk) {
-            var data = RecapShareData(recap: recap)
+        if let (recap, lines) = demoRecap(walk) {
+            var data = RecapShareData(recap: recap, lines: lines)
             // 見本の曲はカタログの曲ではないので、ジャンルは見本のものを入れる
             data.genres = ["J-Pop", "オルタナティブ", "ロック"]
             for format in ShareCardFormat.allCases {

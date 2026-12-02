@@ -2,355 +2,8 @@ import MusicKit
 import SoundWalkCore
 import SwiftUI
 
-/// ミュージックのタブ（Apple Music を使うとき。地図の右上の音符の家のボタンから開く）。見た目はミュージックアプリに合わせる:
-/// - ホーム: いちばん上に「トップピック」を大きなカード（ジャケットの下にジャケットの色の帯）で、その下に「最近再生した項目」・
-///   あなたへのおすすめ・ライブラリのプレイリストを横に送れる並びで出す。段の見出し（＞付き）をタップすると全部を並べたページへ
-/// - 検索: 検索欄をタップすると、最近検索した語と「カテゴリーを探す」（ジャンルの色のタイル。タップでジャンルの人気の曲など）。
-///   打っている間は検索語の候補と合いそうな項目、決めると「トップ結果・アーティスト・アルバム・曲…」の切り替えで結果を出す
-/// アルバム・アーティストは既存のページへ、プレイリストはプレイリストのページへ移る。曲・ステーションはその場で再生する
-/// （どれもアプリの中のプレイヤーで鳴らす）
-struct MusicHomeView: View {
-    /// 検索の出し方
-    enum SearchStyle {
-        /// ホームの上に検索欄（横に送るページ。iOS 25 まで）
-        case inline
-        /// 検索欄を出さない（タブバーの「検索」のタブで探す。iOS 26 から）
-        case none
-        /// 「検索」のタブ。初めからカテゴリーと検索を出し、検索欄はタブバーに出る
-        case tab
-    }
-
-    /// 検索するところ（「検索」のタブの「Apple Music」と「ライブラリ」の切り替え）
-    enum SearchScope: Hashable {
-        case catalog, library
-    }
-
-    var onOpenPlayer: () -> Void = {}
-    var searchStyle: SearchStyle = .inline
-    /// 増えたら検索欄にフォーカスする（「検索」のタブを出しているときに、もう一度そのタブをタップした）
-    var focusRequest = 0
-
-    @Environment(AppModel.self) private var model
-    @Environment(\.showsNowPlayingBar) private var showsNowPlayingBar
-    /// 覚えている分があれば、開いたときにすぐ出す（古ければ裏で読み直す）
-    @State private var sections: [MusicHomeSection]? = MusicPageCache.shared.sections(MusicPageCache.homeKey)
-    @State private var loadError: String?
-    @State private var query = ""
-    @State private var isSearchPresented = false
-    @State private var scope: SearchScope = .catalog
-    /// 新着・ラジオ・ライブラリのページ
-    @Remembered("browse") private var browsePage: MusicBrowseSource? = nil
-    /// 決めた（キーボードの検索を押した・候補を選んだ）検索語。nil なら打っている途中（候補を出す）
-    @State private var submitted: String?
-    @State private var suggestions: MusicSearchSuggestions?
-    @State private var results: MusicSearchResults?
-    @State private var category: SearchCategory = .top
-    @State private var isSearching = false
-    @Remembered("next") private var next: MusicRoute? = nil
-    @Remembered("shelf") private var shelf: MusicHomeSection? = nil
-    @Remembered("genre") private var genre: MusicGenreTile? = nil
-    @State private var playingID: String?
-    @AppStorage("musicRecentSearches") private var recentStore = ""
-
-    private var term: String { query.trimmingCharacters(in: .whitespaces) }
-
-    var body: some View {
-        Group {
-            if searchStyle == .tab || isSearchPresented || !term.isEmpty {
-                searchContent
-            } else if let sections {
-                home(sections)
-            } else if let loadError {
-                ContentUnavailableView {
-                    Label("ホームを読み込めません", systemImage: "exclamationmark.triangle")
-                } description: {
-                    Text(loadError)
-                } actions: {
-                    Button("もう一度") { Task { await load(force: true) } }
-                }
-                // 上のバーに画面名を出さないので、見出しはここに置く
-                .safeAreaInset(edge: .top) { PageHeading("ホーム").padding(.horizontal, 20) }
-            } else {
-                MusicLoadingShelves(onBrowse: { browsePage = $0 })
-            }
-        }
-        .navigationTitle(searchStyle == .tab ? "検索" : "ホーム")
-        // 検索のタブ: 大きい見出しは上のバーの中に出す（.large の縮む見出しにしない）。
-        // .large だと、少し送って見出しが縮んだところでアルバムなどを開き、ズームで戻ると、
-        // 見出しが大きく戻って送った位置も先頭へ戻ってしまう（iOS 26・27）
-        // ホーム: 見出しは中身の先頭に置き、送っても上のバーに画面名を出さない
-        .modifier(MusicHomeTitleStyle(isSearchTab: searchStyle == .tab))
-        .modifier(MusicSearchField(style: searchStyle, query: $query, isPresented: $isSearchPresented, scope: $scope))
-        .onChange(of: focusRequest) { isSearchPresented = true }
-        .onSubmit(of: .search) { submit(term) }
-        .onChange(of: query) {
-            // 決めたあとで語を変えたら、また候補を出す
-            if let submitted, submitted != term { self.submitted = nil }
-        }
-        .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 8) {
-                if model.coordinator.isRecording && showsNowPlayingBar {
-                    NowPlayingBar(nowPlaying: model.coordinator.nowPlaying, compactness: 0, onTap: onOpenPlayer)
-                        .padding(.horizontal, 16)
-                }
-            }
-            .padding(.bottom, 8)
-        }
-        .musicDestination($next, onOpenPlayer: onOpenPlayer)
-        .scopedDestination(item: $shelf, "shelf") { MusicShelfPage(section: $0, onOpenPlayer: onOpenPlayer) }
-        .scopedDestination(item: $genre, "genre") { MusicGenrePage(genre: $0, onOpenPlayer: onOpenPlayer) }
-        .scopedDestination(item: $browsePage, "browse") { MusicGenrePage(source: $0, onOpenPlayer: onOpenPlayer) }
-        // タブを開くたびに、古ければ裏で読み直す（覚えている分は出したまま）
-        .task { if searchStyle != .tab { await load() } }
-        // 打っている間の候補（打つのが止まってから）
-        .task(id: SearchKey(term: term, scope: scope)) {
-            guard !term.isEmpty, submitted == nil || scope == .library else { suggestions = nil; return }
-            try? await Task.sleep(for: .milliseconds(200))
-            guard !Task.isCancelled else { return }
-            // ライブラリは候補を出さず、打つのが止まったらそのまま探す
-            if scope == .library {
-                suggestions = nil
-                submitted = term
-                return
-            }
-            if let found = try? await AppleMusicCatalog.shared.searchSuggestions(term), !Task.isCancelled {
-                suggestions = found
-            }
-        }
-        // 決めた語の結果
-        .task(id: SearchKey(term: submitted ?? "", scope: scope)) {
-            guard let submitted else { results = nil; return }
-            isSearching = true
-            defer { isSearching = false }
-            do {
-                let found = scope == .library ? try await AppleMusicCatalog.shared.searchLibrary(submitted)
-                    : try await AppleMusicCatalog.shared.search(submitted)
-                guard !Task.isCancelled else { return }
-                results = found
-                MusicItemAction.prefetch(found.top)
-                category = SearchCategory.allCases.first { !found.items(in: $0).isEmpty } ?? .top
-            } catch {
-                if !Task.isCancelled { TopBanner.shared.report(error) }
-            }
-        }
-    }
-
-    // MARK: - ホーム
-
-    private func home(_ sections: [MusicHomeSection]) -> some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 30) {
-                PageHeading("ホーム").padding(.horizontal, 20).padding(.bottom, -18)
-                // ミュージックアプリのタブと同じ、新着・ラジオ・ライブラリ
-                MusicBrowseButtons { browsePage = $0 }
-                if sections.isEmpty {
-                    ContentUnavailableView("まだ何もありません", systemImage: "music.note.house",
-                                           description: Text("Apple Musicで曲を聴くと、ここにおすすめが並びます。"))
-                }
-                ForEach(sections) { section in
-                    MusicShelfView(section: section, playingID: playingID, onOpen: open, onSeeAll: { shelf = section })
-                }
-            }
-            .padding(.vertical, 12)
-        }
-        .refreshable { await load(force: true) }
-    }
-
-    // MARK: - 検索
-
-    @ViewBuilder
-    private var searchContent: some View {
-        if term.isEmpty {
-            browse
-        } else if submitted == nil {
-            suggestionList
-        } else {
-            searchResults
-        }
-    }
-
-    /// 検索欄をタップしたとき: 最近検索した語と、カテゴリー（ジャンル）
-    private var browse: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                if !recentSearches.isEmpty {
-                    VStack(alignment: .leading, spacing: 0) {
-                        HStack {
-                            Text("最近検索した項目").font(.title3.bold())
-                            Spacer()
-                            Button("消去") { recentStore = "" }
-                                .font(.subheadline)
-                        }
-                        .padding(.bottom, 6)
-                        ForEach(recentSearches, id: \.self) { recent in
-                            Button { pick(recent) } label: {
-                                HStack(spacing: 12) {
-                                    Image(systemName: "clock.arrow.circlepath")
-                                        .foregroundStyle(.secondary)
-                                    Text(recent).foregroundStyle(.primary)
-                                    Spacer()
-                                }
-                                .padding(.vertical, 11)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            Divider().padding(.leading, 32)
-                        }
-                    }
-                    .padding(.horizontal, 20)
-                }
-                MusicGenreGrid { genre = $0 }
-            }
-            .padding(.vertical, 12)
-        }
-        .scrollDismissesKeyboard(.immediately)
-    }
-
-    /// 打っている途中: 検索語の候補と、合いそうな項目
-    private var suggestionList: some View {
-        List {
-            if let suggestions {
-                ForEach(suggestions.terms) { suggestion in
-                    Button { pick(suggestion.searchTerm) } label: {
-                        Label { Text(suggestion.displayTerm).foregroundStyle(.primary) } icon: {
-                            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                ForEach(suggestions.top) { item in
-                    MusicZoomButton(key: "top-\(item.id)") { open(item) } label: { MusicResultRow(item: item, playingID: playingID) }
-                        .buttonStyle(.plain)
-                        // 長押しで、曲・アルバムの操作のリスト
-                        .musicItemContextMenu(item)
-                }
-            }
-        }
-        .listStyle(.plain)
-        .scrollDismissesKeyboard(.immediately)
-    }
-
-    @ViewBuilder
-    private var searchResults: some View {
-        if let results, !results.isEmpty {
-            List {
-                Section {
-                    ForEach(results.items(in: category)) { item in
-                        MusicZoomButton(key: "result-\(item.id)") { open(item) } label: { MusicResultRow(item: item, playingID: playingID) }
-                            .buttonStyle(.plain)
-                            // 長押しで、曲・アルバムの操作のリスト
-                            .musicItemContextMenu(item)
-                    }
-                } header: {
-                    categoryPicker(results)
-                }
-            }
-            .listStyle(.plain)
-            .scrollDismissesKeyboard(.immediately)
-        } else if isSearching || results == nil {
-            ProgressView()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            ContentUnavailableView.search(text: submitted ?? term)
-        }
-    }
-
-    /// 「トップ結果・アーティスト・アルバム・曲…」の切り替え（結果のある種類だけ）
-    private func categoryPicker(_ results: MusicSearchResults) -> some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 8) {
-                ForEach(SearchCategory.allCases.filter { !results.items(in: $0).isEmpty }, id: \.self) { item in
-                    let selected = item == category
-                    Button { withAnimation(.snappy) { category = item } } label: {
-                        Text(item.title)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(selected ? Color.white : Color.primary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
-                            .background(selected ? Color.accentColor : Color(.secondarySystemFill), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-        }
-        .scrollIndicators(.hidden)
-        .listRowInsets(EdgeInsets())
-        .textCase(nil)
-    }
-
-    private var recentSearches: [String] {
-        recentStore.split(separator: "\n").map(String.init)
-    }
-
-    /// 候補や最近の語を選んだ: 欄に入れて、その語で探す
-    private func pick(_ text: String) {
-        query = text
-        submit(text)
-    }
-
-    private func submit(_ text: String) {
-        let text = text.trimmingCharacters(in: .whitespaces)
-        guard !text.isEmpty else { return }
-        submitted = text
-        // 最近検索した語（新しい順に10個まで）
-        recentStore = ([text] + recentSearches.filter { $0 != text }).prefix(10).joined(separator: "\n")
-    }
-
-    // MARK: - 操作
-
-    private func open(_ item: MusicShelfItem) {
-        if MusicItemAction.needsCatalogMatch(item) {
-            guard playingID == nil else { return }
-            playingID = item.id
-            Task {
-                defer { playingID = nil }
-                if let route = await MusicItemAction.catalogRoute(for: item) {
-                    next = route
-                } else {
-                    TopBanner.shared.error("Apple Musicのカタログに見つかりません")
-                }
-            }
-            return
-        }
-        if let route = MusicItemAction.route(for: item) {
-            next = route
-            return
-        }
-        guard playingID == nil else { return }
-        playingID = item.id
-        Task {
-            defer { playingID = nil }
-            do {
-                try await MusicItemAction.play(item, model: model)
-            } catch {
-                TopBanner.shared.report(error)
-            }
-        }
-    }
-
-    /// ホームを読む。覚えている分が新しければ読まない（force なら必ず読む）。
-    /// 覚えている分を出しているときに読めなかったら、そのまま出しておく（引っ張って読み直したときだけ知らせる）
-    private func load(force: Bool = false) async {
-        let cache = MusicPageCache.shared
-        let key = MusicPageCache.homeKey
-        if sections == nil { sections = cache.sections(key) }
-        guard force || sections == nil || !cache.isFresh(key) else { return }
-        loadError = nil
-        do {
-            sections = try await cache.load(key) { try await AppleMusicCatalog.shared.homeSections() }
-        } catch {
-            if sections == nil {
-                loadError = PlayerSheet.message(for: error)
-            } else if force {
-                TopBanner.shared.report(error)
-            }
-        }
-    }
-}
-
 /// 検索の結果の種類の切り替え
-enum SearchCategory: CaseIterable, Hashable {
+enum SearchCategory: CaseIterable, Hashable, Sendable {
     case top, artists, albums, songs, playlists, stations
 
     var title: String {
@@ -384,36 +37,35 @@ enum MusicItemAction {
     /// 並びの初めの方のアルバム・アーティストのページを先に読んでおく（タップしたとき、すぐ出せるように）。
     /// 呼ぶ側で段ごとに3つまでに絞る。読むのは全部でアルバム12・アーティスト6まで
     static func prefetch(_ items: [MusicShelfItem]) {
-        let albums = items.filter { $0.kind == .album }.prefix(12).map(\.id)
+        let albums = items.filter { $0.kind == .album && $0.isFromLibrary != true }.prefix(12).map(\.id)
         let artists = items.filter { $0.kind == .artist }.prefix(6).map(\.id)
         AppleMusicCatalog.shared.prefetchAlbums(Array(albums))
         AppleMusicCatalog.shared.prefetchArtists(Array(artists))
     }
 
-    /// 移るページ（アルバム・プレイリスト・アーティスト）。曲・ステーションは nil（その場で再生する）
+    /// 各項目の詳細ページ。ステーションはその場で再生する。
     static func route(for item: MusicShelfItem) -> MusicRoute? {
         switch item.kind {
-        case .album: return .album(item.id)
-        case .playlist: return .playlist(item.id)
+        case .album:
+            if let trackID = item.albumTrackID { return .albumOfTrack(trackID, inLibrary: item.isFromLibrary == true) }
+            return .album(item.id, inLibrary: item.isFromLibrary == true)
+        case .playlist: return .playlist(item.id, inLibrary: item.isFromLibrary == true)
         case .artist: return .artist(ArtistRef(id: item.id, name: item.title))
-        case .song, .station: return nil
+        case .song: return .albumOfTrack(item.id, inLibrary: item.isFromLibrary == true)
+        case .station: return nil
         }
     }
 
-    /// ライブラリのアルバム・アーティスト（ページはカタログから読むので、先にカタログで同じものを探す）
-    static func needsCatalogMatch(_ item: MusicShelfItem) -> Bool {
-        (item.kind == .album || item.kind == .artist) && !MusicLinks.isCatalogID(item.id)
-    }
-
-    /// カタログで同じものを探してから移るページ
-    static func catalogRoute(for item: MusicShelfItem) async -> MusicRoute? {
-        guard let found = await AppleMusicCatalog.shared.catalogItem(for: item) else { return nil }
-        return route(for: found)
-    }
-
     static func play(_ item: MusicShelfItem, model: AppModel) async throws {
+        if item.kind == .song, item.continuesWithSimilarSongs == true {
+            try await model.playRecommendedSong(id: item.id)
+            return
+        }
+        #if DEBUG
+        if MusicWorkspaceDemo.isEnabled { MusicWorkspaceDemo.play(item); return }
+        #endif
         switch item.kind {
-        case .song: try await model.playAppleMusicSong(id: item.id)
+        case .song: try await model.playAppleMusicSong(id: item.id, inLibrary: item.isFromLibrary == true)
         case .station: try await model.playStation(id: item.id)
         default: break
         }
@@ -424,7 +76,7 @@ enum MusicItemAction {
 struct MusicShelfView: View {
     let section: MusicHomeSection
     let playingID: String?
-    let onOpen: (MusicShelfItem) -> Void
+    let onOpen: (MusicShelfItem, String) -> Void
     var onSeeAll: (() -> Void)?
 
     @Environment(AppModel.self) private var model
@@ -447,7 +99,7 @@ struct MusicShelfView: View {
                     LazyHStack(alignment: .top, spacing: section.style == .large ? 12 : 14) {
                         ForEach(section.items) { item in
                             MusicZoomButton(key: "\(section.id)-\(item.id)", wholeLabel: section.style == .large) {
-                                onOpen(item)
+                                onOpen(item, $0)
                             } label: {
                                 if section.style == .large {
                                     MusicLargeCard(item: item, isLoading: playingID == item.id)
@@ -498,7 +150,7 @@ struct MusicShelfView: View {
         ScrollView(.horizontal) {
             LazyHStack(alignment: .top, spacing: 12) {
                 ForEach(section.items) { item in
-                    MusicZoomButton(key: "\(section.id)-\(item.id)", wholeLabel: true) { onOpen(item) } label: {
+                    MusicZoomButton(key: "\(section.id)-\(item.id)", wholeLabel: true) { onOpen(item, $0) } label: {
                         MusicHeroCard(item: item, isLoading: playingID == item.id)
                     }
                         .buttonStyle(.plain)
@@ -527,9 +179,9 @@ struct MusicShelfView: View {
                     VStack(spacing: 0) {
                         ForEach(columns[column]) { item in
                             let isCurrent = now?.isSameSong(id: item.id, title: item.title, artist: item.subtitle) == true
-                            MusicZoomButton(key: "\(section.id)-\(item.id)") { onOpen(item) } label: {
+                            MusicZoomButton(key: "\(section.id)-\(item.id)") { onOpen(item, $0) } label: {
                                 HStack(spacing: 12) {
-                                    MusicArtwork(artwork: item.artwork, size: 48)
+                                    MusicArtwork(item: item, size: 48)
                                         .overlay {
                                             if isCurrent {
                                                 Color.black.opacity(0.45)
@@ -583,7 +235,7 @@ struct MusicShelfView: View {
                 ForEach(columns.indices, id: \.self) { column in
                     VStack(alignment: .leading, spacing: 18) {
                         ForEach(columns[column]) { item in
-                            MusicZoomButton(key: "\(section.id)-\(item.id)") { onOpen(item) } label: {
+                            MusicZoomButton(key: "\(section.id)-\(item.id)") { onOpen(item, $0) } label: {
                                 MusicCard(item: item, isLoading: playingID == item.id)
                             }
                                 .buttonStyle(.plain)
@@ -610,9 +262,9 @@ struct MusicShelfView: View {
                     VStack(spacing: 0) {
                         ForEach(columns[column], id: \.element.id) { index, item in
                             let isLastInColumn = item.id == columns[column].last?.element.id
-                            MusicZoomButton(key: "\(section.id)-\(item.id)") { onOpen(item) } label: {
+                            MusicZoomButton(key: "\(section.id)-\(item.id)") { onOpen(item, $0) } label: {
                                 HStack(spacing: 12) {
-                                    MusicArtwork(artwork: item.artwork, size: 48)
+                                    MusicArtwork(item: item, size: 48)
                                     Text("\(index + 1)")
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.secondary)
@@ -769,7 +421,7 @@ struct MusicCard: View {
 
     var body: some View {
         VStack(alignment: item.kind == .artist ? .center : .leading, spacing: 4) {
-            MusicArtwork(artwork: item.artwork, size: size, circle: item.kind == .artist)
+            MusicArtwork(item: item, size: size)
                 .overlay(alignment: .bottomTrailing) {
                     if item.kind == .station {
                         Image(systemName: "dot.radiowaves.left.and.right")
@@ -825,6 +477,8 @@ struct MusicLargeCard: View {
             Group {
                 if let artwork = item.artwork {
                     ArtworkImage(artwork, width: Self.width, height: Self.width)
+                } else if let url = item.wideArtworkURL {
+                    Artwork(url: url, size: Self.width, cornerRadius: 0)
                 } else {
                     Color.secondary.opacity(0.2)
                 }
@@ -889,7 +543,7 @@ struct MusicResultRow: View {
         let now = model.coordinator.nowPlaying
         let isCurrent = item.kind == .song && now?.isSameSong(id: item.id, title: item.title, artist: item.subtitle) == true
         HStack(spacing: 12) {
-            MusicArtwork(artwork: item.artwork, size: 52, circle: item.kind == .artist)
+            MusicArtwork(item: item, size: 52)
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title)
                     .lineLimit(1)
@@ -975,21 +629,57 @@ struct MusicShelfPage: View {
 
     @Environment(AppModel.self) private var model
     @Environment(\.showsNowPlayingBar) private var showsNowPlayingBar
-    @Remembered("next") private var next: MusicRoute? = nil
+    @Environment(\.isAppPageActive) private var isMusicTabActive
+    @Environment(\.scenePhase) private var scenePhase
+    @Remembered("next") private var next: MusicDestination? = nil
     @State private var playingID: String?
+    @State private var isCityPageVisible = false
+
+    private var items: [MusicShelfItem] {
+        if section.id == "library-playlists", let playlists = MusicLibrarySync.shared.playlistItems { return playlists }
+        return section.items
+    }
 
     var body: some View {
+        Group {
+            if section.id == MusicHomeSection.cityChartsID {
+                CityChartRankingView(section: section, isActive: isCityPageVisible && isMusicTabActive && scenePhase == .active,
+                                     checksScrollVisibility: false) { ranked in
+                    shelfContent(ranked.items).navigationTitle(ranked.title)
+                }
+                .onNavigationVisibilityChange { isCityPageVisible = $0 }
+            } else {
+                shelfContent(items).navigationTitle(section.title)
+            }
+        }
+        .appBottomBarSafeArea()
+        .navigationBarTitleDisplayMode(.inline)
+        .musicDestination($next, onOpenPlayer: onOpenPlayer)
+        .taskAfterNavigationAppearance(id: playlistRevision) {
+            if playlistRevision != nil { _ = try? await MusicLibrarySync.shared.playlists() }
+        }
+        .safeAreaInset(edge: .bottom) {
+            if model.coordinator.isRecording && showsNowPlayingBar {
+                NowPlayingBar(nowPlaying: model.coordinator.nowPlaying, compactness: 0, onTap: onOpenPlayer)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            }
+        }
+    }
+
+    private func shelfContent(_ items: [MusicShelfItem]) -> some View {
         GeometryReader { proxy in
             // 2列（広い画面では、1枚が160pt前後になるよう列を増やす）
             let count = max(2, Int((proxy.size.width - 20 * 2 + 14) / (160 + 14)))
             let size = (proxy.size.width - 20 * 2 - 14 * CGFloat(count - 1)) / CGFloat(count)
             if section.style == .songs || section.style == .chart {
                 // 曲は1曲ずつの行で並べる（ミュージックアプリの「ベストニューソング」の「すべて表示」と同じ）
-                List(section.items) { item in
-                    MusicZoomButton(key: "row-\(item.id)") { open(item) } label: {
+                List(items) { item in
+                    MusicZoomButton(key: "row-\(item.id)") { open(item, from: $0) } label: {
                         MusicResultRow(item: item, playingID: playingID, showsKind: false)
                     }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("music.shelf.detail.\(item.id)")
                         // 長押しで、曲・アルバムの操作のリスト
                         .musicItemContextMenu(item)
                         .alignmentGuide(.listRowSeparatorLeading) { _ in 64 }
@@ -999,10 +689,11 @@ struct MusicShelfPage: View {
             ScrollView {
                 LazyVGrid(columns: Array(repeating: GridItem(.fixed(size), spacing: 14), count: count), alignment: .leading,
                           spacing: 20) {
-                    ForEach(section.items) { item in
-                        MusicZoomButton(key: "grid-\(item.id)") { open(item) } label: {
+                    ForEach(items) { item in
+                        MusicZoomButton(key: "grid-\(item.id)") { open(item, from: $0) } label: {
                             MusicCard(item: item, isLoading: playingID == item.id, size: size)
                         }
+                            .accessibilityIdentifier("music.shelf.detail.\(item.id)")
                             .buttonStyle(.plain)
                             // 長押しで、曲・アルバムの操作のリスト
                             .musicItemContextMenu(item)
@@ -1013,34 +704,16 @@ struct MusicShelfPage: View {
             }
             }
         }
-        .navigationTitle(section.title)
-        .navigationBarTitleDisplayMode(.inline)
-        .musicDestination($next, onOpenPlayer: onOpenPlayer)
-        .safeAreaInset(edge: .bottom) {
-            if model.coordinator.isRecording && showsNowPlayingBar {
-                NowPlayingBar(nowPlaying: model.coordinator.nowPlaying, compactness: 0, onTap: onOpenPlayer)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
-            }
-        }
     }
 
-    private func open(_ item: MusicShelfItem) {
-        if MusicItemAction.needsCatalogMatch(item) {
-            guard playingID == nil else { return }
-            playingID = item.id
-            Task {
-                defer { playingID = nil }
-                if let route = await MusicItemAction.catalogRoute(for: item) {
-                    next = route
-                } else {
-                    TopBanner.shared.error("Apple Musicのカタログに見つかりません")
-                }
-            }
-            return
-        }
+    private var playlistRevision: UInt64? {
+        guard section.id == "library-playlists", isMusicTabActive, scenePhase == .active else { return nil }
+        return MusicLibrarySync.shared.revision
+    }
+
+    private func open(_ item: MusicShelfItem, from sourceID: String) {
         if let route = MusicItemAction.route(for: item) {
-            next = route
+            next = MusicDestination(route: route, artworkSourceID: sourceID, albumPreview: item.openingAlbumPreview)
             return
         }
         guard playingID == nil else { return }
@@ -1057,15 +730,12 @@ struct MusicShelfPage: View {
 }
 
 /// ミュージックのタブから開く、段を並べたページ（中身はどこから読むか）
-enum MusicBrowseSource: Hashable, Identifiable {
-    /// ジャンル（「カテゴリーを探す」から）: そのジャンルのトップソング・人気のアルバム・プレイリスト
-    case genre(MusicGenreTile)
+enum MusicBrowseSource: Hashable, Identifiable, Sendable {
     /// 新着・ラジオ・ライブラリ（ミュージックアプリのタブと同じもの）
     case newMusic, radio, library
 
     var id: String {
         switch self {
-        case .genre(let genre): return "genre-\(genre.id)"
         case .newMusic: return "new"
         case .radio: return "radio"
         case .library: return "library"
@@ -1074,7 +744,6 @@ enum MusicBrowseSource: Hashable, Identifiable {
 
     var title: String {
         switch self {
-        case .genre(let genre): return genre.name
         case .newMusic: return "新着"
         case .radio: return "ラジオ"
         case .library: return "ライブラリ"
@@ -1083,48 +752,43 @@ enum MusicBrowseSource: Hashable, Identifiable {
 
     var symbol: String {
         switch self {
-        case .genre: return "square.grid.2x2.fill"
         case .newMusic: return "square.grid.2x2.fill"
         case .radio: return "dot.radiowaves.left.and.right"
         case .library: return "music.note.square.stack.fill"
         }
     }
-
-    func load() async throws -> [MusicHomeSection] {
-        let catalog = AppleMusicCatalog.shared
-        switch self {
-        case .genre(let genre): return try await catalog.genreSections(id: genre.id)
-        case .newMusic: return try await catalog.newMusicSections()
-        case .radio: return try await catalog.radioSections()
-        case .library: return try await catalog.librarySections()
-        }
-    }
 }
 
-/// 段を並べたページ（ジャンル・新着・ラジオ・ライブラリ）
+/// 検索の「ジャンルから探す」から開く、ジャンル別のチャート。
 struct MusicGenrePage: View {
-    let source: MusicBrowseSource
-    var onOpenPlayer: () -> Void = {}
+    let genre: MusicGenreTile
+    let onOpenPlayer: () -> Void
 
     init(genre: MusicGenreTile, onOpenPlayer: @escaping () -> Void = {}) {
-        self.init(source: .genre(genre), onOpenPlayer: onOpenPlayer)
-    }
-
-    init(source: MusicBrowseSource, onOpenPlayer: @escaping () -> Void = {}) {
-        self.source = source
+        self.genre = genre
         self.onOpenPlayer = onOpenPlayer
-        _sections = State(initialValue: MusicPageCache.shared.sections(source.id))
+        // キャッシュを解放しても、開いているページには表示済みの一覧を残す。
+        _sections = State(initialValue: MusicPageCache.shared.cachedGenreSections(id: genre.id))
     }
 
     @Environment(AppModel.self) private var model
     @Environment(\.showsNowPlayingBar) private var showsNowPlayingBar
+    @Environment(\.isAppPageActive) private var isMusicTabActive
+    @Environment(\.scenePhase) private var scenePhase
     @State private var sections: [MusicHomeSection]?
     @State private var loadError: String?
-    @Remembered("next") private var next: MusicRoute? = nil
+    @State private var isPageVisible: Bool?
+    @Remembered("next") private var next: MusicDestination? = nil
     @Remembered("shelf") private var shelf: MusicHomeSection? = nil
     @State private var playingID: String?
 
+    private var loadKey: String? {
+        guard isMusicTabActive, scenePhase == .active, isPageVisible != false else { return nil }
+        return genre.id
+    }
+
     var body: some View {
+        let request = loadKey
         Group {
             if let sections {
                 ScrollView {
@@ -1151,11 +815,12 @@ struct MusicGenrePage: View {
                 MusicLoadingShelves()
             }
         }
-        .navigationTitle(source.title)
-        // 大きい見出しを縮む見出しにしない（ホームと同じ理由。`MusicHomeView`）
+        .appBottomBarSafeArea()
+        .navigationTitle(genre.name)
+        // 大きい見出しを縮む見出しにしない（音楽画面からの戻り操作で位置を保つため）
         .toolbarTitleDisplayMode(.inlineLarge)
         .musicDestination($next, onOpenPlayer: onOpenPlayer)
-        .scopedDestination(item: $shelf, "shelf") { MusicShelfPage(section: $0, onOpenPlayer: onOpenPlayer) }
+        .scopedDestination(item: $shelf, "shelf", identity: { $0.id }) { MusicShelfPage(section: $0, onOpenPlayer: onOpenPlayer) }
         .safeAreaInset(edge: .bottom) {
             if model.coordinator.isRecording && showsNowPlayingBar {
                 NowPlayingBar(nowPlaying: model.coordinator.nowPlaying, compactness: 0, onTap: onOpenPlayer)
@@ -1163,25 +828,25 @@ struct MusicGenrePage: View {
                     .padding(.bottom, 8)
             }
         }
-        .task(id: source.id) { await load() }
-    }
-
-    private func open(_ item: MusicShelfItem) {
-        if MusicItemAction.needsCatalogMatch(item) {
-            guard playingID == nil else { return }
-            playingID = item.id
-            Task {
-                defer { playingID = nil }
-                if let route = await MusicItemAction.catalogRoute(for: item) {
-                    next = route
-                } else {
-                    TopBanner.shared.error("Apple Musicのカタログに見つかりません")
+        .onNavigationVisibilityChange { isPageVisible = $0 }
+        .task(id: request) { if request != nil { await load() } }
+        #if DEBUG
+        .toolbar {
+            if MusicWorkspaceDemo.profilesGenreCache {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("キャッシュを消去", systemImage: "memorychip") {
+                        AppDelegate().applicationDidReceiveMemoryWarning(UIApplication.shared)
+                    }
+                    .accessibilityIdentifier("music.genre.clearCache")
                 }
             }
-            return
         }
+        #endif
+    }
+
+    private func open(_ item: MusicShelfItem, from sourceID: String) {
         if let route = MusicItemAction.route(for: item) {
-            next = route
+            next = MusicDestination(route: route, artworkSourceID: sourceID, albumPreview: item.openingAlbumPreview)
             return
         }
         guard playingID == nil else { return }
@@ -1196,17 +861,20 @@ struct MusicGenrePage: View {
         }
     }
 
-    /// 覚えている分を出したまま、古ければ読み直す（ライブラリは変わりやすいので毎回）
+    /// 覚えている分を出したまま、期限切れや取得に失敗した分を読み直す。
     private func load() async {
-        let cache = MusicPageCache.shared
-        if sections == nil { sections = cache.sections(source.id) }
-        guard sections == nil || source == .library || !cache.isFresh(source.id) else { return }
+        guard !Task.isCancelled else { return }
         loadError = nil
         do {
-            let source = source
-            sections = try await cache.load(source.id) { try await source.load() }
+            let loaded = try await MusicPageCache.shared.genreSections(id: genre.id) { cached in
+                if !Task.isCancelled, sections != cached { sections = cached }
+            }
+            guard !Task.isCancelled else { return }
+            if sections != loaded { sections = loaded }
         } catch {
-            if sections == nil { loadError = PlayerSheet.message(for: error) }
+            if !Task.isCancelled, !AppleMusicError.isCancellation(error), sections == nil {
+                loadError = PlayerSheet.message(for: error)
+            }
         }
     }
 }
@@ -1219,19 +887,27 @@ struct MusicGenrePage: View {
 /// - 曲の一覧（ジャケット・曲名・アーティスト・「…」。区切りの線は曲名の左から）。下に曲数と長さ
 struct PlaylistPage: View {
     let playlistID: String
+    let inLibrary: Bool
     var onOpenPlayer: () -> Void = {}
 
-    init(playlistID: String, onOpenPlayer: @escaping () -> Void = {}) {
+    init(playlistID: String, inLibrary: Bool = false, onOpenPlayer: @escaping () -> Void = {}) {
         self.playlistID = playlistID
+        self.inLibrary = inLibrary
         self.onOpenPlayer = onOpenPlayer
         // 先に読んであれば、読み込み中を出さずにすぐ出す
-        _page = State(initialValue: AppleMusicCatalog.shared.cachedPlaylistPage(id: playlistID))
-        _artists = State(initialValue: AppleMusicCatalog.shared.cachedPlaylistArtists(id: playlistID) ?? [])
+        let catalog = AppleMusicCatalog.shared
+        let cached = catalog.cachedPlaylistPage(id: playlistID, inLibrary: inLibrary)
+        _page = State(initialValue: cached)
+        _artists = State(initialValue: cached.flatMap { page in
+            catalog.cachedPlaylistArtists(for: page).map { (page.artistsVersion, $0) }
+        })
     }
 
     @Environment(AppModel.self) private var model
     @Environment(\.showsNowPlayingBar) private var showsNowPlayingBar
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.isAppPageActive) private var isMusicTabActive
+    @Environment(\.scenePhase) private var scenePhase
     /// ページの大きさ（広い画面で横向きなら、上のジャケットをさらに低くする）
     @State private var pageSize: CGSize = .zero
     @State private var page: MusicPlaylistPage?
@@ -1243,11 +919,35 @@ struct PlaylistPage: View {
     /// 曲の「…」のメニューの操作
     @State private var trackActions = TrackActions()
     /// 入っている曲のアーティスト（いちばん下に並べる）
-    @State private var artists: [MusicShelfItem]
+    @State private var artists: (version: UUID, items: [MusicShelfItem])?
+    @State private var isNearArtistShelf = false
+    // 初回は遷移中から読み始める。いったん表示した後は、隠れている間の更新を見送る。
+    @State private var playlistIsVisible: Bool?
     /// アーティストを押して移るページ
-    @Remembered("next") private var next: MusicRoute? = nil
+    @Remembered("next") private var next: MusicDestination? = nil
 
     private var nowPlaying: NowPlaying? { model.coordinator.nowPlaying }
+
+    private var canLoadPlaylist: Bool { isMusicTabActive && scenePhase == .active }
+
+    private var playlistLoadKey: String? {
+        guard canLoadPlaylist, playlistIsVisible != false else { return nil }
+        let isLibrary = inLibrary || playlistID.hasPrefix("p.") || page?.isFromLibrary == true
+        return "\(playlistID):\(isLibrary ? MusicLibrarySync.shared.revision : 0)"
+    }
+
+    private var artistShelfRequest: UUID? {
+        guard canLoadPlaylist, playlistIsVisible == true, isNearArtistShelf, let page, canShowArtistShelf(page),
+              artists?.version != page.artistsVersion else { return nil }
+        return page.artistsVersion
+    }
+
+    private func canShowArtistShelf(_ page: MusicPlaylistPage) -> Bool {
+        #if DEBUG
+        if MusicWorkspaceDemo.isEnabled { return MusicWorkspaceDemo.loadsPlaylistArtistShelf }
+        #endif
+        return page.playbackTracks?.isEmpty == false
+    }
 
     /// 背景（ジャケットの色を、白い文字が読めるよう暗くしたもの）
     private var background: Color {
@@ -1255,6 +955,7 @@ struct PlaylistPage: View {
     }
 
     var body: some View {
+        let request = playlistLoadKey
         Group {
             if let page {
                 content(page)
@@ -1289,15 +990,20 @@ struct PlaylistPage: View {
             }
         }
         .musicDestination($next, onOpenPlayer: onOpenPlayer)
-        .task(id: playlistID) {
-            await load()
-            let found = await AppleMusicCatalog.shared.playlistArtists(id: playlistID)
-            if found != artists {
-                withAnimation(.easeOut(duration: 0.25)) { artists = found }
+        .onNavigationVisibilityChange { playlistIsVisible = $0 }
+        .task(id: request) { if request != nil { await load() } }
+        .refreshesVisibleTrackActions(trackActions, isVisible: canLoadPlaylist && playlistIsVisible == true && page != nil) {
+            page?.trackIDs ?? []
+        }
+        .task(id: artistShelfRequest, priority: .utility) {
+            guard let page, artistShelfRequest == page.artistsVersion, !Task.isCancelled else { return }
+            let found = await AppleMusicCatalog.shared.playlistArtists(for: page)
+            guard !Task.isCancelled, self.page?.artistsVersion == page.artistsVersion else { return }
+            let changed = artists?.items != found
+            withAnimation(.easeOut(duration: 0.25)) { artists = (page.artistsVersion, found) }
+            if changed {
                 MusicItemAction.prefetch(Array(found.prefix(3)))
             }
-            // 曲の「…」のメニューに出す、お気に入りとライブラリのプレイリストを読んでおく
-            if let page { await trackActions.load(trackIDs: page.tracks.map(\.id)) }
         }
         .trackActionsPresentation(trackActions)
     }
@@ -1317,8 +1023,8 @@ struct PlaylistPage: View {
                     .padding(.leading, 20)
                     .padding(.top, 14)
                 LazyVStack(spacing: 0) {
-                    ForEach(Array(page.tracks.enumerated()), id: \.offset) { index, track in
-                        row(track, index: index, isLast: index == page.tracks.count - 1)
+                    ForEach(page.tracks.indices, id: \.self) { index in
+                        row(page, index: index, isLast: index == page.tracks.count - 1)
                     }
                 }
                 Text("\(page.tracks.count)曲、\(page.durationMs / 60_000)分")
@@ -1327,13 +1033,12 @@ struct PlaylistPage: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 20)
                     .padding(.vertical, 18)
-                if !artists.isEmpty {
-                    artistsShelf
-                }
+                if canShowArtistShelf(page) { artistShelfFooter(page) }
             }
         }
         // ジャケットを状態バーの裏まで敷く
         .ignoresSafeArea(edges: .top)
+        .accessibilityIdentifier("music.playlist.contents")
     }
 
     /// 上のジャケットの横と縦の比。ふつうは正方形。広い画面では横長に切り抜き、横向き（iPhone Duo を開いて横にしたとき）はさらに低く
@@ -1430,7 +1135,26 @@ struct PlaylistPage: View {
 
     /// いちばん下の、入っている曲のアーティストの並び（多く入っている順。押すとアーティストのページへ）。
     /// ミュージックアプリと同じく、少し暗い帯の上に丸い写真を横に並べる
-    private var artistsShelf: some View {
+    private func artistShelfFooter(_ page: MusicPlaylistPage) -> some View {
+        Group {
+            if let items = artists?.items, !items.isEmpty {
+                artistsShelf(items)
+            } else if artists?.version != page.artistsVersion {
+                // 作成済みの曲一覧を見ている間は、末尾の棚に近づくまで問い合わせない。
+                Color.clear.frame(height: 44)
+                    .overlay {
+                        if artistShelfRequest != nil { ProgressView().accessibilityLabel("アーティストを読み込み中") }
+                    }
+            }
+        }
+        .onGeometryChange(for: Bool.self) { geometry in
+            guard let bounds = geometry.bounds(of: .scrollView) else { return false }
+            let viewport = CGRect(origin: .zero, size: bounds.size)
+            return geometry.frame(in: .scrollView).intersects(viewport.insetBy(dx: 0, dy: -120))
+        } action: { isNearArtistShelf = $0 }
+    }
+
+    private func artistsShelf(_ artists: [MusicShelfItem]) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("このプレイリストのアーティスト")
                 .font(.title2.bold())
@@ -1438,10 +1162,13 @@ struct PlaylistPage: View {
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: 16) {
                     ForEach(artists) { artist in
-                        Button { next = MusicItemAction.route(for: artist) } label: {
+                        MusicZoomButton(key: "playlist-artist-\(artist.id)") { sourceID in
+                            next = MusicItemAction.route(for: artist).map { MusicDestination(route: $0, artworkSourceID: sourceID) }
+                        } label: {
                             MusicCard(item: artist, size: 130)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("music.playlist.artist.\(artist.id)")
                     }
                 }
                 .scrollTargetLayout()
@@ -1487,22 +1214,30 @@ struct PlaylistPage: View {
 
     /// 曲の「…」と長押しのリストの中身（ミュージックアプリと同じ中身。いちばん下に、この曲から再生）
     @ViewBuilder
-    private func trackMenuItems(_ track: MusicShelfItem, index: Int) -> some View {
+    private func trackMenuItems(_ page: MusicPlaylistPage, index: Int) -> some View {
+        let track = page.tracks[index]
         TrackMenuItems(trackID: track.id, shareURL: MusicLinks.trackURL(track.id), actions: trackActions,
                        share: MusicShareItem(kind: .song, title: track.title, subtitle: track.subtitle,
                                              artworkURL: track.artwork?.url(width: 1200, height: 1200),
-                                             url: MusicLinks.trackURL(track.id), trackID: track.id)) {
-            Button("この曲から再生", systemImage: "play") { if let page { play(page, from: index, shuffle: false) } }
+                                             url: MusicLinks.trackURL(track.id), trackID: track.id),
+                       libraryTrack: page.isFromLibrary ? page.playbackTracks?[index] : nil) {
+            Button("この曲から再生", systemImage: "play") { play(page, from: index, shuffle: false) }
         }
     }
 
-    private func row(_ track: MusicShelfItem, index: Int, isLast: Bool) -> some View {
+    private func row(_ page: MusicPlaylistPage, index: Int, isLast: Bool) -> some View {
+        let track = page.tracks[index]
         let isCurrent = nowPlaying?.isSameSong(id: track.id, title: track.title, artist: track.subtitle) == true
-        // 行は押している間だけ薄く光る（`TrackRowButtonStyle`）。「…」は行の上に重ねる
+        // ジャケットからは収録アルバムへ、曲名からはプレイリストの続きも含めて再生する。
         return ZStack(alignment: .trailing) {
-            Button { if let page { play(page, from: index, shuffle: false) } } label: {
-                HStack(spacing: 14) {
-                    MusicArtwork(artwork: track.artwork, size: 48)
+            HStack(spacing: 14) {
+                MusicZoomButton(key: "playlist-track-\(index)-\(track.id)") {
+                    if page.isFromLibrary, let item = page.playbackTracks?[index] {
+                        AppleMusicCatalog.shared.playlistNavigationTracks.insert(item, for: track.id)
+                    }
+                    next = MusicDestination(route: .albumOfTrack(track.id, inLibrary: page.isFromLibrary), artworkSourceID: $0)
+                } label: {
+                    MusicArtwork(artwork: track.artwork, size: 48, artworkURL: track.wideArtworkURL)
                         .overlay {
                             if playingID == track.id {
                                 ProgressView().controlSize(.mini)
@@ -1512,6 +1247,14 @@ struct PlaylistPage: View {
                             }
                         }
                         .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .contextMenu { trackMenuItems(page, index: index) }
+                .accessibilityLabel(track.title)
+                .accessibilityHint("収録アルバムを開く")
+                .accessibilityIdentifier("music.playlist.songArtwork.\(track.id)")
+
+                Button { play(page, from: index, shuffle: false) } label: {
                     HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(track.title)
@@ -1526,25 +1269,24 @@ struct PlaylistPage: View {
                         // 「…」の分を空ける
                         Spacer(minLength: 44)
                     }
+                    .foregroundStyle(.white)
                     .frame(maxHeight: .infinity)
                     // 区切りの線は曲名の左から（ミュージックアプリと同じ）
                     .overlay(alignment: .bottom) {
                         if !isLast { Rectangle().fill(.white.opacity(0.15)).frame(height: 0.5) }
                     }
+                    .contentShape(Rectangle())
                 }
-                .foregroundStyle(.white)
-                .frame(height: 64)
-                .padding(.leading, 20)
-                .padding(.trailing, 8)
-                .contentShape(Rectangle())
+                .buttonStyle(TrackRowButtonStyle())
+                .contextMenu { trackMenuItems(page, index: index) }
+                .accessibilityHint("プレイリストのこの曲から再生")
             }
-            .buttonStyle(TrackRowButtonStyle())
-            // 長押しでも、「…」と同じリスト
-            .contextMenu { trackMenuItems(track, index: index) }
-            .accessibilityHint("プレイリストのこの曲から再生")
+            .frame(height: 64)
+            .padding(.leading, 20)
+            .padding(.trailing, 8)
             Menu {
                 // ミュージックアプリと同じ中身。いちばん下に、この曲から再生
-                trackMenuItems(track, index: index)
+                trackMenuItems(page, index: index)
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.body.weight(.semibold))
@@ -1555,17 +1297,21 @@ struct PlaylistPage: View {
             // メニューの記号は白（ミュージックアプリと同じ。ページの色にしない）
             .tint(.white)
             .accessibilityLabel("その他")
+            .accessibilityValue(trackActions.isFavorite(track.id) ? "お気に入り" : "")
+            .accessibilityIdentifier("music.playlist.menu.\(track.id)")
             .padding(.trailing, 8)
         }
+        .trackActionsRow(trackActions, trackID: track.id)
     }
 
     private func play(_ page: MusicPlaylistPage, from index: Int, shuffle: Bool) {
         guard playingID == nil, page.tracks.indices.contains(index) else { return }
-        playingID = page.tracks[index].id
+        let trackID = page.tracks[index].id
+        playingID = trackID
         Task {
             defer { playingID = nil }
             do {
-                try await model.playPlaylist(id: page.id, from: index, shuffle: shuffle)
+                try await model.playPlaylist(page, from: index, shuffle: shuffle)
             } catch {
                 TopBanner.shared.report(error)
             }
@@ -1584,11 +1330,21 @@ struct PlaylistPage: View {
     }
 
     private func load() async {
+        guard !Task.isCancelled else { return }
         loadError = nil
+        #if DEBUG
+        if let demo = MusicWorkspaceDemo.playlistPage(id: playlistID) {
+            page = demo
+            return
+        }
+        #endif
         do {
-            page = try await AppleMusicCatalog.shared.playlistPage(id: playlistID)
+            let refreshed = try await AppleMusicCatalog.shared.playlistPage(id: playlistID,
+                inLibrary: inLibrary || page?.isFromLibrary == true)
+            guard !Task.isCancelled else { return }
+            page = refreshed
         } catch {
-            if page == nil { loadError = PlayerSheet.message(for: error) }
+            if !AppleMusicError.isCancellation(error), !Task.isCancelled, page == nil { loadError = PlayerSheet.message(for: error) }
         }
     }
 
@@ -1614,10 +1370,16 @@ struct MusicArtwork: View {
     let artwork: MusicKit.Artwork?
     let size: CGFloat
     var circle = false
+    var artworkURL: URL?
+    var cornerRadius: CGFloat?
+    var releasesWhenHidden = false
 
     var body: some View {
+        let radius = circle ? size / 2 : (cornerRadius ?? (size > 100 ? 8 : 5))
         Group {
-            if let artwork {
+            if let artworkURL {
+                Artwork(url: artworkURL, size: size, cornerRadius: radius, releasesWhenHidden: releasesWhenHidden)
+            } else if let artwork {
                 ArtworkImage(artwork, width: size, height: size)
             } else {
                 Color.secondary.opacity(0.2)
@@ -1625,55 +1387,17 @@ struct MusicArtwork: View {
             }
         }
         .frame(width: size, height: size)
-        .clipShape(circle ? AnyShape(Circle()) : AnyShape(RoundedRectangle(cornerRadius: size > 100 ? 8 : 5, style: .continuous)))
+        .clipShape(circle ? AnyShape(Circle()) : AnyShape(RoundedRectangle(cornerRadius: radius, style: .continuous)))
         // `MusicZoomButton` の中なら、押したときにここからページが広がる
-        .musicZoomSource(cornerRadius: circle ? size / 2 : (size > 100 ? 8 : 5))
+        .musicZoomSource(cornerRadius: radius)
     }
 }
 
-/// ミュージックのページの検索欄
-private struct MusicHomeTitleStyle: ViewModifier {
-    let isSearchTab: Bool
-
-    func body(content: Content) -> some View {
-        if isSearchTab {
-            content.toolbarTitleDisplayMode(.inlineLarge)
-        } else {
-            content.hidesBarTitle()
-        }
+extension MusicArtwork {
+    init(item: MusicShelfItem, size: CGFloat) {
+        self.init(artwork: item.artwork, size: size, circle: item.kind == .artist,
+                  artworkURL: item.artwork == nil ? item.wideArtworkURL : nil)
     }
-}
-
-private struct MusicSearchField: ViewModifier {
-    let style: MusicHomeView.SearchStyle
-    @Binding var query: String
-    @Binding var isPresented: Bool
-    @Binding var scope: MusicHomeView.SearchScope
-
-    func body(content: Content) -> some View {
-        switch style {
-        case .inline:
-            content.searchable(text: $query, isPresented: $isPresented,
-                               placement: .navigationBarDrawer(displayMode: .always), prompt: "アーティスト、曲、アルバムなど")
-        case .tab:
-            // ミュージックアプリと同じく、検索欄は上に出し、探している間は「Apple Music」と「ライブラリ」を切り替えられる
-            content
-                .searchable(text: $query, isPresented: $isPresented,
-                            placement: .navigationBarDrawer(displayMode: .always), prompt: "アーティスト、曲、歌詞、その他")
-                .searchScopes($scope, activation: .onSearchPresentation) {
-                    Text("Apple Music").tag(MusicHomeView.SearchScope.catalog)
-                    Text("ライブラリ").tag(MusicHomeView.SearchScope.library)
-                }
-        case .none:
-            content
-        }
-    }
-}
-
-/// 検索をやり直すきっかけ（検索語と、探すところ）
-private struct SearchKey: Hashable {
-    let term: String
-    let scope: MusicHomeView.SearchScope
 }
 
 /// ミュージックのタブのいちばん上に並べる、新着・ラジオ・ライブラリのボタン

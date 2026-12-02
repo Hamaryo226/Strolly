@@ -226,7 +226,12 @@ struct MusicShareView: View {
     @State private var artwork: UIImage?
     @State private var tint: Color = .gray
     @State private var loaded = false
-    @State private var image: UIImage?
+    @State private var rendered: ShareCardRenderSelection.Image?
+    @State private var choosingPhoto = false
+
+    private var selection: ShareCardRenderSelection? {
+        loaded ? .init(format: format, style: style) : nil
+    }
 
     /// 曲・アルバム・アーティストを共有の画面で出す（どの画面からでも）
     @MainActor
@@ -236,68 +241,91 @@ struct MusicShareView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 24) {
-                    ShareCardPreviewImage(image: image, format: format)
-                        .frame(maxHeight: 420)
-                        .padding(.horizontal, format == .square ? 24 : 60)
-                    ShareCardOptions(format: $format, style: $style, tint: tint)
+            GeometryReader { geometry in
+                ScrollView {
+                    VStack(spacing: 24) {
+                        SharePreviewStage(format: format, height: min(geometry.size.height * 0.50, 350)) { _ in
+                            ShareCardImagePreview(format: format, selection: selection, source: .music,
+                                                  rendered: $rendered, card: makeCard)
+                        }
+                        VStack(spacing: 20) {
+                            if item.kind == .song {
+                                Button { choosingPhoto = true } label: {
+                                    Label("写真と組み合わせる", systemImage: "photo.badge.plus")
+                                        .font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity, minHeight: 44)
+                                }
+                                .buttonStyle(.bordered)
+                                .accessibilityIdentifier("share.photo.compose")
+                            }
+                            ShareEditorSection(title: "レイアウト") { ShareFormatPicker(format: $format) }
+                            ShareEditorSection(title: "背景") { ShareStylePicker(style: $style, tint: tint) }
+                        }
                         .padding(.horizontal, 20)
+                    }
+                    .padding(.top, 12)
+                    .padding(.bottom, 24)
                 }
-                .padding(.vertical, 16)
             }
             .background(Color(uiColor: .systemGroupedBackground))
             .safeAreaInset(edge: .bottom) { buttons }
-            .navigationTitle("共有")
+            .navigationTitle(item.kind == .song ? "曲を共有" : item.kind == .album ? "アルバムを共有" : "アーティストを共有")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("閉じる", action: onClose) }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("閉じる", systemImage: "xmark", action: onClose)
+                        .labelStyle(.iconOnly)
+                        .foregroundStyle(.secondary)
+                        .tint(Color.secondary)
+                        .accessibilityIdentifier("share.close")
+                }
             }
         }
+        .tint(.pink)
         .task { await load() }
-        .onChange(of: format) { render() }
-        .onChange(of: style) { render() }
+        .sheet(isPresented: $choosingPhoto) {
+            PhotoShareView(item: PhotoShareItem(photoID: "", takenAt: Date(), song: item, isCustom: true), onClose: { choosingPhoto = false })
+        }
     }
 
     private var buttons: some View {
-        VStack(spacing: 10) {
-            Button {
-                if let image { ActivityShare.present(image: image, title: item.shareTitle, url: item.url) }
-            } label: {
-                Label(item.url == nil ? "画像を共有" : "画像とリンクを共有", systemImage: "square.and.arrow.up")
-                    .font(.headline)
-                    .frame(maxWidth: .infinity)
+        ShareEditorFooter {
+            ShareCardExportButton(selection: selection, rendered: rendered, source: .music, title: item.shareTitle,
+                                  url: item.url, card: makeCard) { preparing in
+                let title = item.url == nil ? "画像を共有" : "画像とリンクを共有"
+                SharePrimaryLabel(title: preparing ? "画像を準備中…" : title)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .disabled(image == nil)
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+                .accessibilityIdentifier("share.image.send")
             if let url = item.url {
+                let image = rendered?.selection == selection ? rendered?.image : nil
                 ShareLink(item: url, subject: Text(item.title), message: Text(item.shareTitle),
                           preview: SharePreview(item.shareTitle, image: Image(uiImage: artwork ?? image ?? UIImage()))) {
-                    Text("リンクだけ共有").frame(maxWidth: .infinity)
+                    Label("リンクだけ共有", systemImage: "link")
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("share.link.send")
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 12)
-        .padding(.bottom, 8)
-        .background(Color(uiColor: .systemGroupedBackground))
     }
 
     private func load() async {
-        artwork = await ShareArtworkLoader.image(item.artworkURL, trackID: item.trackID, pixels: 1200)
+        guard !loaded else { return }
+        let image = await ShareArtworkLoader.image(item.artworkURL, trackID: item.trackID, pixels: 1200)
+        guard !Task.isCancelled else { return }
+        artwork = image
         tint = ShareTint.color(of: artwork, fallbackKey: item.title)
         // ジャケットがなければ、ぼかす絵がないのでダークにする
         if artwork == nil && style == .artwork { style = .dark }
         loaded = true
-        render()
     }
 
-    private func render() {
-        guard loaded else { return }
-        image = ShareCardRenderer.image(MusicShareCard(item: item, artwork: artwork, tint: tint, style: style, format: format),
-                                        format: format)
+    private func makeCard(_ selection: ShareCardRenderSelection) -> MusicShareCard {
+        MusicShareCard(item: item, artwork: artwork, tint: tint, style: selection.style, format: selection.format)
     }
 }

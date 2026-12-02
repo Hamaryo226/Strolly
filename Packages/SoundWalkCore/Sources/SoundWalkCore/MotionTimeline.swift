@@ -40,18 +40,61 @@ public struct ActivitySpan: Sendable, Codable, Equatable {
 /// - 歩数がない間: その場にいたとみなし、GPS の揺れで軌跡がふらつかないようにする
 /// - 乗り物・自転車: 歩く道に合わせない・速さの上限を変える。歩いていた速い区間は電車にしない
 public struct MotionTimeline: Sendable, Codable, Equatable {
-    public var steps: [StepBucket]
-    public var activities: [ActivitySpan]
+    public var steps: [StepBucket] {
+        didSet { stepBoundsAreOrdered = Self.hasOrderedStepBounds(steps) }
+    }
+    public var activities: [ActivitySpan] {
+        didSet { activityStartsAreOrdered = Self.hasOrderedActivityStarts(activities) }
+    }
     /// 動きの種類が分かっている終わりの時刻（最後の切り替わりから、ここまで続いたとみなす）
     public var end: Date
+    private var stepBoundsAreOrdered: Bool
+    private var activityStartsAreOrdered: Bool
 
     /// 歩数が見積もれないときの歩幅（m）
     public static let defaultStride: Double = 0.7
 
     public init(steps: [StepBucket], activities: [ActivitySpan], end: Date) {
-        self.steps = steps.sorted { $0.start < $1.start }
-        self.activities = activities.sorted { $0.start < $1.start }
+        self.init(storedSteps: steps.sorted { $0.start < $1.start },
+                  storedActivities: activities.sorted { $0.start < $1.start }, end: end)
+    }
+
+    private init(storedSteps: [StepBucket], storedActivities: [ActivitySpan], end: Date) {
+        steps = storedSteps
+        activities = storedActivities
         self.end = end
+        stepBoundsAreOrdered = Self.hasOrderedStepBounds(storedSteps)
+        activityStartsAreOrdered = Self.hasOrderedActivityStarts(storedActivities)
+    }
+
+    private enum CodingKeys: String, CodingKey { case steps, activities, end }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(storedSteps: try container.decode([StepBucket].self, forKey: .steps),
+                  storedActivities: try container.decode([ActivitySpan].self, forKey: .activities),
+                  end: try container.decode(Date.self, forKey: .end))
+    }
+
+    private static func hasOrderedStepBounds(_ steps: [StepBucket]) -> Bool {
+        steps.indices.dropFirst().allSatisfy { index in
+            steps[index - 1].start <= steps[index].start && steps[index - 1].end <= steps[index].end
+        }
+    }
+
+    private static func hasOrderedActivityStarts(_ activities: [ActivitySpan]) -> Bool {
+        activities.indices.dropFirst().allSatisfy { activities[$0 - 1].start <= activities[$0].start }
+    }
+
+    private func firstIndex(afterPrefixIn count: Int, where belongsToPrefix: (Int) -> Bool) -> Int {
+        var lower = 0
+        var upper = count
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2
+            if belongsToPrefix(middle) { lower = middle + 1 }
+            else { upper = middle }
+        }
+        return lower
     }
 
     public var isEmpty: Bool { steps.isEmpty && activities.isEmpty }
@@ -70,9 +113,13 @@ public struct MotionTimeline: Sendable, Codable, Equatable {
 
     private func prorated(from a: Date, to b: Date, value: (StepBucket) -> Double) -> Double? {
         guard b > a else { return nil }
+        // 長い履歴では開始地点を二分探索する。端点の順が異なる既存データも従来どおり扱う。
+        let first = stepBoundsAreOrdered ? firstIndex(afterPrefixIn: steps.count) { steps[$0].end <= a } : 0
         var total = 0.0
         var covered = 0.0
-        for bucket in steps where bucket.end > a && bucket.start < b {
+        for bucket in steps[first...] {
+            if stepBoundsAreOrdered && bucket.start >= b { break }
+            guard bucket.end > a, bucket.start < b else { continue }
             let length = bucket.end.timeIntervalSince(bucket.start)
             guard length > 0 else { continue }
             let overlap = min(bucket.end, b).timeIntervalSince(max(bucket.start, a))
@@ -88,8 +135,11 @@ public struct MotionTimeline: Sendable, Codable, Equatable {
     /// その間にいちばん長く続いた動きの種類（分からない間は数えない）。記録がなければ nil
     public func dominantActivity(from a: Date, to b: Date) -> MotionActivity? {
         guard b > a else { return activity(at: a) }
+        let first = activityStartsAreOrdered ? max(0, firstActivity(after: a) - 1) : 0
         var shares: [MotionActivity: TimeInterval] = [:]
-        for (k, span) in activities.enumerated() {
+        for k in activities.indices.dropFirst(first) {
+            let span = activities[k]
+            if activityStartsAreOrdered && span.start >= b { break }
             let spanEnd = k + 1 < activities.count ? activities[k + 1].start : end
             let overlap = min(spanEnd, b).timeIntervalSince(max(span.start, a))
             guard overlap > 0, span.activity != .unknown else { continue }
@@ -101,7 +151,13 @@ public struct MotionTimeline: Sendable, Codable, Equatable {
     /// その時刻の動きの種類
     public func activity(at t: Date) -> MotionActivity? {
         guard t <= end else { return nil }
-        return activities.last { $0.start <= t }?.activity
+        guard activityStartsAreOrdered else { return activities.last { $0.start <= t }?.activity }
+        let index = firstActivity(after: t)
+        return index > 0 ? activities[index - 1].activity : nil
+    }
+
+    private func firstActivity(after time: Date) -> Int {
+        firstIndex(afterPrefixIn: activities.count) { activities[$0].start <= time }
     }
 
     /// 乗り物（車・電車・バス）に乗っていたか

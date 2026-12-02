@@ -1,14 +1,22 @@
 import CoreLocation
 import MapKit
 import SwiftUI
+import UIKit
 
 /// 自宅を地図で指定する。自動で住所を推測せず、ユーザーが確かめた場所だけを端末内に保存する。
 struct HomeRecordingSettings: View {
+    private struct LocationRequest: Equatable {
+        let id = UUID()
+        let reusesRecent: Bool
+    }
+
     @State private var home = HomePresence.shared
     @State private var position: MapCameraPosition = .automatic
     @State private var center: CLLocationCoordinate2D?
-    @State private var followsNextFix = false
+    @State private var locationRequest: LocationRequest?
     @State private var confirmsRemoval = false
+    @State private var mapRowIsVisible = false
+    @State private var showsMap = false
     @Environment(AppModel.self) private var model
 
     var body: some View {
@@ -21,27 +29,15 @@ struct HomeRecordingSettings: View {
                 Text("自宅の近くでは位置と曲の記録を休み、外出すると再開します。音楽の再生は続けられます。設定前の記録は残ります。")
             }
             Section {
-                Map(position: $position) {
-                    UserAnnotation()
-                    if let coordinate = home.coordinate {
-                        Annotation("自宅", coordinate: coordinate) {
-                            Image(systemName: "house.fill").padding(10).background(.regularMaterial, in: Circle())
-                        }
-                        MapCircle(center: coordinate, radius: 150).foregroundStyle(.blue.opacity(0.15))
-                    }
-                }
-                .overlay { Image(systemName: "plus").font(.title2.bold()).shadow(color: .white, radius: 2).allowsHitTesting(false) }
-                .frame(height: 280)
-                .onMapCameraChange(frequency: .onEnd) { center = $0.region.center }
+                mapRow
                 Button("現在地を表示", systemImage: "location") {
-                    followsNextFix = true
-                    home.requestFix()
+                    locationRequest = LocationRequest(reusesRecent: false)
                 }
                 Button(home.coordinate == nil ? "地図の中心を自宅に設定" : "自宅を地図の中心に変更", systemImage: "house") {
                     guard let center else { return }
                     home.configure(center)
                     TopBanner.shared.done("自宅を設定しました")
-                }.disabled(center == nil)
+                }.disabled(!showsMap || center == nil)
                 if let error = home.error { Text(error).font(.footnote).foregroundStyle(.red) }
             } header: {
                 Text("自宅の場所")
@@ -69,23 +65,64 @@ struct HomeRecordingSettings: View {
         }
         .navigationTitle("自宅で記録を休む")
         .settingsPage()
+        // 画面の押し出しと、MapKit の初期化を重ねない。まだ地図の行まで見えていなければ待つ。
+        .taskAfterNavigationAppearance(id: mapRowIsVisible) {
+            guard mapRowIsVisible, !showsMap else { return }
+            showsMap = true
+            if home.coordinate != nil {
+                home.refreshHomeState(reusingRecent: true)
+            } else if locationRequest == nil {
+                locationRequest = LocationRequest(reusesRecent: true)
+            }
+        }
+        .task(id: locationRequest) {
+            guard let request = locationRequest else { return }
+            let fix = await home.mapFix(reusingRecent: request.reusesRecent)
+            guard !Task.isCancelled, locationRequest == request else { return }
+            locationRequest = nil
+            if let fix { show(onMap: fix.coordinate) }
+        }
         .confirmationDialog("自宅の設定を削除しますか？", isPresented: $confirmsRemoval, titleVisibility: .visible) {
             Button("削除", role: .destructive) { home.removeHome() }
         }
         .onAppear {
-            if let coordinate = home.coordinate {
-                center = coordinate
-                position = .region(MKCoordinateRegion(center: coordinate, latitudinalMeters: 1000, longitudinalMeters: 1000))
+            if let coordinate = home.coordinate { show(onMap: coordinate) }
+        }
+    }
+
+    private func show(onMap coordinate: CLLocationCoordinate2D) {
+        center = coordinate
+        position = .region(MKCoordinateRegion(center: coordinate, latitudinalMeters: 1000, longitudinalMeters: 1000))
+    }
+
+    @ViewBuilder
+    private var mapRow: some View {
+        if #available(iOS 18.0, *) {
+            mapCard.onScrollVisibilityChange(threshold: 0.01) { mapRowIsVisible = $0 }
+        } else {
+            mapCard.onAppear { mapRowIsVisible = true }
+        }
+    }
+
+    private var mapCard: some View {
+        Group {
+            if showsMap {
+                Map(position: $position) {
+                    UserAnnotation()
+                    if let coordinate = home.coordinate {
+                        Annotation("自宅", coordinate: coordinate) {
+                            Image(systemName: "house.fill").padding(10).background(.regularMaterial, in: Circle())
+                        }
+                        MapCircle(center: coordinate, radius: 150).foregroundStyle(.blue.opacity(0.15))
+                    }
+                }
+                .onMapCameraChange(frequency: .onEnd) { center = $0.region.center }
+                .accessibilityIdentifier("settings.home.map")
             } else {
-                followsNextFix = true
+                Color(uiColor: .secondarySystemGroupedBackground)
             }
-            home.requestFix()
         }
-        .onChange(of: home.lastFix?.timestamp) {
-            guard followsNextFix, let fix = home.lastFix else { return }
-            followsNextFix = false
-            center = fix.coordinate
-            position = .region(MKCoordinateRegion(center: fix.coordinate, latitudinalMeters: 1000, longitudinalMeters: 1000))
-        }
+        .overlay { Image(systemName: "plus").font(.title2.bold()).shadow(color: .white, radius: 2).allowsHitTesting(false) }
+        .frame(height: 280)
     }
 }

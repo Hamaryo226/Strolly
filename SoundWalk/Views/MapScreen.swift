@@ -1,4 +1,5 @@
 import MapKit
+import Observation
 import SoundWalkCore
 import SwiftData
 import SwiftUI
@@ -9,6 +10,7 @@ import SwiftUI
 /// 曲ごとのジャケットの吹き出しは、画面上で重なったら1つにまとめて曲数を出す。
 struct MapScreen: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var scenePhase
     /// 横向き（高さが詰まっている）。シートの代わりに左に浮かべるパネルで曲を出し、再生中のバーも左に寄せる
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     /// 広い画面（iPhone Duo を開いたとき・iPad）。縦でも横でも、シートの代わりに左のパネルを使う
@@ -16,39 +18,47 @@ struct MapScreen: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     /// 横に送るページ（`AppPager`）の中で、今このページが出ているか。隠れたら選んでいる曲のシートを閉じる
     @Environment(\.isAppPageActive) private var isPageActive
-    /// ほかのページからプレイヤーを出してほしいときの合図
-    @Environment(\.playerRequest) private var playerRequest
+    @Environment(\.isExpandedPlayerPresented) private var isExpandedPlayerPresented
     /// 再生中の曲のバーからプレイヤーを広げて出す（タブバーのあるとき）
     @Environment(\.playerZoomNamespace) private var playerZoom
     @Environment(\.showsNowPlayingBar) private var showsNowPlayingBar
-    @Environment(\.openMusicRoute) private var openMusicRoute
+    @Environment(\.appNavigation) private var navigation
 
     @Environment(\.modelContext) private var modelContext
     /// 記録し終えた曲（古い順）。`@Query` だと歩いている間の保存のたびに全部を読み直して重いので、
     /// 開いたときと、記録が変わったとき（`RecordChanges`）だけ読む
-    @State private var loadedPlays: [TrackPlayRecord] = []
+    @State private var loadedHistory: MapHistorySnapshot?
+    @State private var loadedRecordVersion: Int?
+    @State private var loadedHistoryRequest: HistoryLoadRequest?
     /// 読んだときの、記録を消した回数（`RecordChanges.deletions`）
     @State private var loadedDeletions = 0
     /// 記録がある日と、その日の曲数（新しい順。読んだときに数えておく）
     @State private var recordedDayCounts: [(day: Date, count: Int)] = []
 
     @State private var position: MapCameraPosition = .userLocation(fallback: .automatic)
+    @State private var isMapVisible = false
     @State private var overlays: [PlayOverlay] = []
-    @State private var selectedID: UUID?
-    @State private var scrubMs: Double = 0
+    @State private var overlaysByID: [UUID: PlayOverlay] = [:]
+    @State private var annotationPoints: [MapAnnotationPoint] = []
+    @State private var annotationIndex: MapAnnotationIndex?
+    @State private var routeLines = MapRouteLineLayer()
+    @State private var requestedRouteID: UUID?
+    @State private var selectedRoute: SelectedRoute?
+    @State private var scrub = RouteScrubState()
     /// 今のカメラの高さ（タップの当たり判定の幅に使う）。地図を動かすたびに変わるが、画面の描き直しは要らないので
     /// 見張られない入れ物に入れる（@State にすると、動かしている間ずっと画面全体を描き直して重くなる）
     @State private var camera = CameraBox()
     /// デコードしたルートの置き場（曲の番号ごと。道沿い補正でルートが変わったものだけデコードし直す）
-    @State private var routeCache = RouteCache()
-    /// 地図の中身の作り直しの予約
-    @State private var overlayRebuildTask: Task<Void, Never>?
+    @State private var routeCache = MapRouteCache()
+    @State private var displayedOverlayKey: OverlayKey?
+    @State private var displayedOverlayRecords: [MapPlayRecord] = []
     @State private var showAllDays = false
     /// 「すべて」で、曲を聴いた所の濃淡を出す（`ListeningHeatmap`）。出している間は曲のルートと吹き出しを隠す
     @State private var showsHeatmap = false
-    @State private var heatCells: [HeatCell] = []
+    @State private var heatmap: HeatmapSnapshot?
     /// 記録閲覧モード（日付と時間帯を選んで、その間の記録だけを見る）
     @State private var isBrowsing = false
+    @State private var selectsLatestBrowseDayWhenReady = false
     /// 記録閲覧モードで見る日と時間帯
     @State private var browseDay = Calendar.current.startOfDay(for: Date())
     @State private var halfDay: HalfDay = .allDay
@@ -76,19 +86,13 @@ struct MapScreen: View {
     @State private var isRotating = false
     /// 詳細シートを閉じ終わったらプレイヤーを開く（シートは同時に2つ出せないため）
     @State private var opensPlayerAfterDismiss = false
-    /// 最後にピンチ・ドラッグした時刻。指を離したときに届くタップを無視するのに使う
-    /// （カメラの変化は現在地の追従でも起きるので使えない）
-    @State private var gesturedAt = Date.distantPast
-    /// 最後にピンチした時刻（指を離したときに届くタップを無視する）
-    @State private var pinchedAt = Date.distantPast
-    /// 画面上の位置でまとめた吹き出し。カメラが動くたびに作り直す
-    @State private var clusters: [BalloonCluster] = []
-    /// 開始地点の点も、画面上で重なったら1つにまとめる（縮小してルートが見えなくなったとき）
-    @State private var dotClusters: [DotCluster] = []
+    @GestureState private var isPinching = false
+    @State private var annotations = RouteAnnotationState()
     /// まとまりをタップしたときに、下のシートで一覧にする曲
     @State private var clusterIDs: [UUID]?
     /// 地図を長押しした辺りで聴いた曲（全部の日から）
     @State private var nearby: NearbySongs?
+    @State private var nearbyRequest: NearbySearchRequest?
     /// シートの中身の高さ（余白が出ないよう中身に合わせる）。出す前に見えないところで測っておく
     @State private var sheetHeight: CGFloat = 200
     /// 実際に出たシートの中身の幅。測る幅をこれにそろえる（iOS のバージョンでシートの左右の余白が違う）
@@ -96,8 +100,8 @@ struct MapScreen: View {
     /// 向きの切り替えの回数。続けて回したとき、古い切り替えの待ちを捨てる
     @State private var rotationCount = 0
     /// シートに出している中身。閉じるアニメーションの間も中身が消えないよう、閉じ終わるまで残す
-    @State private var shownSelectedID: UUID?
-    @State private var shownClusterIDs: [UUID]?
+    @State private var shownRoute: SelectedRoute?
+    @State private var shownCluster: MapClusterItems?
     /// シートを出しているか。中身の高さを測ってから出すため、選択とは別に持つ
     @State private var isSheetShown = false
     /// 下に浮かべている再生中のバー・案内カードの高さ。地図の安全領域をその分空け、Mapsの表記をその上に出す
@@ -116,9 +120,49 @@ struct MapScreen: View {
     private var coordinator: RecordingCoordinator { model.coordinator }
     /// 過去の記録を見ているか（「すべて」か記録閲覧モード）
     private var isShowingHistory: Bool { showAllDays || isBrowsing }
-    private var selected: PlayOverlay? { overlays.first { $0.id == selectedID } }
+    private var showsLiveTrail: Bool { isPageActive && !isShowingHistory }
+    /// 地図の表示だけに使う計算は、地図を見ている間に行う。
+    private var canUpdateMap: Bool {
+        isMapVisible && isPageActive && scenePhase == .active
+            && !isExpandedPlayerPresented && !isPlayerUp && !showsPlayer && !isPlayerOnScreen && musicRoute == nil
+    }
+    private var selectedID: UUID? { selectedRoute?.request.id }
+    private var selected: PlayOverlay? { selectedID.flatMap { overlaysByID[$0] } }
+
+    private var selectionRequest: RouteSelection? {
+        guard canUpdateMap, historyIsCurrent, let requestedRouteID, let overlay = overlaysByID[requestedRouteID] else { return nil }
+        return RouteSelection(id: requestedRouteID, version: overlay.version)
+    }
 
     var body: some View {
+        let canUpdate = canUpdateMap
+        let nearbyKey = nearbySearchKey
+        let displayKey = canUpdate && !isHeatmapShown ? overlayKey : nil
+        let selectionRequest = selectionRequest
+        let historyRequest = historyLoadRequest
+        let liveTrail = canUpdate && !isShowingHistory
+        let heatmapVersion = canUpdate && hasFullHistory && isHeatmapShown ? loadedRecordVersion : nil
+        mapPage(displayKey: displayKey)
+            .task(id: liveTrail) {
+                if liveTrail { await coordinator.observeTrailWhileVisible() }
+            }
+            .task(id: heatmapVersion) {
+                if let heatmapVersion { await loadHeatmap(version: heatmapVersion) }
+            }
+            .task(id: nearbyKey) {
+                if let nearbyKey { await searchNearby(nearbyKey) }
+            }
+            .task(id: selectionRequest) {
+                guard let selectionRequest else { return }
+                await loadSelectedRoute(selectionRequest)
+            }
+            .task(id: historyRequest) {
+                guard let historyRequest, loadedHistoryRequest != historyRequest else { return }
+                await loadPlays(historyRequest)
+            }
+    }
+
+    private func mapPage(displayKey: OverlayKey?) -> some View {
         MapReader { proxy in
             ZStack {
             Map(position: $position) {
@@ -132,8 +176,6 @@ struct MapScreen: View {
                 }
                 selectionContent
             }
-            // iOS 27 の MapKit が上端に付ける帯を消す（代わりに TopEdgeBlur のなめらかなぼかしを出す）
-            .background(MapEdgeEffectRemover().frame(width: 0, height: 0))
             .mapControls {
                 if !isShowingHistory { MapUserLocationButton() }
                 MapCompass()
@@ -143,36 +185,75 @@ struct MapScreen: View {
             .onMapCameraChange(frequency: .continuous) { context in
                 camera.distance = context.camera.distance
                 camera.mapCamera = context.camera
+                guard canUpdateMap else { return }
                 let now = CACurrentMediaTime()
                 // 記録閲覧モードで地図を指で動かしたら、上の帯を小さくまとめて地図を広く見せる
                 if isBrowsing, !isBrowseBarMinimized, now >= camera.programmaticMoveUntil,
                    Date().timeIntervalSince(browseBarChangedAt) > 0.8 {
                     withAnimation(.snappy(duration: 0.35)) { isBrowseBarMinimized = true }
                 }
-                // アプリが動かしている間（曲を選んだ・記録閲覧モードの出入りなど）はまとめ直さない。終わったときにまとめる
-                guard now >= camera.programmaticMoveUntil, now - camera.lastReclusterAt >= 1.0 / 30 else { return }
-                camera.lastReclusterAt = now
-                recluster(proxy: proxy)
+                guard now - camera.lastCameraUpdateAt >= 1.0 / 30 else { return }
+                camera.lastCameraUpdateAt = now
+                updateVisibleRouteLines(whileMoving: true)
+                // 曲の選択などでカメラを動かすときも線は追従させ、吹き出しは終わったときにまとめる。
+                if now >= camera.programmaticMoveUntil { recluster(proxy: proxy) }
             }
             .onMapCameraChange(frequency: .onEnd) { context in
+                camera.distance = context.camera.distance
+                camera.mapCamera = context.camera
+                updateVisibleRouteLines()
                 recluster(proxy: proxy)
                 closeSheetAfterMapStopped(proxy: proxy, camera: context.camera)
             }
-            .onChange(of: overlays, initial: true) { recluster(proxy: proxy) }
-            .onChange(of: selectedID) { recluster(proxy: proxy) }
+            .onChange(of: selectedID) {
+                updateVisibleRouteLines()
+                recluster(proxy: proxy)
+            }
+            .onChange(of: canUpdateMap) { _, canUpdate in
+                guard canUpdate else { return }
+                updateVisibleRouteLines()
+                recluster(proxy: proxy)
+            }
+            .onChange(of: isPageActive) { _, active in
+                if !active { routeLines.suspendNativeRoutes(keepingPreparation: true) }
+            }
+            .onChange(of: isHeatmapShown) { _, heatmap in
+                if heatmap {
+                    routeLines.suspendNativeRoutes()
+                } else {
+                    updateVisibleRouteLines()
+                    recluster(proxy: proxy)
+                }
+            }
+            // 地図の表示領域から、UIKit の地図にタップと長押しを直接つなぐ。
+            // 地図の慣性を止める最初のタップも、吹き出しと同じ画面座標で受け取る。
+            .background {
+                MapTapCatcher(suppressesEdgeEffect: canUpdateMap,
+                              onTap: { point in handleTap(at: point, proxy: proxy) },
+                              onLongPress: { point in handleLongPress(at: point, proxy: proxy) },
+                              onMapChange: { map in
+                                  camera.mapView = map
+                                  routeLines.connect(to: map)
+                              })
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
             // 下のバーやシートの分だけ地図の安全領域を空け、Mapsの表記と選んだルートが隠れないようにする。
             // シートが出入りする・引っ張られる間も、その上端に合わせて動く（アニメーションは付けない＝ずれない）
             .safeAreaPadding(.bottom, isLandscape ? 0 : mapBottomInset)
             // 横向きは、左の列（パネルと再生中のバー）の分だけ空け、選んだルートと Maps の表記がその右に出るようにする
             .safeAreaPadding(.leading, isLandscape && hasLeftColumn ? Self.landscapeColumnWidth + 16 : 0)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height - $0.safeAreaInsets.top - $0.safeAreaInsets.bottom } action: {
-                mapVisibleHeight = $0
+            .onGeometryChange(for: CGSize.self) { geometry in
+                CGSize(width: geometry.size.width, height: geometry.size.height - geometry.safeAreaInsets.top - geometry.safeAreaInsets.bottom)
+            } action: { size in
+                if mapVisibleHeight != size.height { mapVisibleHeight = size.height }
+                updateVisibleRouteLines()
             }
             // 横向きでは、地図は左の列の分だけ安全領域を空けているので、SwiftUI はその分（画面の左側）を地図の外とみなし、
             // そこでのスワイプ・ピンチが地図に届かない（地図の UIKit の部品自体は画面いっぱいにある）。
             // 画面いっぱいの透明な層を重ね、触れた所をそのまま地図の部品に渡す
             if isLandscape && hasLeftColumn {
-                MapTouchForwarder()
+                MapTouchForwarder(map: { [camera] in camera.mapView })
                     .ignoresSafeArea()
             }
             }
@@ -182,23 +263,34 @@ struct MapScreen: View {
             .contentShape(Rectangle())
             // 地図を動かしたらシートを引っ込める
             .simultaneousGesture(MagnifyGesture()
-                .onChanged { _ in mapGestured(); pinchedAt = Date() }
-                .onEnded { _ in gesturedAt = Date(); pinchedAt = Date() })
+                .updating($isPinching) { _, pinching, _ in pinching = true }
+                .onChanged { _ in
+                    camera.lastPinchAt = CACurrentMediaTime()
+                    mapGestured()
+                }
+                .onEnded { _ in camera.lastPinchAt = CACurrentMediaTime() })
             .simultaneousGesture(DragGesture(minimumDistance: 8)
-                .onChanged { _ in mapGestured() }
-                .onEnded { _ in gesturedAt = Date() })
-            // タップは地図の UIKit の部品で直接受ける（MapTapCatcher）。SwiftUI のタップは、地図が慣性で動いている間の
-            // 1回目のタップを地図が「止める」ために使ってしまい届かない（2回目でやっと反応していた）。
-            // 位置は画面全体の座標で、吹き出しの位置とそろえる
-            .background(MapTapCatcher(onTap: { point in handleTap(at: point, proxy: proxy) },
-                                      onLongPress: { point in handleLongPress(at: point, proxy: proxy) })
-                .frame(width: 0, height: 0))
+                .onChanged { _ in mapGestured() })
+            .onAppear { isMapVisible = true }
+            .onDisappear {
+                isMapVisible = false
+                routeLines.suspendNativeRoutes(keepingPreparation: scenePhase != .background)
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background { routeLines.discardSuspendedRoutes() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                routeLines.discardSuspendedRoutes()
+            }
+            .task(id: displayKey) {
+                guard let displayKey else { return }
+                await prepareOverlays(for: displayKey, proxy: proxy)
+            }
         }
         // プレイヤーの曲名・アーティスト名から移る、アルバム・アーティストのページ（下に再生中のバー。タップするとプレイヤーを開く）。
         // そのページの中からさらに移るとき（アーティストのページから作品へ、など）も同じページを使う
         .scopedDestination(item: $musicRoute, "route") { musicPage($0) }
         .nearbySongsSheet($nearby)
-        .task(id: HeatmapKey(shown: isHeatmapShown, version: RecordChanges.shared.version)) { await loadHeatmap() }
         // 詳細シートとは別の画面に付ける（同じ画面に2つ付けると片方しか出ない）
         .background {
             Color.clear
@@ -206,6 +298,7 @@ struct MapScreen: View {
                 .onChange(of: showsPlayer) { _, shown in if !shown { isPlayerUp = false } }
                 .fullScreenCover(isPresented: $showsPlayer, onDismiss: {
                     isPlayerUp = false
+                    isPlayerOnScreen = false
                 }) {
                     PlayerSheet(onClose: { showsPlayer = false }, systemDismiss: playerZoom != nil, onShow: showMusic)
                         .modifier(PlayerZoomDestination(namespace: playerZoom))
@@ -225,11 +318,20 @@ struct MapScreen: View {
         .hiddenNavigationBarBackground()
         .mapsLikeTopEdge()
         // 別の画面へ移るときはシートを閉じる
-        .onDisappear { closeSheet() }
+        .onDisappear {
+            closeSheet()
+            nearbyRequest = nil
+        }
         // ほかのページへ送ったときも閉じる（横に並べたページは消えないので onDisappear が呼ばれない）
-        .onChange(of: isPageActive) { _, active in if !active { closeSheet() } }
+        .onChange(of: isPageActive) { _, active in
+            if !active {
+                closeSheet()
+                nearbyRequest = nil
+            }
+        }
+        .onChange(of: RecordChanges.shared.deletions) { heatmap = nil }
         // ホーム・Apple Music のページで再生中のバーなどをタップした（プレイヤーはこの画面が出す）
-        .onChange(of: playerRequest) { openPlayer() }
+        .onChange(of: navigation?.mapPlayerRequest) { openPlayer() }
         // 地図の安全領域には入れず、上に重ねる（安全領域に入れると、帯の出し入れや大きさが変わるたびに地図全体がずれる）。
         // 地図を合わせるときは、帯で隠れる分を上に空ける（`fitVisibleRoutes`）
         .overlay(alignment: .top) {
@@ -248,9 +350,9 @@ struct MapScreen: View {
         // 記録閲覧モードで日付・時間帯を変えたら、見えている曲が収まるように地図を動かす
         .onChange(of: halfDay) { if isBrowsing { fitVisibleRoutes() } }
         .onChange(of: browseDay) { if isBrowsing { fitVisibleRoutes() } }
-        // 記録の一覧の「地図で開く」: その日を記録閲覧モードで出す
-        .onChange(of: model.mapDayRequest, initial: true) { _, day in
-            guard let day else { return }
+        // タブの切り替えが済んでから、指定された日を記録閲覧モードで開く。
+        .onChange(of: isPageActive ? model.mapDayRequest : nil, initial: true) { _, day in
+            guard let day, isPageActive, model.mapDayRequest == day else { return }
             model.mapDayRequest = nil
             showAllDays = true
             startBrowsing(day: day)
@@ -312,9 +414,10 @@ struct MapScreen: View {
         }
         // 出す前に中身の高さを測る（出してから高さが変わると、シートが2段階で動いてもたつく）
         .background(alignment: .top) {
-            sheetContent
+            let width = sheetActualWidth ?? sheetContentWidth
+            sheetContent(measurementWidth: width)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(width: sheetActualWidth ?? sheetContentWidth)
+                .frame(width: width)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                     if height > 0 { sheetHeight = max(height, Self.minimumSheetHeight) }
                 }
@@ -328,20 +431,20 @@ struct MapScreen: View {
                onDismiss: {
                    sheetTracker.top = nil
                    if !isSheetPresented {
-                       shownSelectedID = nil
-                       shownClusterIDs = nil
+                       shownRoute = nil
+                       shownCluster = nil
                    }
                    if opensPlayerAfterDismiss {
                        opensPlayerAfterDismiss = false
                        presentPlayer()
                    }
                }) {
-            sheetContent
+            sheetContent()
                 .fixedSize(horizontal: false, vertical: true)
                 // 下限の高さより低い中身は上に寄せる
                 .frame(maxHeight: .infinity, alignment: .top)
                 // 指で引き下げている間も上端を追う（Mapsの表記と縮んだバーを一緒に動かす）
-                .background(SheetTopReader { [sheetTracker] in sheetTracker.top = $0 })
+                .background(SheetTopReader(height: sheetHeight) { [sheetTracker] in sheetTracker.top = $0 })
                 .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
                     // 縦向きで出ているときの幅だけ覚える（回っている途中の幅は使わない）
                     if width > 0, !isRotating, !isLandscape { sheetActualWidth = width }
@@ -356,33 +459,16 @@ struct MapScreen: View {
             if presented {
                 syncShownContent()
                 // 中身を差し替えて高さを測り終えてから出す
-                DispatchQueue.main.async { isSheetShown = true }
+                DispatchQueue.main.async { if isSheetPresented { isSheetShown = true } }
             } else {
                 isSheetShown = false
             }
         }
         .onChange(of: selectedID) { if isSheetPresented { syncShownContent() } }
         .onChange(of: clusterIDs) { if isSheetPresented { syncShownContent() } }
-        // 切り替えた瞬間（「今日」「すべて」のつまみが動き出す前）に地図の中身を作り直すと一瞬止まるので、
-        // 1コマ待ってから作り直す。続けて変わったときは最後の1回だけ
-        .onChange(of: overlayKey, initial: true) { _, _ in
-            overlayRebuildTask?.cancel()
-            overlayRebuildTask = Task { @MainActor in
-                await Task.yield()
-                try? await Task.sleep(for: .milliseconds(16))
-                guard !Task.isCancelled else { return }
-                rebuildOverlays()
-            }
-        }
-        .task(id: RecordChanges.shared.version) {
-            loadPlays()
-            // 全部の曲のルートを前もって作っておく（「すべて」に切り替えたときに、その場でデコードしない）
-            await routeCache.warm(loadedPlays)
-        }
-        .onChange(of: selectedID) { _, newValue in
-            scrubMs = 0
-            guard let overlay = overlays.first(where: { $0.id == newValue }),
-                  let camera = overlay.route.detailCameraPosition else { return }
+        .onChange(of: selectedID) {
+            scrub.position = 0
+            guard let camera = selectedRoute?.route.detailCameraPosition else { return }
             // シートが上がるのと同じ速さ・同じ動き方で、ルートをシートの上の空いた所へ映す
             // （地図の下の余白は、シートの高さを測り終えた次の描画で決まるので、その後に動かす）
             moveCamera(to: camera, duration: Self.sheetMotionDuration)
@@ -421,7 +507,7 @@ struct MapScreen: View {
             if coordinator.isRecording {
                 // 歌詞はバーのすぐ上・右寄せ（パネルを出している間は、上がパネルなので出さない）
                 if !isSheetPresented {
-                    MapLyricsPill(maxWidth: Self.landscapeColumnWidth, onTap: openPlayer)
+                    MapLyricsPill(maxWidth: Self.landscapeColumnWidth, isVisible: !showsPlayer, onTap: openPlayer)
                         .frame(maxWidth: .infinity, alignment: .trailing)
                         .transition(.opacity)
                 }
@@ -450,27 +536,29 @@ struct MapScreen: View {
     }
 
     private var panelContent: some View {
-        sheetContent
+        sheetContent()
             .padding(.bottom, 16)
             .fixedSize(horizontal: false, vertical: true)
     }
 
     /// シートの中身。一覧と詳細の切り替えはぼかしながら入れ替える
     @ViewBuilder
-    private var sheetContent: some View {
-        let shownSelected = overlays.first { $0.id == shownSelectedID }
-        let members = members(of: shownClusterIDs)
+    private func sheetContent(measurementWidth: CGFloat? = nil) -> some View {
+        let shownSelected = shownRoute.flatMap { overlaysByID[$0.request.id] }
+        let measuring = measurementWidth != nil
+        @Bindable var scrub = scrub
         ZStack(alignment: .top) {
-            if let shownSelected {
-                PlayDetailSheet(overlay: shownSelected, scrubMs: $scrubMs,
-                                siblings: members.map(\.id), onSwitch: { selectedID = $0 })
+            if let shownSelected, let shownRoute {
+                PlayDetailSheet(overlay: shownSelected, facts: shownRoute.facts, scrubMs: measuring ? .constant(0) : $scrub.position,
+                                siblings: shownCluster, measuring: measuring, onSwitch: { requestedRouteID = $0 })
                     .transition(.blurReplace)
-            } else if shownClusterIDs != nil {
-                ClusterPickerSheet(overlays: members, onSelect: { selectedID = $0 })
+            } else if let shownCluster {
+                ClusterPickerSheet(items: shownCluster, measurementWidth: measurementWidth,
+                                   onSelect: { requestedRouteID = $0 })
                     .transition(.blurReplace)
             }
         }
-        .animation(.snappy(duration: 0.25), value: shownSelectedID == nil)
+        .animation(measuring ? nil : .snappy(duration: 0.25), value: shownRoute == nil)
     }
 
     /// シートの中身の幅（iOS 26 以降のシートは画面の端から少し離れて浮かぶ）
@@ -483,15 +571,10 @@ struct MapScreen: View {
     }
 
     private func syncShownContent() {
-        shownSelectedID = selectedID
-        shownClusterIDs = clusterIDs
-    }
-
-    /// まとまりの曲（再生した順）
-    private func members(of ids: [UUID]?) -> [PlayOverlay] {
-        guard let ids else { return [] }
-        return overlays.filter { ids.contains($0.id) }
-            .sorted { ($0.startedAt ?? .distantPast) < ($1.startedAt ?? .distantPast) }
+        shownRoute = selectedRoute
+        if shownCluster?.memberIDs != clusterIDs {
+            shownCluster = clusterIDs.map { MapClusterItems(memberIDs: $0, overlaysByID: overlaysByID) }
+        }
     }
 
 
@@ -580,7 +663,7 @@ struct MapScreen: View {
                 .accessibilityLabel("前の日")
                 Menu {
                     // 日ごとの曲数も出す（どの日にどれだけ聴いたかが選ぶ前に分かる）
-                    Picker("日付", selection: $browseDay) {
+                    Picker("日付", selection: Binding(get: { browseDay }, set: selectBrowseDay)) {
                         ForEach(recordedDayCounts, id: \.day) { entry in
                             Text("\(Self.dayLabel(entry.day))　\(entry.count)曲").tag(entry.day)
                         }
@@ -616,17 +699,23 @@ struct MapScreen: View {
 
     /// 見えている曲数と歩いた距離
     private var browseSummary: String {
+        guard hasFullHistory else { return "" }
         let plays = visiblePlays
         guard !plays.isEmpty else { return "この時間帯の記録はありません" }
-        let meters = plays.compactMap(\.distanceMeters).reduce(0, +)
+        let meters = plays.reduce(0) { $0 + ($1.distanceMeters ?? 0) }
         return "\(plays.count)曲・\(TimeText.distance(meters))"
     }
 
-    private var olderDay: Date? { recordedDays.first { $0 < browseDay } }
-    private var newerDay: Date? { recordedDays.last { $0 > browseDay } }
+    private var olderDay: Date? { recordedDayCounts.first { $0.day < browseDay }?.day }
+    private var newerDay: Date? { recordedDayCounts.last { $0.day > browseDay }?.day }
 
     private func stepBrowseDay(_ direction: Int) {
         guard let day = direction < 0 ? olderDay : newerDay else { return }
+        selectBrowseDay(day)
+    }
+
+    private func selectBrowseDay(_ day: Date) {
+        selectsLatestBrowseDayWhenReady = false
         browseDay = day
     }
 
@@ -635,15 +724,16 @@ struct MapScreen: View {
     private func startBrowsing(day: Date? = nil) {
         if isBrowsing, let day {
             // 閲覧中に別の日を頼まれた（記録の一覧の「地図で開く」）
-            browseDay = Calendar.current.startOfDay(for: day)
+            selectBrowseDay(Calendar.current.startOfDay(for: day))
             halfDay = .allDay
             return
         }
         guard !isBrowsing else { return }
         closeSheet()
         cameraBeforeBrowsing = camera.mapCamera
+        selectsLatestBrowseDayWhenReady = day == nil && !hasFullHistory
         browseDay = day.map { Calendar.current.startOfDay(for: $0) }
-            ?? recordedDays.first ?? Calendar.current.startOfDay(for: Date())
+            ?? recordedDayCounts.first?.day ?? Calendar.current.startOfDay(for: Date())
         halfDay = .allDay
         browseBarChangedAt = Date()
         isBrowseBarMinimized = false
@@ -656,6 +746,7 @@ struct MapScreen: View {
         guard isBrowsing else { return }
         closeSheet()
         fitTask?.cancel()
+        selectsLatestBrowseDayWhenReady = false
         browseBarChangedAt = Date()
         withAnimation(.snappy(duration: 0.35)) { isBrowsing = false }
         if restoresCamera, let saved = cameraBeforeBrowsing {
@@ -703,8 +794,8 @@ struct MapScreen: View {
             try? await Task.sleep(for: .seconds(0.45))
             closeSheet()
             // ほかのページからプレイヤーを開いていたときは、Apple Music のページで開く（地図のページは隠れている）
-            if !isPageActive, let openMusicRoute {
-                openMusicRoute(route)
+            if !isPageActive, let navigation {
+                navigation.openMusic(route)
             } else {
                 musicRoute = route
             }
@@ -757,7 +848,7 @@ struct MapScreen: View {
             try? await Task.sleep(for: .milliseconds(120))
             guard count == rotationCount else { return }
             isRotating = false
-            guard !isPlayerUp, let overlay = selected, let camera = overlay.route.detailCameraPosition else { return }
+            guard !isPlayerUp, let camera = selectedRoute?.route.detailCameraPosition else { return }
             withAnimation(.snappy(duration: 0.4)) { position = camera }
         }
     }
@@ -769,9 +860,9 @@ struct MapScreen: View {
     }
 
     private func mapGestured() {
-        gesturedAt = Date()
+        if requestedRouteID != selectedID { requestedRouteID = selectedID }
         // シートは地図が止まってから引っ込める（指を離して慣性で動き終わったとき）
-        if isSheetPresented { closesSheetWhenMapStops = true }
+        if isSheetPresented && !closesSheetWhenMapStops { closesSheetWhenMapStops = true }
     }
 
     /// 地図の下に空ける余白（再生中のバー・シートの分）
@@ -803,8 +894,13 @@ struct MapScreen: View {
 
     private func closeSheet() {
         closesSheetWhenMapStops = false
-        selectedID = nil
+        requestedRouteID = nil
+        selectedRoute = nil
         clusterIDs = nil
+        if isLandscape || !isSheetShown {
+            shownRoute = nil
+            shownCluster = nil
+        }
     }
 
     // MARK: - 記録を始められないとき
@@ -827,10 +923,10 @@ struct MapScreen: View {
     /// 今日歩いた軌跡。曲のルートの下に薄く描く（記録できているかが一目で分かる）
     @MapContentBuilder
     private var trailContent: some MapContent {
-        if !showAllDays && !isBrowsing {
-            ForEach(Array(coordinator.displayTrail.enumerated()), id: \.offset) { _, line in
-                if line.count >= 2 {
-                    MapPolyline(coordinates: line)
+        if showsLiveTrail {
+            ForEach(coordinator.displayTrail) { line in
+                if line.geometry.coordinates.count >= 2 {
+                    line.geometry.content
                         .stroke(.gray.opacity(0.55),
                                 style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round, dash: [2, 5]))
                 }
@@ -843,62 +939,45 @@ struct MapScreen: View {
 
     @MapContentBuilder
     private var heatContent: some MapContent {
-        ForEach(heatCells) { cell in
-            MapCircle(center: cell.center, radius: ListeningHeatmap.cellMeters * 0.75)
+        ForEach(heatmap?.cells ?? []) { cell in
+            MapCircle(center: cell.center, radius: ListeningHeatGrid.cellMeters * 0.75)
                 .foregroundStyle(cell.color.opacity(cell.opacity))
         }
     }
 
+    private struct HeatmapSnapshot {
+        let version: Int
+        let cells: [ListeningHeatGrid.Cell]
+    }
+
     /// 濃淡の升目を数え直す（出したとき・記録が変わったとき）
-    private func loadHeatmap() async {
-        guard isHeatmapShown else { return }
-        let lines = processedPlays.map { routeCache.entry(for: $0).lines }
-        heatCells = await ListeningHeatmap.cells(from: lines)
+    private func loadHeatmap(version: Int) async {
+        guard isHeatmapShown, canUpdateMap, loadedRecordVersion == version, heatmap?.version != version,
+              loadedDeletions == RecordChanges.shared.deletions else { return }
+        let deletions = RecordChanges.shared.deletions
+        let records = processedPlays
+        let cache = routeCache
+        let container = modelContext.container
+        let worker = Task.detached(priority: .userInitiated) {
+            try ListeningHeatmap.cells(for: records, in: container, routes: cache)
+        }
+        guard let cells = try? await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() }),
+              !Task.isCancelled, isHeatmapShown, canUpdateMap,
+              loadedRecordVersion == version, RecordChanges.shared.deletions == deletions else { return }
+        heatmap = HeatmapSnapshot(version: version, cells: cells)
     }
 
     @MapContentBuilder
     private var routeContent: some MapContent {
-        ForEach(overlays) { overlay in
-            let isSelected = overlay.id == selectedID
-            let isDimmed = selectedID != nil && !isSelected
-            ForEach(Array(overlay.lines.enumerated()), id: \.offset) { _, line in
-                MapPolyline(coordinates: line)
-                    .stroke(overlay.color.opacity(isDimmed ? 0.3 : 1),
-                            style: StrokeStyle(lineWidth: isSelected ? 7 : 4, lineCap: .round, lineJoin: .round))
-            }
-        }
-        ForEach(dotClusters) { dot in
-            let isSelected = dot.id == selectedID
-            Annotation("", coordinate: dot.coordinate.clCoordinate, anchor: .center) {
-                StartDot(color: dot.color, isSelected: isSelected)
-                    .opacity(selectedID != nil && !isSelected ? 0.4 : 1)
-                    .allowsHitTesting(false)
-            }
-            .annotationTitles(.hidden)
-        }
-        // 曲の真ん中あたりの地点にジャケットの吹き出し。曲を開くのはここをタップしたときだけ
-        ForEach(clusters) { cluster in
-            if let overlay = overlays.first(where: { $0.id == cluster.id }) {
-                let isSelected = overlay.id == selectedID
-                Annotation(overlay.title, coordinate: cluster.coordinate.clCoordinate, anchor: .bottom) {
-                    // タップは handleTap で画面座標から判定する（Mapの選択に任せると、選択が外れてしまう）
-                    ArtworkBalloon(url: overlay.artworkURL, color: overlay.color, isSelected: isSelected,
-                                   count: cluster.memberIDs.count)
-                        .opacity(selectedID != nil && !isSelected ? 0.4 : 1)
-                        .allowsHitTesting(false)
-                        .accessibilityLabel(cluster.memberIDs.count > 1
-                                            ? "\(overlay.title) ほか\(cluster.memberIDs.count - 1)曲"
-                                            : "\(overlay.title) — \(overlay.artist)")
-                }
-                .annotationTitles(.hidden)
-            }
-        }
+        RecordedRouteLines(layer: routeLines, selectedID: selectedID, selected: selected)
+        RouteAnnotations(state: annotations, overlaysByID: overlaysByID, selectedID: selectedID)
     }
 
     @MapContentBuilder
     private var selectionContent: some MapContent {
-        if let selected {
-            ForEach(Array(selected.route.pausePoints.enumerated()), id: \.offset) { _, point in
+        if let selected, let selectedRoute {
+            ForEach(selectedRoute.pausePoints.indices, id: \.self) { index in
+                let point = selectedRoute.pausePoints[index]
                 Annotation("一時停止", coordinate: point.clCoordinate, anchor: .center) {
                     Image(systemName: "pause.circle.fill")
                         .font(.title3)
@@ -906,70 +985,253 @@ struct MapScreen: View {
                 }
                 .annotationTitles(.hidden)
             }
-            if selected.hasMovement, let pin = selected.route.coordinate(atSongMs: Int(scrubMs)) {
-                Annotation(TimeText.songPosition(Int(scrubMs)), coordinate: pin.clCoordinate, anchor: .bottom) {
-                    ScrubPin(color: selected.color)
-                }
+            if selected.hasMovement {
+                RouteScrubAnnotation(scrub: scrub, route: selectedRoute.route, color: selected.color)
             }
         }
     }
 
     // MARK: - オーバーレイ
 
-    /// 表示対象か、道沿い補正でルートが変わったときだけデコードし直す
+    private func routeLineViewport(count: Int) -> MapAnnotationViewport? {
+        guard count >= MapRouteLineLayer.minimumCount else { return nil }
+        // 自動でルート全体にカメラを合わせる場合は、遠方の線も MapKit に渡す。
+        if position == .automatic { return nil }
+        if position.followsUserLocation && position.fallbackPosition == .automatic,
+           camera.mapView?.userLocation.location == nil { return nil }
+        return camera.annotationViewport(padding: 20)
+    }
+
+    private func updateVisibleRouteLines(whileMoving: Bool = false) {
+        guard canUpdateMap, !isHeatmapShown else { return }
+        routeLines.update(viewport: routeLineViewport(count: routeLines.count), selection: selectedID, whileMoving: whileMoving)
+    }
+
+    private func prepareOverlays(for key: OverlayKey, proxy: MapProxy) async {
+        guard displayedOverlayKey != key else { return }
+        // 「今日」「すべて」のつまみが動き出してから地図の中身を作る。
+        try? await Task.sleep(for: .milliseconds(16))
+        guard !Task.isCancelled, canUpdateMap, overlayKey == key else { return }
+        #if DEBUG
+        let profileStart = MapRouteLineLayer.profilesLines ? CACurrentMediaTime() : nil
+        #endif
+        let records = visiblePlays
+        let previous = displayedOverlayKey?.usesSingleColor == key.usesSingleColor ? displayedOverlayRecords : nil
+        let cache = routeCache
+        let container = modelContext.container
+        let singleColor = key.usesSingleColor
+        let worker = Task.detached(priority: .userInitiated) { () throws -> PreparedOverlays? in
+            if let previous, previous == records { return nil }
+            var overlays: [PlayOverlay] = []
+            var byID: [UUID: PlayOverlay] = [:]
+            var annotationPoints: [MapAnnotationPoint] = []
+            var pointIndices: [GeoPoint: Int] = [:]
+            var lines: [MapRouteLine] = []
+            var drawn: Set<MapRouteLineCoordinates> = []
+
+            // 同じ場所で聴いた曲は座標を共有する。カメラが動いても、この対応表は作り直さない。
+            func pointIndex(for point: GeoPoint?) -> Int? {
+                guard let point else { return nil }
+                if let index = pointIndices[point] { return index }
+                let index = annotationPoints.count
+                annotationPoints.append(MapAnnotationPoint(coordinate: point))
+                pointIndices[point] = index
+                return index
+            }
+
+            try cache.forEach(records, in: container) { index, record, geometry in
+                let overlay = PlayOverlay(
+                    record: record, color: RoutePalette.color(at: singleColor ? 0 : index), geometry: geometry,
+                    startPointIndex: pointIndex(for: geometry.start), middlePointIndex: pointIndex(for: geometry.middle)
+                )
+                overlays.append(overlay)
+                if byID[overlay.id] == nil { byID[overlay.id] = overlay }
+                let bounds = MapRouteLine.mapBounds(geometry.bounds)
+                for (segment, line) in geometry.lines.enumerated() {
+                    guard !singleColor || drawn.insert(MapRouteLineCoordinates(points: line.coordinates)).inserted else { continue }
+                    lines.append(MapRouteLine(id: .init(playID: overlay.id, segment: segment),
+                                              geometry: line, color: overlay.color, bounds: bounds))
+                }
+            }
+            try Task.checkCancellation()
+            let annotationIndex = MapAnnotationIndex(points: annotationPoints, overlayCount: overlays.count) {
+                (overlays[$0].startPointIndex, overlays[$0].middlePointIndex)
+            }
+            try Task.checkCancellation()
+            let boundsIndex = MapRouteBoundsIndex(count: lines.count) { lines[$0].bounds }
+            return PreparedOverlays(overlays: overlays, byID: byID, points: annotationPoints, index: annotationIndex,
+                                    lines: lines, boundsIndex: boundsIndex)
+        }
+        let result: PreparedOverlays?
+        do {
+            result = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
+        } catch { return }
+        guard !Task.isCancelled, canUpdateMap, overlayKey == key else { return }
+        guard let result else {
+            displayedOverlayKey = key
+            return
+        }
+        #if DEBUG
+        if let profileStart {
+            let elapsed = Int((CACurrentMediaTime() - profileStart) * 1000)
+            AppEventLog.record("mapRoutePreparation", "lines=\(result.lines.count) ms=\(elapsed)")
+        }
+        #endif
+        // 曲の線と吹き出しが多いため、一括で、アニメーションを挟まずに差し替える。
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            overlays = result.overlays
+            overlaysByID = result.byID
+            if let ids = shownCluster?.memberIDs {
+                shownCluster = MapClusterItems(memberIDs: ids, overlaysByID: result.byID)
+            }
+            annotationPoints = result.points
+            annotationIndex = result.index
+            camera.annotationCandidates = MapAnnotationIndex.SelectionCache()
+            routeLines.replace(with: result.lines, boundsIndex: result.boundsIndex, singleColor: singleColor,
+                               viewport: routeLineViewport(count: result.lines.count), selection: selectedID)
+            displayedOverlayKey = key
+            displayedOverlayRecords = records
+            recluster(proxy: proxy)
+        }
+        if clusterIDs != nil, shownCluster?.overlays.isEmpty == true {
+            closeSheet()
+        } else if let requestedRouteID, result.byID[requestedRouteID] == nil {
+            closeSheet()
+        }
+    }
+
+    private struct PreparedOverlays: Sendable {
+        let overlays: [PlayOverlay]
+        let byID: [UUID: PlayOverlay]
+        let points: [MapAnnotationPoint]
+        let index: MapAnnotationIndex?
+        let lines: [MapRouteLine]
+        let boundsIndex: MapRouteBoundsIndex?
+    }
+
+    private struct RouteSelection: Equatable, Sendable {
+        let id: UUID
+        let version: Date?
+    }
+
+    private struct SelectedRoute: Sendable {
+        let request: RouteSelection
+        let route: PlayRoute
+        let facts: PlayDetailFacts
+        let pausePoints: [GeoPoint]
+    }
+
+    private func loadSelectedRoute(_ request: RouteSelection) async {
+        guard !Task.isCancelled, selectedRoute?.request != request, selectionRequest == request else { return }
+        let container = modelContext.container
+        let worker = Task.detached(priority: .userInitiated) { () throws -> SelectedRoute? in
+            guard let route = try MapRouteCache.loadDetail(id: request.id, version: request.version, in: container) else {
+                return nil
+            }
+            try Task.checkCancellation()
+            return SelectedRoute(request: request, route: route, facts: PlayDetailFacts(route: route),
+                                 pausePoints: route.pausePoints)
+        }
+        guard let selection = try? await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() }),
+              !Task.isCancelled, selectionRequest == request else { return }
+        selectedRoute = selection
+        syncShownContent()
+    }
+
+    /// レイアウトのたびに全件を走査せず、記録や表示範囲が変わったときだけルートを作り直す。
     private struct OverlayKey: Equatable {
-        var ids: [UUID]
-        var versions: [Date?]
-        var showAll: Bool
-        var singleColor: Bool
+        let recordVersion: Int
+        let day: Date?
+        let halfDay: HalfDay?
+
+        var usesSingleColor: Bool { day == nil }
+    }
+
+    private var historyIsCurrent: Bool { loadedDeletions == RecordChanges.shared.deletions }
+    private var hasFullHistory: Bool { loadedHistoryRequest?.scope == .all }
+
+    private struct HistoryLoadRequest: Equatable, Sendable {
+        let version: Int
+        let calendar: Calendar
+        let scope: MapHistoryUpdate.Scope
+    }
+
+    private var historyLoadRequest: HistoryLoadRequest? {
+        guard canUpdateMap else { return nil }
+        let calendar = Calendar.current
+        // 一度開いた過去の記録は、表示を切り替えても差分更新に使う。
+        let scope: MapHistoryUpdate.Scope = isShowingHistory || hasFullHistory
+            ? .all : .since(calendar.startOfDay(for: .now))
+        return HistoryLoadRequest(version: RecordChanges.shared.version, calendar: calendar, scope: scope)
     }
 
     /// 読んだ記録。ほかの画面で記録を消したあとは、読み直すまで空（消えた記録に触らない）
-    private var processedPlays: [TrackPlayRecord] {
-        loadedDeletions == RecordChanges.shared.deletions ? loadedPlays : []
+    private var processedPlays: [MapPlayRecord] {
+        historyIsCurrent ? (loadedHistory?.plays ?? []) : []
     }
 
-    private var visiblePlays: [TrackPlayRecord] {
+    private var visiblePlays: [MapPlayRecord] {
+        guard historyIsCurrent, !isShowingHistory || hasFullHistory, let loadedHistory else { return [] }
         let calendar = Calendar.current
-        func start(_ play: TrackPlayRecord) -> Date { play.startedAt ?? play.observedAt }
-        guard isBrowsing else {
-            guard !showAllDays else { return processedPlays }
-            let today = calendar.startOfDay(for: Date())
-            return processedPlays.filter { start($0) >= today }
+        if isBrowsing {
+            return loadedHistory.records(on: browseDay, during: halfDay, calendar: calendar)
         }
-        return processedPlays.filter { play in
-            let date = start(play)
-            guard calendar.isDate(date, inSameDayAs: browseDay) else { return false }
-            let hour = calendar.component(.hour, from: date)
-            switch halfDay {
-            case .allDay: return true
-            case .morning: return hour < 12
-            case .afternoon: return hour >= 12
-            }
-        }
+        if showAllDays { return loadedHistory.plays }
+        return loadedHistory.records(startingAt: calendar.startOfDay(for: Date()))
     }
 
-    private var overlayKey: OverlayKey {
-        OverlayKey(ids: visiblePlays.map(\.playID), versions: visiblePlays.map(\.roadMatchedAt),
-                   showAll: showAllDays || isBrowsing, singleColor: showAllDays && !isBrowsing)
+    private var overlayKey: OverlayKey? {
+        // 履歴の更新中は、空の配列でルートを置き換えず、次のスナップショットを待つ。
+        guard historyIsCurrent, !isShowingHistory || hasFullHistory, let loadedRecordVersion else { return nil }
+        let day = isBrowsing ? browseDay : (showAllDays ? nil : Calendar.current.startOfDay(for: Date()))
+        return OverlayKey(recordVersion: loadedRecordVersion, day: day, halfDay: isBrowsing ? halfDay : nil)
     }
-
-    /// 記録がある日（新しい順）
-    private var recordedDays: [Date] { recordedDayCounts.map(\.day) }
 
     /// 記録し終えた曲を読み、日ごとの曲数を数える
-    private func loadPlays() {
-        let processed = TrackPlayStatus.processed.rawValue
-        let descriptor = FetchDescriptor<TrackPlayRecord>(predicate: #Predicate { $0.statusRaw == processed },
-                                                          sortBy: [SortDescriptor(\.observedAt)])
-        loadedPlays = (try? modelContext.fetch(descriptor)) ?? []
-        loadedDeletions = RecordChanges.shared.deletions
-        let calendar = Calendar.current
-        var counts: [Date: Int] = [:]
-        for play in loadedPlays {
-            counts[calendar.startOfDay(for: play.startedAt ?? play.observedAt), default: 0] += 1
+    private func loadPlays(_ request: HistoryLoadRequest) async {
+        guard historyLoadRequest == request, !Task.isCancelled else { return }
+        let container = modelContext.container
+        let changes = RecordChanges.shared
+        let deletions = changes.deletions
+        // 地図の履歴は値だけのスナップショットなので、削除後も差分を適用する元に使える。
+        let canPatch = loadedHistoryRequest?.calendar == request.calendar && loadedHistoryRequest?.scope == request.scope
+        let previous = canPatch ? loadedHistory : nil
+        let previousDayCounts = recordedDayCounts
+        let changedIDs = canPatch ? loadedHistoryRequest.flatMap { changes.playIDsChanged(after: $0.version) } : nil
+        #if DEBUG
+        let profileStart = MapRouteLineLayer.profilesLines ? CACurrentMediaTime() : nil
+        #endif
+        let worker = Task.detached(priority: .userInitiated) {
+            try MapHistoryUpdate.read(in: container, calendar: request.calendar, scope: request.scope, previous: previous,
+                                      previousDayCounts: previousDayCounts, changedIDs: changedIDs)
         }
-        recordedDayCounts = counts.sorted { $0.key > $1.key }.map { (day: $0.key, count: $0.value) }
+        guard let update = try? await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() }),
+              !Task.isCancelled, historyLoadRequest == request, deletions == changes.deletions else { return }
+        #if DEBUG
+        if let profileStart {
+            let elapsed = Int((CACurrentMediaTime() - profileStart) * 1000)
+            let read = update.patchedCount.map { "partial=\($0)" } ?? "full"
+            let scope = request.scope == .all ? "all" : "today"
+            AppEventLog.record("mapHistoryLoad", "version=\(request.version) \(scope) \(read) changed=\(update.history != nil) ms=\(elapsed)")
+        }
+        #endif
+        let loadedFullHistoryForFirstTime = request.scope == .all && !hasFullHistory
+        loadedHistoryRequest = request
+        let deletionChanged = loadedDeletions != deletions
+        loadedDeletions = deletions
+        guard update.history != nil || deletionChanged else { return }
+        if let history = update.history { loadedHistory = history }
+        if let counts = update.dayCounts { recordedDayCounts = counts }
+        loadedRecordVersion = request.version
+        if loadedFullHistoryForFirstTime && isBrowsing {
+            if selectsLatestBrowseDayWhenReady {
+                selectsLatestBrowseDayWhenReady = false
+                if let latest = recordedDayCounts.first?.day { browseDay = latest }
+            }
+            fitVisibleRoutes()
+        }
     }
 
     private static func dayLabel(_ day: Date) -> String {
@@ -991,32 +1253,21 @@ struct MapScreen: View {
         let settle = 0.35 - Date().timeIntervalSince(browseBarChangedAt)
         fitTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(max(settle, 0.05)))
-            guard !Task.isCancelled else { return }
-            let routes = visiblePlays.compactMap { routeCache.route(for: $0) }
+            guard !Task.isCancelled, isPageActive, let key = overlayKey else { return }
+            let records = visiblePlays
+            let cache = routeCache
+            let container = modelContext.container
+            let worker = Task.detached(priority: .userInitiated) {
+                try cache.cameraBounds(for: records, in: container)
+            }
+            guard let bounds = try? await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() }),
+                  !Task.isCancelled, isPageActive, overlayKey == key else { return }
             // 記録がない時間帯は動かさない（何もない所へ飛ばない）
             // 上に重ねた帯で隠れる分を空けて合わせる（帯は地図の安全領域に入れていない）
             let covered = isBrowsing && mapVisibleHeight > 0 ? min(0.5, (browseBarHeight + 8) / mapVisibleHeight) : 0
-            guard let camera = PlayRoute.cameraPosition(for: routes, padding: 0.15, topCoveredFraction: covered) else { return }
+            guard let camera = PlayRoute.cameraPosition(forBounds: bounds, padding: 0.15, topCoveredFraction: covered) else { return }
             self.camera.programmaticMoveUntil = CACurrentMediaTime() + 0.6
             withAnimation(.snappy(duration: 0.5)) { position = camera }
-        }
-    }
-
-    private func rebuildOverlays() {
-        // 「すべて」では全部の曲を同じ色で描く（色を変えても、別の日の曲どうしを見分ける意味がない）。
-        // 今日・記録閲覧モード（日にち別）では、隣り合う曲を見分けられるよう曲ごとに色を変える
-        let singleColor = showAllDays && !isBrowsing
-        let built = visiblePlays.enumerated().compactMap { index, record -> PlayOverlay? in
-            let entry = routeCache.entry(for: record)
-            return PlayOverlay(record: record, color: RoutePalette.color(at: singleColor ? 0 : index), route: entry.route,
-                               lines: entry.lines, hasMovement: entry.hasMovement)
-        }
-        // 地図の中身の入れ替えはアニメーションさせない（曲の線と吹き出しが多いと、入れ替えのアニメーションが重い）
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) { overlays = built }
-        if let selectedID, !overlays.contains(where: { $0.id == selectedID }) {
-            self.selectedID = nil
         }
     }
 
@@ -1024,38 +1275,65 @@ struct MapScreen: View {
 
     /// 長押しした辺りで聴いた曲を、全部の日から探して出す。範囲は地図の縮尺に合わせる（近づけて見ているほど狭い）
     private func handleLongPress(at point: CGPoint, proxy: MapProxy) {
-        guard let coordinate = proxy.convert(point, from: .global).map(GeoPoint.init) else { return }
+        guard acceptsPointGesture, let coordinate = proxy.convert(point, from: .global).map(GeoPoint.init) else { return }
         closeSheet()
         let radius = min(max(camera.distance * 0.06, 60), 600)
-        nearby = NearbySongs.find(near: coordinate, radius: radius, plays: processedPlays) { routeCache.entry(for: $0).lines }
+        nearbyRequest = NearbySearchRequest(point: coordinate, radius: radius)
+    }
+
+    private var nearbySearchKey: NearbySearchKey? {
+        guard canUpdateMap, let nearbyRequest else { return nil }
+        let changes = RecordChanges.shared
+        return NearbySearchKey(request: nearbyRequest, version: changes.version, deletions: changes.deletions)
+    }
+
+    private func searchNearby(_ key: NearbySearchKey) async {
+        guard nearbySearchKey == key, !Task.isCancelled else { return }
+        let history = hasFullHistory && historyIsCurrent && loadedHistoryRequest?.version == key.version
+            ? loadedHistory : nil
+        let request = key.request
+        let cache = routeCache
+        let container = modelContext.container
+        let worker = Task.detached(priority: .userInitiated) {
+            try NearbySongs.find(near: request.point, radius: request.radius, history: history, in: container, routes: cache)
+        }
+        guard let results = try? await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() }),
+              !Task.isCancelled, nearbySearchKey == key else { return }
+        nearby = results
+        nearbyRequest = nil
     }
 
     /// 選択中の曲のルートをタップしたらシークバーをその地点に合わせる。それ以外の所なら選択を外す。
     /// 曲を選ぶのはジャケットの吹き出しだけ（ルートの近くでピンチしたときに勝手に開かないように）
     private func handleTap(at point: CGPoint, proxy: MapProxy) {
-        // ピンチの指を離した直後に届くタップだけ無視する（1本指で動かしたあとのタップは、すぐでも受ける）
-        guard Date().timeIntervalSince(pinchedAt) > 0.25 else { return }
+        guard acceptsPointGesture else { return }
         // 濃淡を出している間は吹き出しを隠しているので、曲は開かない
         if !isHeatmapShown, let hit = balloonHit(at: point, proxy: proxy) {
             open(hit)
             return
         }
-        guard let selected, let coordinate = proxy.convert(point, from: .global).map(GeoPoint.init) else {
+        guard let route = selectedRoute?.route, let coordinate = proxy.convert(point, from: .global).map(GeoPoint.init) else {
+            requestedRouteID = nil
             clusterIDs = nil
             return
         }
         // 画面上でおよそ指1本分（ズームに応じて変える）
         let threshold = max(15, camera.distance * 0.04)
-        if let hit = selected.route.nearest(to: coordinate), hit.distanceMeters <= threshold {
-            withAnimation(.snappy) { scrubMs = Double(hit.songMs) }
+        if let hit = route.nearest(to: coordinate), hit.distanceMeters <= threshold {
+            withAnimation(.snappy) { scrub.position = Double(hit.songMs) }
         } else {
             closeSheet()
         }
     }
 
+    /// ピンチ中と指を離した直後は、タップ・長押しとして扱わない。
+    private var acceptsPointGesture: Bool {
+        canUpdateMap && historyIsCurrent && !isPinching && CACurrentMediaTime() - camera.lastPinchAt > 0.25
+    }
+
     /// 吹き出し（下の尖りが曲の真ん中の地点）に当たったか。重なっていれば手前（後に描いた方）を選ぶ
     private func balloonHit(at point: CGPoint, proxy: MapProxy) -> BalloonCluster? {
-        for cluster in clusters.reversed() {
+        for cluster in annotations.value.balloons.reversed() {
             guard let anchor = proxy.convert(cluster.coordinate.clCoordinate, to: .global) else { continue }
             let size = ArtworkBalloon.height(isSelected: cluster.id == selectedID)
             let rect = CGRect(x: anchor.x - size / 2, y: anchor.y - size, width: size, height: size).insetBy(dx: -6, dy: -6)
@@ -1067,70 +1345,111 @@ struct MapScreen: View {
     /// 1曲ならその曲を開く。まとまりなら、下のシートにジャケットを再生した順に並べて選んでもらう
     private func open(_ cluster: BalloonCluster) {
         if cluster.memberIDs.count > 1 {
-            selectedID = nil
+            requestedRouteID = nil
+            selectedRoute = nil
             clusterIDs = cluster.memberIDs
         } else {
             clusterIDs = nil
-            selectedID = cluster.id
+            requestedRouteID = cluster.id
         }
     }
 
     // MARK: - 吹き出しのまとめ
 
-    /// 画面上で重なる吹き出しを1つにまとめる。代表は新しい曲（後に描く＝手前）。
-    /// 選択中の曲は常に単独で出し、それに重なる吹き出しは出さない（Mapの注釈は重なり順を指定できないため）
-    private func recluster(proxy: MapProxy) {
-        let side = ArtworkBalloon.height(isSelected: false)
-        let selectedAnchor = selected?.middle.flatMap { proxy.convert($0.clCoordinate, to: .local) }
-        let selectedSide = ArtworkBalloon.height(isSelected: true)
-        var result: [BalloonCluster] = []
-        var anchors: [CGPoint?] = []
-        for overlay in overlays.reversed() {
-            guard let middle = overlay.middle else { continue }
-            let anchor = proxy.convert(middle.clCoordinate, to: .local)
-            if overlay.id != selectedID, let anchor, let selectedAnchor,
-               abs(selectedAnchor.x - anchor.x) < (side + selectedSide) / 2,
-               anchor.y - selectedAnchor.y < selectedSide, selectedAnchor.y - anchor.y < side {
-                continue
-            }
-            if overlay.id != selectedID, let anchor,
-               let index = anchors.indices.first(where: { i in
-                   guard result[i].id != selectedID, let other = anchors[i] else { return false }
-                   return abs(other.x - anchor.x) < side && abs(other.y - anchor.y) < side
-               }) {
-                result[index].memberIDs.append(overlay.id)
-            } else {
-                result.append(BalloonCluster(id: overlay.id, coordinate: middle, memberIDs: [overlay.id]))
-                anchors.append(anchor)
-            }
-        }
-        // 古い順に描いて、新しい曲を手前にする
-        let newValue = Array(result.reversed())
-        if newValue != clusters { clusters = newValue }
-        reclusterDots(proxy: proxy)
-    }
+    #if DEBUG
+    private static let profilesAnnotations = ProcessInfo.processInfo.arguments.contains("--profile-map-annotations")
+    #endif
 
-    /// 開始地点の点を、画面上で重なるものどうし1つにまとめる。選択中の曲の点は常に単独で出す
-    private func reclusterDots(proxy: MapProxy) {
-        let side: CGFloat = 12
-        var result: [DotCluster] = []
-        var anchors: [CGPoint?] = []
-        for overlay in overlays.reversed() {
-            guard let start = overlay.route.startPoint else { continue }
-            let anchor = proxy.convert(start.clCoordinate, to: .local)
-            let isMerged = overlay.id != selectedID && anchor.map { anchor in
-                anchors.indices.contains { i in
-                    guard result[i].id != selectedID, let other = anchors[i] else { return false }
-                    return abs(other.x - anchor.x) < side && abs(other.y - anchor.y) < side
+    /// 新しい曲から画面上の重なりを調べる。選択中の目印は単独で表示する。
+    private func recluster(proxy: MapProxy) {
+        guard canUpdateMap, !isHeatmapShown else { return }
+        let side = ArtworkBalloon.height(isSelected: false)
+        let selectedSide = ArtworkBalloon.height(isSelected: true)
+        let points = annotationPoints
+        let selected = self.selected
+        let selectedID = self.selectedID
+        let selectedMiddle = selected?.middlePointIndex
+        let selectedStart = selected?.startPointIndex
+        #if DEBUG
+        let profileStart = Self.profilesAnnotations && annotationIndex != nil ? CACurrentMediaTime() : nil
+        #endif
+        // 画面の端でも、隣にある吹き出しを含めてまとめられるよう余白を取る。
+        let viewport = annotationIndex == nil ? nil : camera.annotationViewport(padding: selectedSide + side * 2)
+        let visible = viewport.flatMap {
+            annotationIndex?.select(in: $0, points: points, selectedStart: selectedStart, selectedMiddle: selectedMiddle,
+                                    reusing: &camera.annotationCandidates)
+        }
+        let projection = (visible?.points.count ?? points.count) >= MapAnnotationIndex.minimumPointCount
+            ? MapAnnotationProjection(map: camera.mapView, proxy: proxy) : nil
+        func project(_ point: MapAnnotationPoint) -> AnnotationAnchor {
+            .candidate(projection?.point(for: point) ?? proxy.convert(point.coordinate.clCoordinate, to: .local))
+        }
+        let anchors: AnnotationAnchors
+        if let visible {
+            var projected: [Int: AnnotationAnchor] = [:]
+            projected.reserveCapacity(visible.points.count)
+            for index in visible.points {
+                projected[index] = project(points[index])
+            }
+            anchors = .sparse(projected)
+        } else {
+            anchors = .dense(points.enumerated().map { index, point in
+                if let viewport, let mapPoint = point.mapPoint, !viewport.contains(mapPoint),
+                   index != selectedMiddle, index != selectedStart {
+                    return .outsideViewport
                 }
-            } == true
-            if !isMerged {
-                result.append(DotCluster(id: overlay.id, coordinate: start, color: overlay.color))
-                anchors.append(anchor)
+                return project(point)
+            })
+        }
+        #if DEBUG
+        let projectionMillis = profileStart.map { Int((CACurrentMediaTime() - $0) * 1000) }
+        #endif
+        let selectedAnchor = selectedMiddle.flatMap { index -> CGPoint? in
+            guard case let .candidate(point) = anchors[index] else { return nil }
+            return point
+        }
+        var balloonGrid = ScreenClusterGrid(side: side)
+        var dotGrid = ScreenClusterGrid(side: 12)
+        var balloons: [BalloonCluster] = []
+        var dots: [DotCluster] = []
+        func add(_ overlay: PlayOverlay) {
+            let isSelected = overlay.id == selectedID
+            if let middleIndex = overlay.middlePointIndex, case let .candidate(anchor) = anchors[middleIndex] {
+                if !isSelected, let anchor, let selectedAnchor,
+                   abs(selectedAnchor.x - anchor.x) < (side + selectedSide) / 2,
+                   anchor.y - selectedAnchor.y < selectedSide, selectedAnchor.y - anchor.y < side {
+                    // 選択したジャケットに重なる吹き出しは隠す。
+                } else if !isSelected, let anchor,
+                          let index = balloonGrid.mergeOrInsert(anchor, index: balloons.count) {
+                    balloons[index].memberIDs.append(overlay.id)
+                } else {
+                    balloons.append(BalloonCluster(id: overlay.id, coordinate: points[middleIndex].coordinate, memberIDs: [overlay.id]))
+                }
+            }
+            if let startIndex = overlay.startPointIndex, case let .candidate(anchor) = anchors[startIndex] {
+                if !isSelected, let anchor,
+                   dotGrid.mergeOrInsert(anchor, index: dots.count) != nil { return }
+                dots.append(DotCluster(id: overlay.id, coordinate: points[startIndex].coordinate, color: overlay.color))
             }
         }
-        let newValue = Array(result.reversed())
-        if newValue != dotClusters { dotClusters = newValue }
+        if let visible {
+            for index in visible.overlays { add(overlays[index]) }
+        } else {
+            for overlay in overlays.reversed() { add(overlay) }
+        }
+        // 古い順に描いて、新しい曲を手前にする。
+        let result = RouteAnnotationState.Value(balloons: Array(balloons.reversed()), dots: Array(dots.reversed()))
+        if annotations.value != result { annotations.value = result }
+        #if DEBUG
+        if let profileStart, let projectionMillis {
+            let elapsed = Int((CACurrentMediaTime() - profileStart) * 1000)
+            let counts = "projected=\(anchors.projectedCount) total=\(points.count) overlays=\(visible?.overlays.count ?? overlays.count)/\(overlays.count)"
+            if counts != camera.lastAnnotationProfile || elapsed >= 32 {
+                camera.lastAnnotationProfile = counts
+                AppEventLog.record("mapAnnotations", "\(counts) projectionMs=\(projectionMillis) ms=\(elapsed)")
+            }
+        }
+        #endif
     }
 
     // MARK: - オーバーレイUI
@@ -1147,14 +1466,14 @@ struct MapScreen: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
                 if coordinator.isRecording && !showsNowPlayingBar {
-                    // 再生中のバーはタブバーの上に出る（`AppTabs`）。地図には今の1行の歌詞だけ右下に浮かべる。
+                    // 再生中のバーはタブと横並びで出る（`AppTabs`）。地図には今の1行の歌詞だけ右下に浮かべる。
                     // 高さを取らない所に重ねる（バーの高さは地図の下の余白になるので、歌詞の出入りや折り返しで
                     // 地図と左下の Maps の表記が動かないように）。Maps の表記と重ならないよう、幅は画面の半分ほどまで
                     Color.clear
                         .frame(maxWidth: .infinity)
                         .frame(height: 0)
                         .overlay(alignment: .bottomTrailing) {
-                            MapLyricsPill(widthFraction: 0.55, onTap: openPlayer)
+                            MapLyricsPill(widthFraction: 0.55, isVisible: !isSheetPresented && !showsPlayer, onTap: openPlayer)
                                 .opacity(isSheetPresented ? 0 : 1)
                                 .allowsHitTesting(!isSheetPresented)
                         }
@@ -1165,7 +1484,7 @@ struct MapScreen: View {
                         // 今の1行の歌詞を、バーの右上に小さく浮かべる。高さは測らない（出入りや折り返しで地図と Maps の表記を動かさない）。
                         // 左下の Maps の表記と重ならないよう右に寄せ、シートが出るとすぐ消す
                         .overlay(alignment: .topTrailing) {
-                            MapLyricsPill(onTap: openPlayer)
+                            MapLyricsPill(isVisible: compactness < 1.0 / 3 && !showsPlayer, onTap: openPlayer)
                                 .alignmentGuide(.top) { $0[.bottom] + 8 }
                                 .opacity(max(0, 1 - compactness * 3))
                                 .allowsHitTesting(compactness == 0)
@@ -1257,6 +1576,34 @@ struct MapScreen: View {
     }
 }
 
+private enum AnnotationAnchor {
+    case outsideViewport
+    case candidate(CGPoint?)
+}
+
+private enum AnnotationAnchors {
+    case dense([AnnotationAnchor])
+    case sparse([Int: AnnotationAnchor])
+
+    subscript(index: Int) -> AnnotationAnchor {
+        switch self {
+        case .dense(let anchors): anchors[index]
+        case .sparse(let anchors): anchors[index] ?? .outsideViewport
+        }
+    }
+
+    #if DEBUG
+    var projectedCount: Int {
+        switch self {
+        case .dense(let anchors):
+            anchors.count { if case .candidate = $0 { true } else { false } }
+        case .sparse(let anchors):
+            anchors.count
+        }
+    }
+    #endif
+}
+
 /// 開始地点の点のまとまり。`id` は代表の曲
 private struct DotCluster: Identifiable, Equatable {
     let id: UUID
@@ -1271,9 +1618,70 @@ private struct BalloonCluster: Identifiable, Equatable {
     var memberIDs: [UUID]
 }
 
-private extension PlayOverlay {
-    /// 吹き出しを出す地点（曲の真ん中で鳴っていた所）
-    var middle: GeoPoint? { route.coordinate(atSongMs: durationMs / 2) }
+@MainActor @Observable
+private final class RouteScrubState {
+    var position: Double = 0
+}
+
+/// シーク中は移動するピンだけが時間を読み、ほかの吹き出しやルートを更新しない。
+private struct RouteScrubAnnotation: MapContent {
+    let scrub: RouteScrubState
+    let route: PlayRoute
+    let color: Color
+
+    @MapContentBuilder var body: some MapContent {
+        let position = Int(scrub.position)
+        if let point = route.coordinate(atSongMs: position) {
+            Annotation(TimeText.songPosition(position), coordinate: point.clCoordinate, anchor: .bottom) {
+                ScrubPin(color: color)
+            }
+        }
+    }
+}
+
+@MainActor @Observable
+private final class RouteAnnotationState {
+    struct Value: Equatable {
+        let balloons: [BalloonCluster]
+        let dots: [DotCluster]
+    }
+
+    var value = Value(balloons: [], dots: [])
+}
+
+/// カメラ移動で目印が変わるとき、同じルートの線や地図の操作UIまで作り直さない。
+private struct RouteAnnotations: MapContent {
+    let state: RouteAnnotationState
+    let overlaysByID: [UUID: PlayOverlay]
+    let selectedID: UUID?
+
+    @MapContentBuilder var body: some MapContent {
+        ForEach(state.value.dots) { dot in
+            let isSelected = dot.id == selectedID
+            Annotation("", coordinate: dot.coordinate.clCoordinate, anchor: .center) {
+                StartDot(color: dot.color, isSelected: isSelected)
+                    .opacity(selectedID != nil && !isSelected ? 0.4 : 1)
+                    .allowsHitTesting(false)
+            }
+            .annotationTitles(.hidden)
+        }
+        ForEach(state.value.balloons) { cluster in
+            if let overlay = overlaysByID[cluster.id] {
+                let isSelected = overlay.id == selectedID
+                Annotation(overlay.title, coordinate: cluster.coordinate.clCoordinate, anchor: .bottom) {
+                    // Mapの選択に任せると、地図の操作中に選択が外れる。タップは画面座標から判定する。
+                    ArtworkBalloon(url: overlay.artworkURL, color: overlay.color, isSelected: isSelected,
+                                   count: cluster.memberIDs.count)
+                        .opacity(selectedID != nil && !isSelected ? 0.4 : 1)
+                        .allowsHitTesting(false)
+                        .accessibilityLabel(cluster.memberIDs.count > 1
+                                            ? "\(overlay.title) ほか\(cluster.memberIDs.count - 1)曲"
+                                            : "\(overlay.title) — \(overlay.artist)")
+                }
+                .annotationTitles(.hidden)
+            }
+        }
+    }
 }
 
 private extension View {
@@ -1358,36 +1766,32 @@ struct Artwork: View {
     var placeholderTint: Color = .secondary
     /// 小さい表示は4pt、大きい表示は8pt
     var cornerRadius: CGFloat = ArtworkStyle.cornerRadius
+    let releasesWhenHidden: Bool
     @Environment(\.displayScale) private var displayScale
-    private var pixels: Int { ArtworkCache.bucket(forPoints: size, scale: displayScale) }
-    @State private var image: UIImage?
-    /// image がどの URL の画像か
-    @State private var imageURL: URL?
-    /// 読めなかった URL（その間はスケルトンではなく音符の印）
-    @State private var failedURL: URL?
 
-    init(url: URL?, size: CGFloat, placeholderTint: Color = .secondary, cornerRadius: CGFloat = ArtworkStyle.cornerRadius) {
+    init(url: URL?, size: CGFloat, placeholderTint: Color = .secondary, cornerRadius: CGFloat = ArtworkStyle.cornerRadius,
+         releasesWhenHidden: Bool = false) {
         self.url = url
         self.size = size
         self.placeholderTint = placeholderTint
         self.cornerRadius = cornerRadius
-    }
-
-    /// 出す画像。曲が変わって URL が変わったら、前の曲の画像は出さない（読み終わるまでは、覚えている画像か空の枠）
-    private var shownImage: UIImage? {
-        if let url, let hit = ArtworkCache.shared.cached(url, pixels: pixels) { return hit }
-        if imageURL == url { return image }
-        return nil
+        self.releasesWhenHidden = releasesWhenHidden
     }
 
     var body: some View {
-        ZStack {
-            if let image = shownImage {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .transition(.opacity)
-            } else if let url, failedURL != url {
+        ArtworkLoadingView(url: url, pixels: ArtworkCache.bucket(forPoints: size, scale: displayScale),
+                           animation: .easeOut(duration: 0.2)) { phase in
+            if case let .success(image) = phase {
+                if releasesWhenHidden {
+                    Color.clear
+                        .overlay { image.allowsHitTesting(false) }
+                        .contentShape(Rectangle())
+                        .transition(.opacity)
+                } else if let swiftUIImage = image.swiftUIImage {
+                    // プレイヤーのガラス効果など、SwiftUI の画像として加工する場所。
+                    swiftUIImage.resizable().scaledToFill().transition(.opacity)
+                }
+            } else if case .empty = phase, url != nil {
                 // 読んでいる間はスケルトン（読めなかったときと、ジャケットのない曲は音符の印）
                 ArtworkSkeleton(base: placeholderTint.opacity(0.18))
                     .transition(.opacity)
@@ -1398,22 +1802,6 @@ struct Artwork: View {
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
-        .task(id: "\(url?.absoluteString ?? "")|\(pixels)") {
-            let pixels = pixels
-            guard let url else { image = nil; imageURL = nil; return }
-            if let hit = ArtworkCache.shared.cached(url, pixels: pixels) {
-                image = hit
-                imageURL = url
-                return
-            }
-            let loaded = await ArtworkCache.shared.image(url, pixels: pixels)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.2)) {
-                image = loaded
-                imageURL = url
-                failedURL = loaded == nil ? url : nil
-            }
-        }
     }
 }
 
@@ -1487,83 +1875,39 @@ private struct SheetFollowingBar<Content: View>: View {
 }
 
 private final class CameraBox {
+    weak var mapView: MKMapView?
+    var annotationCandidates = MapAnnotationIndex.SelectionCache()
+    #if DEBUG
+    var lastAnnotationProfile: String?
+    #endif
     var distance: Double = 1000
     /// 今の地図のカメラ（記録閲覧モードを終えたときに、始める前の見え方に戻すのに使う）
     var mapCamera: MapCamera?
     /// アプリがカメラを動かしている間の終わりの時刻（その間は吹き出しのまとめ直しを毎フレームしない）
     var programmaticMoveUntil: CFTimeInterval = 0
-    /// 最後に吹き出しをまとめ直した時刻
-    var lastReclusterAt: CFTimeInterval = 0
-}
+    /// 最後に線と吹き出しの範囲を確認した時刻
+    var lastCameraUpdateAt: CFTimeInterval = 0
+    var lastPinchAt: CFTimeInterval = -.infinity
 
-/// デコードしたルートと、地図に描く線の置き場。同じ曲で道沿い補正の時刻が変わっていなければ、前に作ったものを使う。
-/// 「今日」と「すべて」の切り替えで、全部の曲のルートをその場でデコード・変換すると、切り替えた瞬間に重くなるので、
-/// 地図を開いたとき・記録が増えたときに、まだのものを画面の動きと別の所でまとめて作っておく（`warm`）
-@MainActor
-private final class RouteCache {
-    struct Entry {
-        let version: Date?
-        let route: PlayRoute?
-        /// 地図に描く線（座標の変換済み）
-        let lines: [[CLLocationCoordinate2D]]
-        let hasMovement: Bool
-        /// 線の点を省くときの誤差（メートル）。地図を近づけても分からない程度
-        static let simplifyMeters: Double = 1.5
-
-        init(version: Date?, route: PlayRoute?) {
-            self.version = version
-            self.route = route
-            // 見た目が変わらない程度に点を減らして描く（地図の描き直しを軽くする）
-            lines = route?.polylines.map { LineSimplifier.simplify($0, toleranceMeters: Self.simplifyMeters).map(\.clCoordinate) } ?? []
-            hasMovement = (route?.distanceMeters ?? 0) >= 1
-        }
-    }
-
-    private var entries: [UUID: Entry] = [:]
-
-    func entry(for record: TrackPlayRecord) -> Entry {
-        if let entry = entries[record.playID], entry.version == record.roadMatchedAt { return entry }
-        let entry = Entry(version: record.roadMatchedAt, route: record.route)
-        entries[record.playID] = entry
-        return entry
-    }
-
-    func route(for record: TrackPlayRecord) -> PlayRoute? { entry(for: record).route }
-
-    /// まだ作っていない（道沿い補正で変わった）曲のルートを、まとめて画面の動きと別の所で作っておく
-    func warm(_ records: [TrackPlayRecord]) async {
-        let missing = records.filter { entries[$0.playID]?.version != $0.roadMatchedAt || entries[$0.playID] == nil }
-            .map { (id: $0.playID, version: $0.roadMatchedAt, data: $0.routeData) }
-        guard !missing.isEmpty else { return }
-        let built = await Task.detached(priority: .utility) {
-            missing.map { item in
-                let route = item.data.flatMap { try? JSONDecoder().decode(PlayRoute.self, from: $0) }
-                return (item.id, Entry(version: item.version, route: route))
-            }
-        }.value
-        for (id, entry) in built where entries[id]?.version != entry.version || entries[id] == nil {
-            entries[id] = entry
-        }
+    @MainActor func annotationViewport(padding: CGFloat) -> MapAnnotationViewport? {
+        // 傾いた地図では、画面の範囲と平面の地図座標との対応を四隅だけで決めない。
+        guard let map = mapView, map.window != nil, map.camera.pitch == 0 else { return nil }
+        return MapAnnotationViewport(screen: map.bounds, visibleMapWidth: map.visibleMapRect.width, padding: padding,
+                                     coordinateAt: { map.convert($0, toCoordinateFrom: map) },
+                                     pointAt: { map.convert($0, toPointTo: map) })
     }
 }
 
-/// 濃淡を数え直す合図（出したとき・記録が変わったとき）
-private struct HeatmapKey: Equatable {
-    let shown: Bool
+private struct NearbySearchRequest: Equatable, Sendable {
+    let id = UUID()
+    let point: GeoPoint
+    let radius: Double
+}
+
+private struct NearbySearchKey: Equatable {
+    let request: NearbySearchRequest
     let version: Int
-}
-
-/// 「今日」で見る時間帯
-private enum HalfDay: CaseIterable {
-    case allDay, morning, afternoon
-
-    var label: String {
-        switch self {
-        case .allDay: return "終日"
-        case .morning: return "午前"
-        case .afternoon: return "午後"
-        }
-    }
+    let deletions: Int
 }
 
 extension View {

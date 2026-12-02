@@ -95,12 +95,14 @@ public struct RoadMatcher: Sendable {
         var segments: [RouteSegment] = []
         var matched = 0, total = 0
         for segment in route.segments {
+            if Task.isCancelled { break }
             let result = await match(points: segment.points, using: router, context: context)
             segments.append(RouteSegment(songStartMs: segment.songStartMs, songEndMs: segment.songEndMs,
                                          points: result.points))
             matched += result.matched
             total += result.total
         }
+        if Task.isCancelled { return RoadMatchResult(route: route, matchedLegs: 0, totalLegs: 0) }
         return RoadMatchResult(route: PlayRoute(segments: segments, hasApproximateEdges: route.hasApproximateEdges),
                                matchedLegs: matched, totalLegs: total)
     }
@@ -108,6 +110,7 @@ public struct RoadMatcher: Sendable {
     /// 前後の位置も足して道に合わせ、曲の時間の分だけに切り詰める（端の時刻はそのまま）
     func match(points: [TimedCoordinate], using router: some LegRouter, context: [TimedCoordinate]) async
         -> (points: [TimedCoordinate], matched: Int, total: Int) {
+        guard !Task.isCancelled else { return (points, 0, 0) }
         guard let first = points.first?.timestamp, let last = points.last?.timestamp, points.count >= 2 else {
             return await match(points: points, using: router)
         }
@@ -125,8 +128,8 @@ public struct RoadMatcher: Sendable {
         guard let base = coords.first,
               let tip = coords.indices.max(by: { coords[$0].distance(to: base) < coords[$1].distance(to: base) }),
               tip > 0, tip < coords.count - 1, coords[tip].distance(to: base) >= 8 else { return false }
-        let outbound = Array(coords[...tip])
-        return coords[tip...].allSatisfy { Geo.project($0, onto: outbound).distance <= 3 }
+        let outbound = Geo.PreparedPath(Array(coords[...tip]))
+        return coords[tip...].allSatisfy { outbound.project($0).distance <= 3 }
     }
 
     /// 行き止まりへ入って同じ道を戻ってくる短い寄り道を、分かれ目に留める（時刻はそのまま。シークバーの対応は保つ）
@@ -171,7 +174,8 @@ public struct RoadMatcher: Sendable {
 
     func match(points: [TimedCoordinate], using router: some LegRouter) async
         -> (points: [TimedCoordinate], matched: Int, total: Int) {
-        guard points.count >= 2 else { return (points, 0, 0) }
+        guard !Task.isCancelled, points.count >= 2 else { return (points, 0, 0) }
+        let original = points
         // 止まっていた間の GPS の揺れ（飛び出した点・その場での散らばり・数 m の揺れ）を抑える
         let settled = StillnessFilter(motion: motion).apply(points)
         // 歩数がなかった間は、その場にいた（GPS の揺れで動いて見えるだけ）
@@ -181,6 +185,7 @@ public struct RoadMatcher: Sendable {
         let breaks = PlayRoute.unknownStretchIndices(points, gap: config.unknownGap)
         guard !breaks.isEmpty else {
             let result = await matchContinuous(points: points, using: router)
+            guard !Task.isCancelled else { return (original, 0, 0) }
             return (removingSpurs(result.points), result.matched, result.total)
         }
         var output: [TimedCoordinate] = []
@@ -194,6 +199,7 @@ public struct RoadMatcher: Sendable {
         for i in breaks + [points.count - 1] {
             let piece = Array(points[start...i])
             let result = piece.count >= 2 ? await matchContinuous(points: piece, using: router) : (piece, 0, 0)
+            guard !Task.isCancelled else { return (original, 0, 0) }
             append(result.0)
             matched += result.1
             total += result.2
@@ -206,6 +212,7 @@ public struct RoadMatcher: Sendable {
                 } else {
                     append(gap)
                 }
+                guard !Task.isCancelled else { return (original, 0, 0) }
             }
             start = min(i + 1, points.count - 1)
         }
@@ -217,12 +224,13 @@ public struct RoadMatcher: Sendable {
 
     private func matchContinuous(points: [TimedCoordinate], using router: some LegRouter) async
         -> (points: [TimedCoordinate], matched: Int, total: Int) {
-        guard points.count >= 2 else { return (points, 0, 0) }
+        guard !Task.isCancelled, points.count >= 2 else { return (points, 0, 0) }
         let anchors = anchorIndices(points.map(\.coordinate))
         var output: [TimedCoordinate] = []
         var matched = 0, total = 0
 
         for (a, b) in zip(anchors, anchors.dropFirst()) {
+            guard !Task.isCancelled else { return (points, 0, 0) }
             let leg = Array(points[a...b])
             var piece = leg
             if leg[0].coordinate.distance(to: leg[leg.count - 1].coordinate) >= config.minLegLength {
@@ -235,8 +243,9 @@ public struct RoadMatcher: Sendable {
                     }
                 } else {
                     let path = try? await router.route(from: leg[0].coordinate, to: leg[leg.count - 1].coordinate)
-                    if let path, isAcceptable(path, for: leg) {
-                        piece = retime(leg, along: path)
+                    guard !Task.isCancelled else { return (points, 0, 0) }
+                    if let path, let accepted = acceptedPath(path, for: leg) {
+                        piece = retime(leg, along: accepted.path, projectedProgress: accepted.progress)
                         matched += 1
                     } else if leg.count <= config.maxSparseWaypoints + 2,
                               let routed = await sparseRouteThrough(leg, using: router) {
@@ -316,6 +325,7 @@ public struct RoadMatcher: Sendable {
         var output: [TimedCoordinate] = []
         var routedAny = false
         for (a, b) in zip(cuts, cuts.dropFirst()) {
+            guard !Task.isCancelled else { return nil }
             var piece = Array(leg[a...b])
             if let routed = await sparseRoute(piece, using: router) {
                 piece = routed
@@ -333,7 +343,7 @@ public struct RoadMatcher: Sendable {
     /// 候補のうち、その時間に歩ける道のり（`maxWalkingSpeed`）で、ふつうの速さで歩いた距離にいちばん近い道。
     /// 歩いては間に合わない（乗り物）・候補がない・遠回りすぎるときは nil（直線のまま）
     func sparseRoute(_ leg: [TimedCoordinate], using router: some LegRouter) async -> [TimedCoordinate]? {
-        guard let first = leg.first, let last = leg.last else { return nil }
+        guard !Task.isCancelled, let first = leg.first, let last = leg.last else { return nil }
         let straight = first.coordinate.distance(to: last.coordinate)
         let seconds = last.timestamp.timeIntervalSince(first.timestamp)
         guard straight >= config.minLegLength, seconds > 0 else { return nil }
@@ -343,11 +353,14 @@ public struct RoadMatcher: Sendable {
         guard reachable >= straight else { return nil }
         let expected = max(straight, estimate.distance)
         let limit = min(reachable, max(straight * config.maxSparseDetourRatio, straight + 200))
-        let candidates = ((try? await router.routes(from: first.coordinate, to: last.coordinate)) ?? [])
-            .filter { $0.count >= 2 && Geo.length($0) <= limit }
-        guard let best = candidates.min(by: { abs(Geo.length($0) - expected) < abs(Geo.length($1) - expected) })
+        let routes = (try? await router.routes(from: first.coordinate, to: last.coordinate)) ?? []
+        guard !Task.isCancelled else { return nil }
+        let candidates = routes.lazy.filter { $0.count >= 2 }
+            .map { (points: $0, length: Geo.length($0)) }
+            .filter { $0.length <= limit }
+        guard let best = candidates.min(by: { abs($0.length - expected) < abs($1.length - expected) })
         else { return nil }
-        return retime(leg, along: best)
+        return retime(leg, along: Geo.PreparedPath(best.points))
     }
 
     /// その間に動いたはずの道のりと速さの上限。歩数計の記録があれば実際に歩いた距離、なければふつうの速さで見積もる。
@@ -397,25 +410,35 @@ public struct RoadMatcher: Sendable {
 
     // MARK: - 経路の妥当性
 
-    func isAcceptable(_ path: [GeoPoint], for leg: [TimedCoordinate]) -> Bool {
-        guard path.count >= 2 else { return false }
+    private func acceptedPath(_ path: [GeoPoint], for leg: [TimedCoordinate]) -> (path: Geo.PreparedPath, progress: [Double])? {
+        guard path.count >= 2 else { return nil }
         let raw = leg.map(\.coordinate)
         // 間引いた区間はほぼ直線なので、端点間の直線距離と比べて遠回りを見つける
         let straight = raw[0].distance(to: raw[raw.count - 1])
-        let length = Geo.length(path)
-        if length > max(straight * config.maxDetourRatio, straight + config.maxDetourExtra) { return false }
-        // GPSの点がすべて経路の近くにある
-        if raw.contains(where: { Geo.project($0, onto: path).distance > config.maxDeviation }) { return false }
+        let prepared = Geo.PreparedPath(path)
+        if prepared.length > max(straight * config.maxDetourRatio, straight + config.maxDetourExtra) { return nil }
+        // GPS の点が経路の近くにあるとき、同じ射影を時刻の付け直しに使う。
+        var progress: [Double] = []
+        progress.reserveCapacity(raw.count)
+        for point in raw {
+            let projection = prepared.project(point)
+            if projection.distance > config.maxDeviation { return nil }
+            progress.append(projection.along)
+        }
         // 経路がGPSの軌跡から離れていない（別の道・寄り道）
-        return Geo.sample(path, every: 20).allSatisfy { Geo.project($0, onto: raw).distance <= config.maxDeviation }
+        let rawPath = Geo.PreparedPath(raw)
+        guard prepared.sampled(every: 20).allSatisfy({ rawPath.project($0).distance <= config.maxDeviation }) else {
+            return nil
+        }
+        return (prepared, progress)
     }
 
     // MARK: - 時刻の付け直し
 
     /// GPSの点を経路上に射影して元の時刻を保ち、経路の曲がり角などの頂点には前後から補間した時刻を付ける
-    func retime(_ leg: [TimedCoordinate], along path: [GeoPoint]) -> [TimedCoordinate] {
-        let total = Geo.length(path)
-        var progress = leg.map { Geo.project($0.coordinate, onto: path).along }
+    func retime(_ leg: [TimedCoordinate], along path: Geo.PreparedPath, projectedProgress: [Double]? = nil) -> [TimedCoordinate] {
+        let total = path.length
+        var progress = projectedProgress ?? (leg.count == 2 ? [0, total] : leg.map { path.project($0.coordinate).along })
         progress[0] = 0
         progress[progress.count - 1] = total
         // GPSの揺れで後戻りしないよう、単調増加に当てはめる（立ち止まった間は平均の位置に留まる）
@@ -424,12 +447,11 @@ public struct RoadMatcher: Sendable {
         fitted[fitted.count - 1] = total
 
         struct Entry { var along: Double; var time: Date; var point: GeoPoint }
-        var entries = zip(fitted, leg).map { Entry(along: $0, time: $1.timestamp, point: Geo.point(on: path, at: $0)) }
+        var entries = zip(fitted, leg).map { Entry(along: $0, time: $1.timestamp, point: path.point(at: $0)) }
 
-        var acc = 0.0
         var j = 0
-        for k in 1..<max(path.count - 1, 1) {
-            acc += path[k - 1].distance(to: path[k])
+        for k in 1..<max(path.points.count - 1, 1) {
+            let acc = path.distance(atVertex: k)
             while j + 1 < fitted.count && fitted[j + 1] < acc { j += 1 }
             let time: Date
             if j + 1 >= fitted.count {
@@ -444,7 +466,7 @@ public struct RoadMatcher: Sendable {
                     time = t0.addingTimeInterval(t1.timeIntervalSince(t0) * f)
                 }
             }
-            entries.append(Entry(along: acc, time: time, point: path[k]))
+            entries.append(Entry(along: acc, time: time, point: path.points[k]))
         }
 
         entries.sort { ($0.along, $0.time) < ($1.along, $1.time) }
@@ -483,89 +505,61 @@ enum Geo {
     }
 
     /// p を折れ線に射影した点、始点からの道のり、p からの距離
-    static func project(_ p: GeoPoint, onto path: [GeoPoint]) -> (along: Double, point: GeoPoint, distance: Double) {
-        guard let first = path.first else { return (0, p, 0) }
-        guard path.count >= 2 else { return (0, first, first.distance(to: p)) }
-        let plane = Plane(origin: first)
-        let q = plane.xy(p)
-        var best: (along: Double, point: GeoPoint, distance: Double)?
-        var acc = 0.0
-        for (a, b) in zip(path, path.dropFirst()) {
-            let pa = plane.xy(a), pb = plane.xy(b)
-            let dx = pb.x - pa.x, dy = pb.y - pa.y
-            let lengthSquared = dx * dx + dy * dy
-            let f = lengthSquared == 0 ? 0 : min(max(((q.x - pa.x) * dx + (q.y - pa.y) * dy) / lengthSquared, 0), 1)
-            let point = a.interpolated(to: b, fraction: f)
-            let d = point.distance(to: p)
-            let segmentLength = a.distance(to: b)
-            if best == nil || d < best!.distance {
-                best = (acc + segmentLength * f, point, d)
-            }
-            acc += segmentLength
-        }
-        return best!
+    static func project(_ p: GeoPoint, onto path: [GeoPoint]) -> Projection {
+        PreparedPath(path).project(p)
     }
 
     /// 始点から道のり s の位置
     static func point(on path: [GeoPoint], at s: Double) -> GeoPoint {
-        var acc = 0.0
-        for (a, b) in zip(path, path.dropFirst()) {
-            let length = a.distance(to: b)
-            if acc + length >= s {
-                return a.interpolated(to: b, fraction: length > 0 ? (s - acc) / length : 0)
-            }
-            acc += length
-        }
-        return path.last ?? GeoPoint(latitude: 0, longitude: 0)
-    }
-
-    /// 折れ線を step m ごとに区切った点（頂点を含む）
-    static func sample(_ path: [GeoPoint], every step: Double) -> [GeoPoint] {
-        guard let first = path.first else { return [] }
-        var result = [first]
-        for (a, b) in zip(path, path.dropFirst()) {
-            let length = a.distance(to: b)
-            if length > step {
-                for i in 1...Int(length / step) {
-                    result.append(a.interpolated(to: b, fraction: Double(i) * step / length))
-                }
-            }
-            result.append(b)
-        }
-        return result
+        PreparedPath(path).point(at: s)
     }
 
     /// Douglas–Peucker で残す点の添字（先頭と末尾を含む、昇順）
     static func douglasPeucker(_ coords: [GeoPoint], tolerance: Double) -> [Int] {
-        guard coords.count > 2 else { return Array(coords.indices) }
-        let plane = Plane(origin: coords[0])
+        douglasPeucker(coords[...], tolerance: tolerance, checkCancellation: {})
+    }
+
+    static func douglasPeucker(_ coords: ArraySlice<GeoPoint>, tolerance: Double,
+                               checkCancellation: () throws -> Void) rethrows -> [Int] {
+        let count = coords.count
+        guard count > 2 else { return Array(0..<count) }
+        let plane = Plane(origin: coords[coords.startIndex])
         let xy = coords.map(plane.xy)
-        var keep: Set<Int> = [0, coords.count - 1]
-        var stack = [(0, coords.count - 1)]
+        var kept = [0]
+        var stack = [(0, count - 1)]
         while let (i, j) = stack.popLast() {
-            guard j > i + 1 else { continue }
+            try checkCancellation()
+            guard j > i + 1 else {
+                kept.append(j)
+                continue
+            }
             let (ax, ay) = xy[i], (bx, by) = xy[j]
             let dx = bx - ax, dy = by - ay
             let lengthSquared = dx * dx + dy * dy
-            var farthest = -1.0, index = -1
+            var farthest = max(-1, tolerance), index = -1
             for k in (i + 1)..<j {
                 let (px, py) = xy[k]
-                let d: Double
+                let offset: (x: Double, y: Double)
                 if lengthSquared == 0 {
-                    d = hypot(px - ax, py - ay)
+                    offset = (px - ax, py - ay)
                 } else {
                     let f = min(max(((px - ax) * dx + (py - ay) * dy) / lengthSquared, 0), 1)
-                    d = hypot(px - (ax + dx * f), py - (ay + dy * f))
+                    offset = (px - (ax + dx * f), py - (ay + dy * f))
                 }
+                // 成分の絶対値の和は距離の上限。境界の点と最遠点の判定には従来どおり hypot を使う。
+                if abs(offset.x) + abs(offset.y) < farthest { continue }
+                let d = hypot(offset.x, offset.y)
                 if d > farthest { (farthest, index) = (d, k) }
             }
-            if farthest > tolerance {
-                keep.insert(index)
-                stack.append((i, index))
+            if index >= 0, farthest > tolerance {
+                // 先に左側を処理し、確定した区間の終点を元の順番で追加する。
                 stack.append((index, j))
+                stack.append((i, index))
+            } else {
+                kept.append(j)
             }
         }
-        return keep.sorted()
+        return kept
     }
 
     /// 単調増加への最小二乗の当てはめ（pool adjacent violators）

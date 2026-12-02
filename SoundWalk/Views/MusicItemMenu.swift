@@ -14,9 +14,10 @@ extension View {
                 SongMenuItems(songID: item.id,
                               share: MusicShareItem(kind: .song, title: item.title, subtitle: item.subtitle,
                                                     artworkURL: item.artwork?.url(width: 1200, height: 1200),
-                                                    url: MusicLinks.trackURL(item.id), trackID: item.id))
+                                                    url: MusicLinks.trackURL(item.id), trackID: item.id),
+                              continuesWithSimilarSongs: item.continuesWithSimilarSongs == true)
             }
-        case .album:
+        case .album where item.albumTrackID == nil:
             contextMenu {
                 AlbumMenuItems(item: item)
             }
@@ -25,10 +26,10 @@ extension View {
         }
     }
 
-    /// アルバム（アーティストのページの作品の並びなど、カタログの ID が分かっているもの）
-    func albumContextMenu(id: String, name: String, artist: String?, artworkURL: URL?) -> some View {
+    /// アルバム（アーティストのページの作品の並びなど）
+    func albumContextMenu(id: String, name: String, artist: String?, artworkURL: URL?, inLibrary: Bool) -> some View {
         contextMenu {
-            AlbumMenuItems(albumID: id, share: MusicShareItem(kind: .album, title: name, subtitle: artist,
+            AlbumMenuItems(albumID: id, inLibrary: inLibrary, share: MusicShareItem(kind: .album, title: name, subtitle: artist,
                                                               artworkURL: artworkURL, url: MusicLinks.albumURL(albumID: id, trackID: nil)))
         }
     }
@@ -61,10 +62,21 @@ private enum ItemMenuActions {
 private struct SongMenuItems: View {
     let songID: String
     let share: MusicShareItem
+    var continuesWithSimilarSongs = false
+    @Environment(AppModel.self) private var model
 
     var body: some View {
         let actions = ItemMenuActions.tracks
         Section {
+            if continuesWithSimilarSongs {
+                Button("この曲からおすすめを再生", systemImage: "play.fill") {
+                    Task {
+                        do { try await model.playRecommendedSong(id: songID) }
+                        catch { TopBanner.shared.report(error) }
+                    }
+                }
+                .accessibilityIdentifier("music.action.playRecommendations")
+            }
             Button("次に再生", systemImage: "text.line.first.and.arrowtriangle.forward") { actions.perform(.playNext, trackID: songID) }
             Button("あとに再生", systemImage: "text.line.last.and.arrowtriangle.forward") { actions.perform(.playLater, trackID: songID) }
         }
@@ -78,49 +90,48 @@ private struct SongMenuItems: View {
     }
 }
 
-/// アルバムの長押しのリスト。ライブラリのアルバムは、カタログで同じアルバムを探してから操作する
+/// アルバムの長押しのリスト。ライブラリの作品は手元の曲をキューに入れる。
 private struct AlbumMenuItems: View {
-    private let item: MusicShelfItem?
     private let albumID: String
+    private let inLibrary: Bool
     private let share: MusicShareItem
 
     init(item: MusicShelfItem) {
-        self.item = item
         albumID = item.id
+        inLibrary = item.isFromLibrary == true
         share = MusicShareItem(kind: .album, title: item.title, subtitle: item.subtitle,
                                artworkURL: item.artwork?.url(width: 1200, height: 1200),
                                url: MusicLinks.albumURL(albumID: item.id, trackID: nil))
     }
 
-    init(albumID: String, share: MusicShareItem) {
-        item = nil
+    init(albumID: String, inLibrary: Bool, share: MusicShareItem) {
         self.albumID = albumID
+        self.inLibrary = inLibrary
         self.share = share
     }
 
     var body: some View {
         Section {
             Button("次に再生", systemImage: "text.line.first.and.arrowtriangle.forward") {
-                ItemMenuActions.run("アルバムを次に再生します") { try await AppleMusicCatalog.shared.enqueueAlbum(id: catalogID(), next: true) }
+                ItemMenuActions.run("アルバムを次に再生します") {
+                    try await AppleMusicCatalog.shared.enqueueAlbum(id: albumID, inLibrary: inLibrary, next: true)
+                }
             }
             Button("あとに再生", systemImage: "text.line.last.and.arrowtriangle.forward") {
-                ItemMenuActions.run("アルバムをあとで再生します") { try await AppleMusicCatalog.shared.enqueueAlbum(id: catalogID(), next: false) }
+                ItemMenuActions.run("アルバムをあとで再生します") {
+                    try await AppleMusicCatalog.shared.enqueueAlbum(id: albumID, inLibrary: inLibrary, next: false)
+                }
             }
         }
         Section {
-            Button("ライブラリに追加", systemImage: "plus") {
-                ItemMenuActions.run("ライブラリに追加しました") { try await AppleMusicCatalog.shared.addAlbumToLibrary(id: catalogID()) }
+            if MusicLinks.isCatalogID(albumID) {
+                Button("ライブラリに追加", systemImage: "plus") {
+                    ItemMenuActions.run("ライブラリに追加しました") { try await AppleMusicCatalog.shared.addAlbumToLibrary(id: albumID) }
+                }
             }
             if share.url != nil {
                 Button("共有", systemImage: "square.and.arrow.up") { MusicShareView.present(share) }
             }
         }
-    }
-
-    /// カタログのアルバムの ID（ライブラリのアルバムは、カタログで同じものを探す）
-    private func catalogID() async throws -> String {
-        if MusicLinks.isCatalogID(albumID) { return albumID }
-        if let item, let found = await AppleMusicCatalog.shared.catalogItem(for: item) { return found.id }
-        throw AppleMusicError.notInCatalog
     }
 }

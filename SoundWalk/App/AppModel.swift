@@ -25,14 +25,28 @@ final class AppModel {
     private var appleMusic: AppleMusicCatalog { .shared }
 
     private(set) var account: AccountState = .checking
+    private(set) var musicAccessStatus: MusicAuthorization.Status = .notDetermined
     private(set) var authError: String?
+    @ObservationIgnored private var artworkRepair: Task<Void, Never>?
+    @ObservationIgnored private var artworkRepairIsActive = false
+    @ObservationIgnored private var lastArtworkRepair: ContinuousClock.Instant?
+    @ObservationIgnored private var startupRecovery: Task<Void, Never>?
+    @ObservationIgnored private var recordingStart: Task<Void, Never>?
 
     /// 入力し直しているときに、前のエラーの表示を消す
     func clearAuthError() {
         if authError != nil { authError = nil }
     }
     let coordinator: RecordingCoordinator
-    let locationPermission = LocationPermission()
+    @ObservationIgnored private(set) lazy var locationPermission: LocationPermission = {
+        let permission = LocationPermission()
+        permission.onAuthorizationChange = { [weak self] in
+            guard let self else { return }
+            Task { await self.resumeRecordingIfNeeded() }
+            PlaceMemories.shared.refresh()
+        }
+        return permission
+    }()
     private(set) var isRoadMatchingEnabled = RoadMatchingSettings.isEnabled
     /// 常時記録をオンにしているか（設定でオフにできる）
     private(set) var isAutoRecordingEnabled = AutoRecordingSettings.isEnabled
@@ -60,24 +74,29 @@ final class AppModel {
                                            locationRecorder: LocationRecorder())
         HomePresence.shared.refreshMonitoring()
         // 前回の強制終了などで取り残された再生を片付ける
-        queue.recoverLeftovers()
-        Self.removeSpotifyLeftovers()
-        // iOSに位置の変化で再起動されたときは画面が出ないので、ここで記録を再開する
-        Task {
-            await refreshAccount()
-            await resumeRecordingIfNeeded()
+        startupRecovery = Task(priority: .utility) { [coordinator] in
+            let locationsRestored = await coordinator.restorePendingLocations()
+            await queue.recoverLeftovers(locationsRestored: locationsRestored).value
         }
+        Task.detached(priority: .utility) { Self.removeSpotifyLeftovers() }
+        // iOSに位置の変化で再起動されたときは画面が出ないので、ここで記録を再開する
+        Task { await resumeRecordingIfNeeded() }
+        Task { await refreshAccount() }
     }
 
     /// 以前の版で Spotify に使っていた、端末に残ったログイン情報（Keychain）と設定を消す
-    private static func removeSpotifyLeftovers() {
+    private nonisolated static func removeSpotifyLeftovers() {
+        let defaults = UserDefaults.standard
+        let migrated = "removedLegacySpotifyCredentials"
+        guard !defaults.bool(forKey: migrated) else { return }
         let tokens: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                      kSecAttrService as String: "SoundWalk.Spotify"]
-        SecItemDelete(tokens as CFDictionary)
+        let result = SecItemDelete(tokens as CFDictionary)
         for key in ["spotifyClientID", "musicService", "recentlyPlayedCursor", "recentlyPlayedFloor",
                     "estimatedDuplicatesRemoved_v2"] {
-            UserDefaults.standard.removeObject(forKey: key)
+            defaults.removeObject(forKey: key)
         }
+        if result == errSecSuccess || result == errSecItemNotFound { defaults.set(true, forKey: migrated) }
     }
 
     // MARK: - 常時記録
@@ -90,6 +109,10 @@ final class AppModel {
             return
         }
         #endif
+        if let startupRecovery {
+            await startupRecovery.value
+            self.startupRecovery = nil
+        }
         guard isAutoRecordingEnabled, AutoRecordingSettings.onboardingCompleted else {
             recordingBlocker = nil
             return
@@ -99,7 +122,21 @@ final class AppModel {
             recordingBlocker = nil
             return
         }
-        recordingBlocker = await startRecording()
+        // 復帰と許可変更が同時でも、一時的な正確な位置情報の確認は同じ処理を待つ。
+        if let recordingStart {
+            await recordingStart.value
+            return
+        }
+        let start = Task { [weak self] in
+            guard let self else { return }
+            defer { self.recordingStart = nil }
+            let blocker = await self.startRecording()
+            if self.isAutoRecordingEnabled, AutoRecordingSettings.onboardingCompleted {
+                self.recordingBlocker = blocker
+            }
+        }
+        recordingStart = start
+        await start.value
     }
 
     func setAutoRecording(_ enabled: Bool) async {
@@ -120,25 +157,32 @@ final class AppModel {
         await resumeRecordingIfNeeded()
     }
 
-    func refreshAccount() async {
+    func refreshAccount(onlyIfAuthorizationChanged: Bool = false) async {
+        let status = MusicAuthorization.currentStatus
+        let authorizationChanged = status != musicAccessStatus
+        if onlyIfAuthorizationChanged, !authorizationChanged, account != .checking { return }
+        if authorizationChanged { musicAccessStatus = status }
         #if DEBUG
         if DemoSettings.isPlaybackEnabled {
-            account = .ready
-            coordinator.restartPlayback()
+            if account != .ready {
+                account = .ready
+                coordinator.restartPlayback()
+            }
             return
         }
         #endif
-        // ミュージックへのアクセスが許可されていれば使える
-        if MusicAuthorization.currentStatus == .authorized {
-            account = .ready
-            await appleMusic.refreshSubscription()
-            // ミュージックのタブを開いたとき、読み込み中を出さずにすぐ出せるよう、裏で先に読んでおく
-            MusicPageCache.shared.warmUp()
-            Task { await repairAppleMusicArtwork() }
-            coordinator.restartPlayback()
-        } else {
-            account = .needsMusicAccess
+        guard status == .authorized else {
+            artworkRepair?.cancel()
+            if account != .needsMusicAccess { account = .needsMusicAccess }
+            return
         }
+        if account != .ready || authorizationChanged {
+            account = .ready
+            coordinator.restartPlayback()
+        }
+        scheduleArtworkRepair()
+        await appleMusic.refreshSubscription()
+        MusicPageCache.shared.warmUp()
     }
 
     /// ミュージックへのアクセスの許可を求める
@@ -150,29 +194,70 @@ final class AppModel {
         await refreshAccount()
     }
 
-    /// アプリの中で再生した曲の記録のうち、ジャケットが musicKit:// の URL（MusicKit の部品でしか描けない）で
-    /// 残ってしまったものを、カタログの画像の URL に直す（直す前のビルドで記録した曲。直す曲がなければ何もしない）
-    private func repairAppleMusicArtwork() async {
-        guard let records = try? context.fetch(FetchDescriptor<TrackPlayRecord>()) else { return }
-        let broken = records.filter { record in
-            guard let url = record.artworkURL else { return false }
-            return url.scheme != "https" && url.scheme != "http" && !url.isFileURL
-        }
-        guard !broken.isEmpty else { return }
-        var fixed: [String: URL] = [:]
-        for record in broken {
-            if fixed[record.trackID] == nil, record.trackID.allSatisfy(\.isNumber),
-               let url = try? await appleMusic.song(id: record.trackID).artwork?.url(width: 600, height: 600),
-               url.scheme == "https" {
-                fixed[record.trackID] = url
-            }
-            if let url = fixed[record.trackID] { record.artworkURL = url }
-        }
-        try? context.save()
+    func setArtworkRepairActive(_ active: Bool) {
+        artworkRepairIsActive = active
+        if active { scheduleArtworkRepair() }
+        else { artworkRepair?.cancel() }
     }
 
-    /// ミュージックへのアクセスの状態（設定の画面に出す）
-    var musicAccessStatus: MusicAuthorization.Status { MusicAuthorization.currentStatus }
+    func repairRestoredArtwork() {
+        lastArtworkRepair = nil
+        artworkRepair?.cancel()
+        scheduleArtworkRepair()
+    }
+
+    private func scheduleArtworkRepair() {
+        #if DEBUG
+        guard !DemoSettings.isPlaybackEnabled else { return }
+        #endif
+        guard artworkRepairIsActive, musicAccessStatus == .authorized, artworkRepair == nil,
+              lastArtworkRepair.map({ $0.duration(to: .now) >= .seconds(60) }) != false else { return }
+        artworkRepair = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            defer {
+                self.artworkRepair = nil
+                if Task.isCancelled { self.scheduleArtworkRepair() }
+                else { self.lastArtworkRepair = .now }
+            }
+            // 位置でバックグラウンド起動したときは実行せず、前面でも最初の表示を優先する。
+            do { try await Task.sleep(for: .seconds(1)) }
+            catch { return }
+            await self.repairAppleMusicArtwork()
+        }
+    }
+
+    private func repairAppleMusicArtwork() async {
+        let container = context.container
+        let scan = Task.detached(priority: .utility) { try LegacyArtworkRepair.load(in: container) }
+        let work = await withTaskCancellationHandler { try? await scan.value } onCancel: { scan.cancel() }
+        guard !Task.isCancelled, let work, !work.tracks.isEmpty else { return }
+
+        var remaining = work.tracks
+        var changed = false
+        for (trackID, ids) in work.tracks {
+            guard !Task.isCancelled else { break }
+            let check = Task.detached(priority: .utility) {
+                try LegacyArtworkRepair.playsNeedingRepair(trackID: trackID, playIDs: ids, in: container)
+            }
+            let playIDs = await withTaskCancellationHandler { try? await check.value } onCancel: { check.cancel() }
+            guard let playIDs, !Task.isCancelled else { continue }
+            if playIDs.isEmpty {
+                remaining[trackID] = nil
+                continue
+            }
+            guard let url = await appleMusic.legacyTrackArtwork(id: trackID), !Task.isCancelled else { continue }
+            let writer = Task.detached(priority: .utility) {
+                LegacyArtworkRepair.replaceArtwork(url, trackID: trackID, playIDs: playIDs, in: container)
+            }
+            let result = await withTaskCancellationHandler { await writer.value } onCancel: { writer.cancel() }
+            changed = changed || result.changed
+            if result.finished { remaining[trackID] = nil }
+        }
+        if changed { RecordChanges.shared.changed(widgetPlayIDs: []) }
+        await Task.detached(priority: .utility) {
+            LegacyArtworkRepair.saveRemaining(remaining, for: work, in: container)
+        }.value
+    }
 
     enum StartBlocker: Equatable {
         case permissionPending
@@ -195,10 +280,13 @@ final class AppModel {
             return .locationRestricted
         case .reducedAccuracy:
             // この記録の間だけ正確な位置情報を使えるよう確認を出す（前面にいるときだけ出せる）
+            guard UIApplication.shared.applicationState == .active else { return .reducedAccuracy }
             guard await permission.requestTemporaryFullAccuracy() else { return .reducedAccuracy }
         case .ready:
             break
         }
+        // 権限の確認中にも記録の設定は変わり得る。
+        guard isAutoRecordingEnabled, AutoRecordingSettings.onboardingCompleted else { return nil }
         coordinator.start(crossfade: AutoRecordingSettings.crossfade)
         return nil
     }
@@ -208,6 +296,7 @@ final class AppModel {
     /// 次に開いたときにまた自動で始まる
     func applicationWillTerminate() {
         coordinator.stop()
+        _ = coordinator.flushInputsSynchronously()
     }
 
     // MARK: - 開発用
@@ -227,14 +316,20 @@ final class AppModel {
     }
 
     /// 今いるあたりにデモの記録を作る
-    func makeDemoRecords() {
+    func makeDemoRecords() async {
+        let center = await coordinator.latestTrailCoordinate() ?? CLLocationCoordinate2D(latitude: 35.6812, longitude: 139.7671)
         DemoPlayer.shared.load(from: context)
-        let center = coordinator.trail.last?.last ?? CLLocationCoordinate2D(latitude: 35.6812, longitude: 139.7671)
         DemoRecords.make(context: context, processingQueue: processingQueue, near: center)
     }
 
     func removeDemoRecords() {
-        DemoRecords.removeAll(context: context)
+        let removal = ModelContext(context.container)
+        removal.autosaveEnabled = false
+        do { try DemoRecords.removeAll(context: removal) }
+        catch {
+            TopBanner.shared.report(error)
+            return
+        }
         RecordChanges.shared.changed(deleted: true)
     }
     #endif
@@ -249,93 +344,103 @@ final class AppModel {
         return AppleMusicCatalog.isAuthorized
     }
 
+    var hasCompletePlaybackQueue: Bool {
+        #if DEBUG
+        if DemoSettings.isPlaybackEnabled { return true }
+        #endif
+        return AppleMusicPlayback.shared.queue.isComplete
+    }
+
     /// 「次に再生」の曲を読めるか
     var canReadQueue: Bool {
         #if DEBUG
         if DemoSettings.isPlaybackEnabled { return true }
         #endif
-        return AppleMusicCatalog.isAuthorized
+        return AppleMusicCatalog.isAuthorized && AppleMusicPlayback.shared.queue.isReadable
     }
 
-    /// 再生・一時停止を押した直後の見た目（プレイヤーの状態が追いつくまで、押した方を先に出す）
-    private(set) var playingOverride: Bool?
     @ObservationIgnored private var commandChain: Task<Void, Never>?
-    @ObservationIgnored private var overrideReset: Task<Void, Never>?
-    /// 操作のあとに再生状態を取り直す（続けて操作したときは、最後の操作のあとに1回だけ）
-    @ObservationIgnored private var playbackRefresh: Task<Void, Never>?
 
-    /// 画面に出す「再生中か」（押した直後は押した方）
-    var isPlayingShown: Bool { playingOverride ?? coordinator.nowPlaying?.isPlaying ?? false }
+    private var transportFeedback: PlaybackTransportFeedback {
+        #if DEBUG
+        if isDemoPlayback { return DemoPlayer.shared.transportFeedback }
+        #endif
+        return AppleMusicPlayback.shared.transportFeedback
+    }
+
+    /// 最後に押した状態を先に表示し、確認後はプレイヤー自身の状態を使う。
+    func shownPlaying(trackID: String, fallback: Bool) -> Bool {
+        let feedback = transportFeedback
+        if let optimistic = feedback.optimistic { return optimistic }
+        #if DEBUG
+        if isDemoPlayback { return feedback.observed ?? fallback }
+        #endif
+        guard !PhotoVideoPreview.isActive, AppleMusicPlayback.shared.queue.recoverable == nil,
+              AppleMusicPlayback.shared.queue.currentSongID == trackID else { return fallback }
+        return feedback.observed ?? fallback
+    }
 
     /// ボタンからの再生の操作。押した順に1つずつ送り、前の操作が済むまでボタンを止めない（続けて押しても取りこぼさない）。
     /// 再生・一時停止は、押したらすぐ見た目を変える。失敗したら上からの知らせで伝える
     func queuePlayerCommand(_ command: PlayerCommand) {
+        let feedback = transportFeedback
+        let request: PlaybackTransportFeedback.Request?
         switch command {
-        case .play: setPlayingOverride(true)
-        case .pause: setPlayingOverride(false)
-        default: break
+        case .play: request = feedback.begin(playing: true)
+        case .pause: request = feedback.begin(playing: false)
+        default: request = nil
         }
         let previous = commandChain
         commandChain = Task {
             await previous?.value
             do {
                 try await sendPlayerCommand(command)
+                if let request { feedback.complete(request, succeeded: true) }
             } catch {
-                playingOverride = nil
+                if let request { feedback.complete(request, succeeded: false) }
                 TopBanner.shared.report(error)
             }
-        }
-    }
-
-    /// 押した直後の見た目は、プレイヤーの状態が追いついたら（追いつかなければ2秒で）やめる
-    private func setPlayingOverride(_ playing: Bool) {
-        playingOverride = playing
-        overrideReset?.cancel()
-        overrideReset = Task {
-            for _ in 0..<20 {
-                try? await Task.sleep(for: .milliseconds(100))
-                if Task.isCancelled { return }
-                if coordinator.nowPlaying?.isPlaying == playing { break }
-            }
-            if !Task.isCancelled { playingOverride = nil }
         }
     }
 
     /// 再生の操作。終わったら少しして再生状態を取り直して画面に反映する（取り直すのは待たずに次の操作へ進む。
     /// シークバーを続けて動かしたときなどに、操作が待たされないように）。
     /// スキップした曲は「最後まで聴いた」にならないので記録されない
-    func sendPlayerCommand(_ command: PlayerCommand) async throws {
+    private func sendPlayerCommand(_ command: PlayerCommand) async throws {
         #if DEBUG
         if DemoSettings.isPlaybackEnabled {
             DemoPlayer.shared.handle(command)
-            coordinator.restartPlayback()
+            coordinator.refreshPlayback()
             return
         }
         #endif
         try await appleMusic.send(command)
-        playbackRefresh?.cancel()
-        playbackRefresh = Task {
-            try? await Task.sleep(for: .milliseconds(250))
-            if !Task.isCancelled { coordinator.restartPlayback() }
-        }
+        coordinator.refreshPlayback(after: .milliseconds(250))
     }
 
     /// 曲の入っているアルバム（シングル）のページの中身。一度読んだアルバムは覚えておく
-    func album(forTrack trackID: String) async throws -> MusicAlbum {
+    func album(forTrack trackID: String, inLibrary: Bool = false) async throws -> MusicAlbum {
         #if DEBUG
+        if let album = MusicWorkspaceDemo.album(forTrack: trackID, inLibrary: inLibrary) {
+            try await MusicWorkspaceDemo.waitForAlbumResponse()
+            return album
+        }
         if DemoSettings.isPlaybackEnabled { throw AppleMusicError.unsupported }
         #endif
-        guard MusicLinks.isCatalogID(trackID) else { throw AppleMusicError.unsupported }
-        return try await appleMusic.album(forTrack: trackID)
+        return try await appleMusic.album(forTrack: trackID, inLibrary: inLibrary)
     }
 
     /// アルバムの中身（ID から。アーティストのページから開くとき）
-    func album(id albumID: String) async throws -> MusicAlbum {
+    func album(id albumID: String, inLibrary: Bool = false) async throws -> MusicAlbum {
         #if DEBUG
+        if let album = MusicRecommendationsDemo.album(id: albumID) { return album }
+        if let album = MusicWorkspaceDemo.album(id: albumID, inLibrary: inLibrary) {
+            try await MusicWorkspaceDemo.waitForAlbumResponse()
+            return album
+        }
         if DemoSettings.isPlaybackEnabled { throw AppleMusicError.unsupported }
         #endif
-        guard MusicLinks.isCatalogID(albumID) else { throw AppleMusicError.unsupported }
-        return try await appleMusic.album(id: albumID)
+        return try await appleMusic.album(id: albumID, inLibrary: inLibrary)
     }
 
     /// 曲のアーティスト（名前と ID。共演なら複数）
@@ -350,6 +455,7 @@ final class AppModel {
     /// アーティストのページの中身。写真・人気の曲・作品は、それぞれ読めたものだけ出す
     func artistPage(id: String) async throws -> ArtistPageContent {
         #if DEBUG
+        if let page = MusicWorkspaceDemo.artistPage(id: id) { return page }
         if DemoSettings.artistAppearance?.id == id {
             guard let artwork = await ArtistMotionArtworkClient.shared.artwork(id: id, storefront: "jp") else {
                 throw AppleMusicError.unsupported
@@ -359,7 +465,6 @@ final class AppModel {
         }
         if DemoSettings.isPlaybackEnabled { throw AppleMusicError.unsupported }
         #endif
-        guard MusicLinks.isCatalogID(id) else { throw AppleMusicError.unsupported }
         return try await appleMusic.artistPage(id: id)
     }
 
@@ -370,72 +475,124 @@ final class AppModel {
     }
 
     func artistHeroArtwork(id: String) async -> ArtistMotionArtworkClient.Artwork? {
+        #if DEBUG
+        if let fixture = await MusicWorkspaceDemo.artistHeroArtwork(id: id) { return fixture }
+        #endif
         guard MusicLinks.isCatalogID(id) else { return nil }
         return await appleMusic.artistHeroArtwork(id: id)
     }
 
     /// 曲を並べて、そのうちの1曲から再生する（アーティストの人気の曲）
     /// - Parameter shuffle: nil ならシャッフルはそのまま。true・false なら切り替えてから再生する
-    func play(tracks: [TrackInfo], from index: Int, shuffle: Bool? = nil) async throws {
-        try await appleMusic.play(trackIDs: tracks.map(\.id), from: index, shuffle: shuffle)
-        try? await Task.sleep(for: .milliseconds(350))
-        coordinator.restartPlayback()
+    func play(tracks: [TrackInfo], from index: Int, shuffle: Bool? = nil, inLibrary: Bool = false) async throws {
+        try await appleMusic.play(trackIDs: tracks.map(\.id), from: index, shuffle: shuffle, inLibrary: inLibrary)
+        playbackStartedInApp()
     }
 
     /// アルバムの曲を再生する（その曲からアルバムの順に流れる）。聴いていた曲は最後まで聴いていないので記録されない
     /// - Parameter shuffle: nil ならシャッフルはそのまま。true・false なら切り替えてから再生する
     ///   （ミュージックアプリと同じく、「再生」は順に、シャッフルのボタンはばらばらに流す）
     func play(album: MusicAlbum, fromTrack trackID: String, shuffle: Bool? = nil) async throws {
+        #if DEBUG
+        if MusicWorkspaceDemo.isEnabled {
+            try await appleMusic.playbackRequests.run { [self] _ in
+                DemoPlayer.shared.playAlbum(album, fromTrack: trackID, shuffle: shuffle == true)
+                coordinator.refreshPlayback()
+            }
+            return
+        }
+        #endif
         try await appleMusic.play(album: album, fromTrack: trackID, shuffle: shuffle)
-        try? await Task.sleep(for: .milliseconds(350))
-        coordinator.restartPlayback()
+        playbackStartedInApp()
     }
 
     // MARK: - ミュージックのタブ（Apple Music。どれもアプリの中のプレイヤーで鳴らす）
 
     /// 曲を1曲再生する（検索の結果から）
-    func playAppleMusicSong(id: String) async throws {
-        try await appleMusic.playSong(id: id)
-        await playbackStartedInApp()
+    func playAppleMusicSong(id: String, inLibrary: Bool = false) async throws {
+        try await appleMusic.playSong(id: id, inLibrary: inLibrary)
+        playbackStartedInApp()
+    }
+
+    /// 推薦棚の曲は、曲をすぐ再生してから、その曲に近い続きを非同期で準備する。
+    func playRecommendedSong(id: String) async throws {
+        let ticket = AutoPlay.shared.prepareRecommendation()
+        do {
+            #if DEBUG
+            if MusicWorkspaceDemo.isEnabled {
+                let requests = appleMusic.playbackRequests
+                try await requests.run { request in
+                    await MusicRecommendationsDemo.waitForDelayedSelection(id: id)
+                    try requests.check(request)
+                    DemoPlayer.shared.startRecommendation(id: id)
+                    AutoPlay.shared.startRecommendation(ticket: ticket, songID: id, session: DemoPlayer.shared.queueContext.session)
+                }
+                coordinator.refreshPlayback()
+                return
+            }
+            #endif
+            let session = try await appleMusic.playRecommendation(id: id)
+            AutoPlay.shared.startRecommendation(ticket: ticket, songID: id, session: session)
+            playbackStartedInApp()
+        } catch {
+            AutoPlay.shared.cancelRecommendation(ticket: ticket)
+            throw error
+        }
     }
 
     /// プレイリストをその曲から再生する
-    func playPlaylist(id: String, from index: Int, shuffle: Bool) async throws {
-        try await appleMusic.playPlaylist(id: id, from: index, shuffle: shuffle)
-        await playbackStartedInApp()
+    func playPlaylist(_ page: MusicPlaylistPage, from index: Int, shuffle: Bool) async throws {
+        try await appleMusic.playPlaylist(page, from: index, shuffle: shuffle)
+        playbackStartedInApp()
     }
 
     /// ステーションを再生する
     func playStation(id: String) async throws {
         try await appleMusic.playStation(id: id)
-        await playbackStartedInApp()
+        playbackStartedInApp()
     }
 
-    private func playbackStartedInApp() async {
-        try? await Task.sleep(for: .milliseconds(350))
-        coordinator.restartPlayback()
+    private func playbackStartedInApp() {
+        coordinator.refreshPlayback(after: .milliseconds(350))
     }
 
     /// 「次に再生」の index 番目の曲を再生する（ミュージックアプリと同じく、間の曲は飛ばす。聴いている途中の曲と
     /// 飛ばした曲は最後まで聴いていないので記録されない）
-    func playQueueItem(at index: Int) async throws {
+    func playQueueItem(_ row: PlaybackQueueRow, at index: Int) async throws {
         #if DEBUG
         if DemoSettings.isPlaybackEnabled {
             for _ in 0...index { DemoPlayer.shared.handle(.next) }
-            coordinator.restartPlayback()
+            coordinator.refreshPlayback()
             return
         }
         #endif
-        try await appleMusic.playQueueItem(at: index)
-        try? await Task.sleep(for: .milliseconds(250))
-        coordinator.restartPlayback()
+        guard let trackID = row.trackID else { throw AppleMusicError.unsupported }
+        try await appleMusic.playQueueItem(entryID: row.id, trackID: trackID)
+        coordinator.refreshPlayback(after: .milliseconds(250))
     }
 
-    func queue() async throws -> [TrackInfo] {
+    func queueRows() -> PlaybackQueueRows {
         #if DEBUG
-        if DemoSettings.isPlaybackEnabled { return DemoPlayer.shared.upNext }
+        if DemoSettings.isPlaybackEnabled {
+            let player = DemoPlayer.shared
+            return PlaybackQueueRows(demoTracks: player.upNext, revision: player.queueRevision)
+        }
         #endif
-        return await appleMusic.upNext()
+        return appleMusic.queueRows()
+    }
+
+    func upcomingArtwork(limit: Int) async -> [URL] {
+        #if DEBUG
+        if DemoSettings.isPlaybackEnabled { return queueNow(limit: limit).compactMap(\.artworkURL) }
+        #endif
+        return await appleMusic.upcomingArtwork(limit: limit)
+    }
+
+    func queueArtwork(for track: TrackInfo) async -> URL? {
+        #if DEBUG
+        if DemoSettings.isPlaybackEnabled { return nil }
+        #endif
+        return await appleMusic.queueArtwork(for: track)
     }
 
     /// 今鳴っている曲（プレイヤーから直に。記録の側の nowPlaying が追いつく前に使う）。疑似再生のときは nil
@@ -443,19 +600,19 @@ final class AppModel {
         #if DEBUG
         if DemoSettings.isPlaybackEnabled { return nil }
         #endif
-        return MusicAuthorization.currentStatus == .authorized ? appleMusic.currentTrackPreview() : nil
+        return musicAccessStatus == .authorized ? appleMusic.cachedTrackPreview() : nil
     }
 
     /// 「次に再生」の、問い合わせずにすぐ出せる分（ジャケットは覚えている分だけ）
-    func queueNow() -> [TrackInfo] {
+    func queueNow(limit: Int) -> [TrackInfo] {
         #if DEBUG
-        if DemoSettings.isPlaybackEnabled { return DemoPlayer.shared.upNext }
+        if DemoSettings.isPlaybackEnabled { return Array(DemoPlayer.shared.upNext.prefix(limit)) }
         #endif
-        return appleMusic.upNextNow()
+        return appleMusic.upNextNow(limit: limit)
     }
 
     /// 今鳴らしている機器の名前
-    func playbackDeviceName() async throws -> String? {
+    func playbackDeviceName() -> String? {
         #if DEBUG
         if DemoSettings.isPlaybackEnabled { return UIDevice.current.name }
         #endif
@@ -479,27 +636,41 @@ final class AppModel {
 
     // MARK: - 記録の一覧から
 
-    /// 地図で開いてほしい日（記録の一覧の「地図で開く」。地図の画面が受け取って記録閲覧モードで出し、nil に戻す）
+    /// 記録の一覧や Spotlight から開く日。地図を選択したあと、地図の画面が受け取る。
     var mapDayRequest: Date?
 
     /// 曲の記録を消す
-    func deletePlays(_ plays: [TrackPlayRecord]) {
-        for play in plays { context.delete(play) }
-        try? context.save()
-        RecordChanges.shared.changed(deleted: true)
+    func deletePlays(_ ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        let descriptor = FetchDescriptor<TrackPlayRecord>(predicate: #Predicate { ids.contains($0.playID) })
+        do {
+            for play in try context.fetch(descriptor) { context.delete(play) }
+            try context.save()
+        } catch {
+            TopBanner.shared.report(error)
+            return
+        }
+        SpotlightIndexer.remove(ids)
+        let changed = Set(ids)
+        RecordChanges.shared.changed(deleted: true, widgetPlayIDs: changed, mapPlayIDs: changed)
     }
 
     /// その日の記録をすべて消す（曲・歩いた位置・再生状態）
-    func deleteDay(_ day: Date) {
-        let start = Calendar.current.startOfDay(for: day)
-        guard let end = Calendar.current.date(byAdding: .day, value: 1, to: start) else { return }
-        try? context.delete(model: TrackPlayRecord.self, where: #Predicate { $0.observedAt >= start && $0.observedAt < end })
-        try? context.delete(model: LocationSample.self, where: #Predicate { $0.timestamp >= start && $0.timestamp < end })
-        try? context.delete(model: PlaybackSnapshotRecord.self,
-                            where: #Predicate { $0.observedAt >= start && $0.observedAt < end })
-        try? context.save()
-        RecordChanges.shared.changed(deleted: true)
-        if Calendar.current.isDateInToday(start) { coordinator.reloadTodayTrail() }
+    func deleteDay(_ day: Date) async -> Bool {
+        do {
+            guard let interval = Calendar.current.dateInterval(of: .day, for: day) else { return false }
+            if context.hasChanges { try context.save() }
+            let ids = try await coordinator.deleteDay(interval)
+            SpotlightIndexer.remove(ids)
+            let changed = Set(ids)
+            RecordChanges.shared.changed(deleted: true, widgetPlayIDs: changed, mapPlayIDs: changed)
+            if Calendar.current.isDateInToday(interval.start) { coordinator.reloadTodayTrail(clearDisplayed: true) }
+            return true
+        } catch {
+            AppEventLog.record("deleteDay", error.localizedDescription)
+            TopBanner.shared.error("記録を削除できませんでした。もう一度お試しください。")
+            return false
+        }
     }
 
     func setRailMatching(_ enabled: Bool) {

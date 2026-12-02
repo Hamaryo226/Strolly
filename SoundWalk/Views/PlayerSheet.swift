@@ -1,5 +1,6 @@
 import AVKit
 import MediaPlayer
+import MusicKit
 import SoundWalkCore
 import SwiftUI
 
@@ -22,6 +23,7 @@ struct PlayerSheet: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.reducesMotion) private var reduceMotion
+    @Environment(\.isLowPowerMode) private var lowPower
     /// 閉じる。環境の dismiss ではなく、出している側のフラグを戻して閉じる（「…」のメニューや
     /// キュー・歌詞の切り替えの最中に dismiss を呼ぶと、メニューのほうだけが閉じて、プレイヤーが
     /// 見えないまま残ることがある。出している側から閉じれば、上に重なったメニューもまとめて閉じる）
@@ -32,15 +34,16 @@ struct PlayerSheet: View {
     /// 曲名・アーティスト名をタップしたとき（プレイヤーを閉じて、アルバム・アーティストのページへ移る）
     var onShow: (MusicRoute) -> Void = { _ in }
 
-    init(onClose: @escaping () -> Void = {}, systemDismiss: Bool = false, onShow: @escaping (MusicRoute) -> Void = { _ in }) {
+    init(onClose: @escaping () -> Void = {}, systemDismiss: Bool = false, growOrigin: CGRect? = nil, onShow: @escaping (MusicRoute) -> Void = { _ in }) {
         self.onClose = onClose
         self.systemDismiss = systemDismiss
         self.onShow = onShow
         // バーから広げて出すときは、開いた時点のバーの枠から広げる（動きは UIKit 側で付ける）
-        _presentation = State(initialValue: PlayerPresentation(growOrigin: systemDismiss ? PlayerOrigin.frame : nil))
+        _presentation = State(initialValue: PlayerPresentation(growOrigin: systemDismiss ? (growOrigin ?? PlayerOrigin.frame) : nil))
     }
 
     @State private var presentation: PlayerPresentation
+    @StateObject private var display = PlayerDisplayState()
     @Environment(\.displayScale) private var displayScale
     @State private var canControl = true
     @State private var isBusy = false
@@ -48,11 +51,12 @@ struct PlayerSheet: View {
     @State private var transportTaps = 0
     /// ジャケットを上に縮めて出す一覧（「次に再生」か、画面いっぱいの歌詞）。nil ならジャケットを大きく出す
     @State private var panel: Panel?
-    @State private var queue: [TrackInfo] = []
+    @State private var queue: Slice<PlaybackQueueRows>?
+    @State private var queueSelectionRevision = 0
     /// 「次に再生」でタップして、再生しようとしている曲の位置
-    @State private var pendingQueueIndex: Int?
+    @State private var pendingQueueID: String?
     /// 時刻付きの歌詞。見つからない曲・歌詞を出さない設定では nil
-    @State private var lyrics: [LyricLine]?
+    @State private var lyrics: LyricPlaybackTimeline?
     /// 歌詞を探している間（まだ調べていない曲だけ）。その間は「歌詞を読み込み中」と出す
     @State private var isLoadingLyrics = false
     /// 歌詞を出すか。「次に再生」を開くとすぐ消し、閉じたときは反転の補いが出きってから出す
@@ -62,8 +66,7 @@ struct PlayerSheet: View {
     @State private var artists: [ArtistRef] = []
     /// 「…」のメニューの追加・お気に入り（今の曲がお気に入りかは、曲が変わったら読み直す）
     @State private var trackActions = TrackActions()
-    /// 今鳴らしている機器の名前（AirPlay のアイコンの下に出す）
-    @State private var deviceName: String?
+    @State private var showsAudioQuality = false
     /// 下に引いて閉じるときの引いた量と、バーから広がる進み。プレイヤー全体ではなく、カードの形だけが読む
     /// （引くたびにプレイヤー全体を描き直すと、速く弾いて閉じたときに動きが引っかかる）
     @State private var card = PlayerCardMotion()
@@ -86,15 +89,18 @@ struct PlayerSheet: View {
     /// 反射・音量・AirPlay など、作るのに手間のかかる部品を作るか。
     /// バーから広がって開くときは、広がり始めてから作る（最初から作ると、タップしてから広がり始めるまでが遅れる）
     private var buildsChrome: Bool { systemDismiss ? presentation.hasStarted : presentation.hasAppeared }
-    #if DEBUG
-    @State private var appearanceNow: NowPlaying?
-    @State private var appearanceSnapshot: PlaybackSnapshot?
-    #endif
     private var now: NowPlaying? {
         #if DEBUG
-        if DemoSettings.isPlayerAppearanceDemo { return appearanceNow }
+        if DemoSettings.isPlayerAppearanceDemo { return display.nowPlaying }
         #endif
-        return coordinator.nowPlaying
+        let live = coordinator.isRecording ? coordinator.nowPlaying : display.nowPlaying
+        return savedPlayback == nil ? live : AppleMusicPlayback.shared.recoverableNowPlaying
+    }
+    private var savedPlayback: PlaybackResumeCheckpoint? {
+        #if DEBUG
+        if DemoSettings.isPlaybackEnabled { return nil }
+        #endif
+        return AppleMusicPlayback.shared.queue.recoverable
     }
     @AppStorage(AppleMusicWebSettings.motionKey) private var usesMotionArtwork = true
     @AppStorage(AppleMusicWebSettings.lyricsKey) private var usesAppleMusicLyrics = true
@@ -128,7 +134,7 @@ struct PlayerSheet: View {
     private var artworkPlaybackKey: ArtworkPlaybackKey {
         ArtworkPlaybackKey(trackID: now?.track.id ?? "", url: artworkVideoURL,
                            playing: presentation.isVisible && (now.map(shownPlaying) ?? false),
-                           active: scenePhase == .active && !reduceMotion)
+                           active: !showsPanel && scenePhase == .active && !reduceMotion && !lowPower)
     }
 
     /// 切り替えた直後の描画にも、前の曲・前の設定のフレームを持ち越さない。
@@ -139,8 +145,10 @@ struct PlayerSheet: View {
     }
 
     var body: some View {
+        let upcoming = upcomingQueueRequest
+        let displayedQueue = panel == .queue ? upcoming : nil
         // 安全領域の大きさを測ってから、画面全体（状態バーやホームインジケータの裏まで）に広げる
-        GeometryReader { geo in
+        return GeometryReader { geo in
             let safeTop = geo.safeAreaInsets.top
             let safeBottom = geo.safeAreaInsets.bottom
             let fullHeight = geo.size.height + safeTop + safeBottom
@@ -165,7 +173,7 @@ struct PlayerSheet: View {
                     .transition(.opacity)
                 } else {
                     // 広い縦長の画面（iPhone Duo の内側など）では、操作が横に伸びすぎないよう、真ん中の列に収める
-                    content(width: min(geo.size.width, Self.maxColumnWidth), height: fullHeight - safeBottom - 8,
+                    content(width: min(geo.size.width, Self.maxColumnWidth), height: max(0, fullHeight - safeBottom - 8),
                             safeTop: safeTop)
                         .frame(width: fullWidth)
                 }
@@ -186,6 +194,16 @@ struct PlayerSheet: View {
         // 引いて閉じる操作はいつもこちらで受ける。システムのズームの引いて閉じる動き（バーへ縮んで戻る）は止める
         .simultaneousGesture(dismissDrag)
         .interactiveDismissDisabled()
+        .sheet(isPresented: $showsAudioQuality) {
+            NavigationStack {
+                AppleMusicAudioQualityView()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("閉じる") { showsAudioQuality = false }
+                        }
+                    }
+            }
+        }
 
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
@@ -196,21 +214,52 @@ struct PlayerSheet: View {
         .animation(.snappy(duration: 0.3), value: now?.track.id)
         .animation(.snappy(duration: 0.3), value: canControl)
         .task(id: presentation.isVisible) { if presentation.isVisible { await refreshPermissions() } }
+        .task(id: displayPositionRequest) {
+            guard let request = displayPositionRequest else { return }
+            // 開いた直後は保存済みの位置で描き、表示が始まってから問い合わせる。
+            await PlaybackDisplayClock.refreshWhileVisible(isPlaying: request.isPlaying) {
+                AppleMusicCatalog.shared.refreshDisplayPosition(for: request.trackID)
+            }
+        }
+        .task(id: displayPositionRequest?.trackID) {
+            guard let trackID = displayPositionRequest?.trackID else { return }
+            await AppleMusicCatalog.shared.observeAudioBadgeWhileVisible(for: trackID)
+        }
+        .task(id: "\(presentation.hasStarted)-\(scenePhase == .active)-\(coordinator.isRecording)") {
+            guard presentation.hasStarted, scenePhase == .active, !coordinator.isRecording else { return }
+            #if DEBUG
+            if DemoSettings.isPlayerAppearanceDemo { return }
+            #endif
+            while !Task.isCancelled {
+                var interval = Duration.seconds(2)
+                let snapshot: PlaybackSnapshot
+                #if DEBUG
+                if DemoSettings.isPlaybackEnabled { snapshot = DemoPlayer.shared.snapshot(); interval = .milliseconds(250) }
+                else {
+                    guard AppleMusicCatalog.isAuthorized else { return }
+                    snapshot = AppleMusicCatalog.shared.snapshot()
+                }
+                #else
+                guard AppleMusicCatalog.isAuthorized else { return }
+                snapshot = AppleMusicCatalog.shared.snapshot()
+                #endif
+                guard !Task.isCancelled else { return }
+                display.update(snapshot)
+                try? await Task.sleep(for: interval)
+            }
+        }
+        .accessibilityAction(.escape) { onClose() }
         #if DEBUG
         .task {
             guard DemoSettings.isPlayerAppearanceDemo else { return }
             // 表示だけの時計。RecordingCoordinatorを起動せず、位置や再生履歴を保存しない。
-            var tracker = PlaybackTracker(recordingStartedAt: .now)
             while !Task.isCancelled {
-                let snapshot = DemoPlayer.shared.snapshot()
-                _ = tracker.ingest(snapshot)
-                appearanceSnapshot = snapshot
-                appearanceNow = tracker.nowPlaying
+                display.update(DemoPlayer.shared.snapshot())
                 try? await Task.sleep(for: .milliseconds(200))
             }
         }
-        .task(id: appearanceNow != nil) {
-            guard DemoSettings.isPlayerAppearanceDemo, appearanceNow != nil else { return }
+        .task(id: display.nowPlaying != nil) {
+            guard DemoSettings.isPlayerAppearanceDemo, display.nowPlaying != nil else { return }
             // フルスクリーン表示の遷移が終わってから、比較用の向きを要求する。
             // 遷移中だと以前の画面の向きが復元され、画面サイズと向きが食い違うことがある。
             let arguments = ProcessInfo.processInfo.arguments
@@ -226,7 +275,7 @@ struct PlayerSheet: View {
         #endif
         // 次の曲のジャケットを読み終えてから、出すジャケットを切り替える（`shownArtwork`）
         .task(id: now.map(artworkIdentity)) { await followArtwork(now) }
-        // ジャケットが見えていない（一覧を開いているなど）ときも、ガラスの動きの長さが過ぎたら動画を始める
+        // ガラスの完了通知が届かなくても、通常表示に戻ったときに動画を再生できるようにする。
         .task(id: artworkChanges.lastChange) {
             guard let at = artworkChanges.lastChange else { return }
             try? await Task.sleep(for: .seconds(max(0, 4 - Date().timeIntervalSince(at))))
@@ -241,10 +290,12 @@ struct PlayerSheet: View {
             // 引いて閉じたときの下げた分は、閉じ終わってから戻す（次に開いたときに下がったまま出ないように）
             card.offset = 0
         }
-        // 許可の確認が終わったあと・曲が変わったときに、キューを取り直す
-        .task(id: "\(now?.track.id ?? ""):\(canControl):\(presentation.isVisible)") {
-            guard presentation.isVisible else { return }
-            await refreshQueue()
+        .task(id: displayedQueue) {
+            if let displayedQueue { refreshQueue(displayedQueue) }
+            else if panel != .queue, !Task.isCancelled { queue = nil }
+        }
+        .task(id: upcoming) {
+            if let upcoming { await prefetchQueueArtwork(upcoming) }
         }
         // 歌詞は開き始めから探す（覚えている曲なら、広がる間から今の1行を出す）
         .task(id: "\(now?.track.id ?? ""):lyrics:\(usesAppleMusicLyrics):\(musicSettingsRevision):\(presentation.isClosing)") {
@@ -257,7 +308,13 @@ struct PlayerSheet: View {
                motionArtwork.revision == musicSettingsRevision, usesMotionArtwork { return }
             motionArtwork = nil
             guard usesMotionArtwork, let id = now?.track.id else { return }
-            let video = await AppleMusicWebClient.shared.motionArtwork(trackID: id)
+            let video: URL?
+            #if DEBUG
+            if let fixture = DemoSettings.playerArtworkVideo { video = fixture }
+            else { video = await AppleMusicWebClient.shared.motionArtwork(trackID: id) }
+            #else
+            video = await AppleMusicWebClient.shared.motionArtwork(trackID: id)
+            #endif
             guard !Task.isCancelled, id == now?.track.id else { return }
             if let video { motionArtwork = (id, video, musicSettingsRevision) }
         }
@@ -272,19 +329,7 @@ struct PlayerSheet: View {
             artists = links
             AppleMusicCatalog.shared.prefetchArtists(links.map(\.id))
         }
-        .task(id: "\(now?.track.id ?? ""):\(presentation.isVisible)") {
-            guard presentation.isVisible else { return }
-            guard let id = now?.track.id, MusicLinks.isCatalogID(id) else { return }
-            await trackActions.load(trackIDs: [id])
-        }
-        // 開いている間は、鳴らしている機器を時々取り直す（曲が変わったときもすぐ取り直す）
-        .task(id: "\(now?.track.id ?? ""):\(presentation.isVisible)") {
-            guard presentation.isVisible else { return }
-            while !Task.isCancelled {
-                await refreshDevice()
-                try? await Task.sleep(for: .seconds(15))
-            }
-        }
+        .refreshesTrackActions(trackActions, trackIDs: presentation.isVisible ? now.map { [$0.track.id] } : nil)
         // 「次に再生」を閉じたら、反転の補いのフェード（decorationFade）が終わってから歌詞を出す
         .task(id: showsPanel) {
             guard !showsPanel, !lyricsShown else { return }
@@ -497,9 +542,9 @@ struct PlayerSheet: View {
         let chrome = LyricChrome(horizontal: 16, vertical: 8, cornerRadius: 18)
         return ZStack {
             if let lyrics, lyricsShown, !hidden {
-                LyricsLine(lines: lyrics, isPlaying: now.isPlaying,
+                LyricsLine(timeline: lyrics, isPlaying: now.isPlaying,
                            positionMs: { currentMs(at: Date(), duration: max(now.track.durationMs, 1)) },
-                           chrome: chrome)
+                           chrome: chrome, playheadRevision: { lyricPlayheadRevision })
                     .transition(.opacity)
             } else if isLoadingLyrics, lyricsShown, !hidden {
                 LyricsLoadingLabel()
@@ -608,6 +653,9 @@ struct PlayerSheet: View {
             .fill(.white.opacity(0.6))
             .frame(width: 38, height: 5)
             .shadow(color: .black.opacity(0.3), radius: 3)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("下にスワイプしてプレイヤーを閉じる")
+            .accessibilityIdentifier("player.expanded.handle")
     }
 
     /// 大きいときの、ジャケットの周りの反転の補い（後ろ）と、下の方のぼかし・歌詞（前）。
@@ -753,6 +801,7 @@ struct PlayerSheet: View {
                        onAction: { trackActions.perform($0, trackID: now.track.id) },
                        onShowArtist: { onShow(.artist($0)) },
                        onOpenInMusic: { openInMusic(now.track.id) },
+                       onAudioQuality: { showsAudioQuality = true },
                        onSharePlay: {
                            Task {
                                if ListenTogether.shared.isActive {
@@ -773,6 +822,27 @@ struct PlayerSheet: View {
 
     // MARK: - キュー
 
+    private struct QueueRequest: Equatable {
+        let trackID: String
+        let version: UInt64
+        let canControl: Bool
+        let selection: Int
+    }
+
+    private var upcomingQueueRequest: QueueRequest? {
+        guard presentation.isVisible, !presentation.isClosing, scenePhase == .active,
+              let id = now?.track.id else { return nil }
+        return QueueRequest(trackID: id, version: queueVersion, canControl: canControl, selection: queueSelectionRevision)
+    }
+
+    private var queueVersion: UInt64 {
+        #if DEBUG
+        if DemoSettings.isPlaybackEnabled { return DemoPlayer.shared.queueRevision }
+        #endif
+        // 曲順が同じでも、曲の情報が解決したり、重複した曲の次の項目に進んだら一覧を更新する。
+        return AppleMusicPlayback.shared.queue.displayRevision
+    }
+
     private var queueList: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
@@ -780,38 +850,30 @@ struct PlayerSheet: View {
                     .font(.headline)
                     .padding(.vertical, 12)
                 if !model.canReadQueue {
-                    Text("ミュージックアプリで再生している曲では、次に再生する曲を表示できません。アルバムやアーティストのページから再生すると表示できます。")
+                    Text("再生キューを読み込んでいます。")
                         .font(.subheadline)
                         .foregroundStyle(.white.opacity(0.6))
-                } else if queue.isEmpty {
+                } else if queue?.isEmpty == true {
                     Text("次に再生する曲はありません")
                         .font(.subheadline)
                         .foregroundStyle(.white.opacity(0.6))
                 }
+                if model.canReadQueue, !model.hasCompletePlaybackQueue {
+                    Text("再生キューを準備しています。")
+                        .font(.caption).foregroundStyle(.white.opacity(0.6)).padding(.vertical, 8)
+                }
                 // 曲をタップすると、その曲を再生する（間の曲は飛ばす）
-                ForEach(Array(queue.enumerated()), id: \.offset) { index, track in
-                    Button { playQueueItem(at: index) } label: {
-                        HStack(spacing: 12) {
-                            Artwork(url: track.artworkURL, size: 44, cornerRadius: 4)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(track.title).font(.subheadline).lineLimit(1)
-                                Text(track.artist).font(.caption).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
-                            }
-                            Spacer(minLength: 0)
-                            if pendingQueueIndex == index {
-                                ProgressView().tint(.white).controlSize(.small)
-                            }
-                        }
-                        .padding(.vertical, 6)
-                        .contentShape(Rectangle())
+                if let queue, model.canReadQueue {
+                    ForEach(queue) { row in
+                        QueueRowButton(row: row, isPending: pendingQueueID == row.id) { playQueueItem(row) }
+                            .disabled(!canControl || isBusy)
                     }
-                    .buttonStyle(QueueRowStyle())
-                    .disabled(!canControl || isBusy)
-                    .accessibilityHint("この曲を再生")
                 }
             }
         }
         .scrollIndicators(.hidden)
+        .accessibilityIdentifier("player.queue")
+        .accessibilityValue("\(queue?.count ?? 0)曲")
         .mask {
             // 下はシークバーの手前で消えるように、少し長めに薄くする
             LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.04),
@@ -830,25 +892,40 @@ struct PlayerSheet: View {
                           showsAudioBadge: MusicLinks.isCatalogID(now.track.id),
                           position: { currentMs(at: $0, duration: max(now.track.durationMs, 1)) },
                           onSeek: { perform(.seek(ms: $0)) })
-            .disabled(!canControl)
+            .disabled(!canControl || savedPlayback != nil)
     }
 
     /// 前の曲のボタンで、今の曲の頭へ戻すか前の曲へ移るかの境目（ミリ秒）
     static let restartThresholdMs = 5000
 
-    private func currentMs(at date: Date, duration: Int) -> Int {
+    private struct DisplayPositionRequest: Equatable {
+        let trackID: String
+        let isPlaying: Bool
+    }
+
+    private var displayPositionRequest: DisplayPositionRequest? {
         #if DEBUG
-        if DemoSettings.isPlayerAppearanceDemo, let snapshot = appearanceSnapshot {
+        if DemoSettings.isPlaybackEnabled { return nil }
+        #endif
+        guard presentation.isVisible, !presentation.isClosing, scenePhase == .active,
+              savedPlayback == nil, model.musicAccessStatus == .authorized, let now,
+              MusicLinks.isCatalogID(now.track.id) else { return nil }
+        return DisplayPositionRequest(trackID: now.track.id, isPlaying: shownPlaying(now))
+    }
+
+    private func currentMs(at date: Date, duration: Int) -> Int {
+        if let savedPlayback { return min(savedPlayback.positionMs, duration) }
+        #if DEBUG
+        if DemoSettings.isPlayerAppearanceDemo, let snapshot = display.position.snapshot {
             let elapsed = snapshot.isPlaying ? Int(date.timeIntervalSince(snapshot.observedAt) * 1000) : 0
             return min(max(snapshot.progressMs + elapsed, 0), duration)
         }
         #endif
-        // Apple Music は、プレイヤーから直に読む
-        if let id = now?.track.id, MusicLinks.isCatalogID(id),
-           let live = AppleMusicCatalog.shared.livePositionMs(trackID: id) {
-            return min(max(live, 0), duration)
+        if let id = now?.track.id, let sample = AppleMusicCatalog.shared.displaySample(for: id) {
+            return min(max(sample.position(at: date), 0), duration)
         }
-        guard let snapshot = coordinator.lastSnapshot, snapshot.track?.id == now?.track.id else { return 0 }
+        guard let snapshot = coordinator.isRecording ? coordinator.lastSnapshot : display.position.snapshot,
+              snapshot.track?.id == now?.track.id else { return 0 }
         var ms = snapshot.progressMs
         if snapshot.isPlaying { ms += Int(date.timeIntervalSince(snapshot.observedAt) * 1000) }
         return min(max(ms, 0), duration)
@@ -861,6 +938,7 @@ struct PlayerSheet: View {
                 currentMs(at: Date(), duration: max(now.track.durationMs, 1)) >= Self.restartThresholdMs
                     ? .seek(ms: 0) : .previous
             }
+            .disabled(savedPlayback != nil)
             Spacer()
             controlButton(shownPlaying(now) ? "pause.fill" : "play.fill",
                           label: shownPlaying(now) ? "一時停止" : "再生", size: 44) {
@@ -868,6 +946,7 @@ struct PlayerSheet: View {
             }
             Spacer()
             controlButton("forward.fill", label: "次の曲", size: 30) { .next }
+                .disabled(savedPlayback != nil)
         }
         .padding(.horizontal, 22)
         .disabled(!canControl)
@@ -899,26 +978,7 @@ struct PlayerSheet: View {
                 .disabled(lyrics == nil && panel != .lyrics)
                 .opacity(lyrics == nil && panel != .lyrics ? 0.35 : 1)
             Spacer()
-            Group {
-                if buildsChrome { AirPlayButton() }
-                else { Color.clear }
-            }
-                .frame(width: 44, height: 44)
-                // ミュージックアプリと同じく、アイコンの下に今鳴らしている機器の名前（アイコンの位置は動かさない）
-                .overlay(alignment: .top) {
-                    if let deviceName {
-                        Text(deviceName)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.6))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(width: 160)
-                            .offset(y: 40)
-                            .transition(.opacity)
-                            .id(deviceName)
-                    }
-                }
-                .animation(.snappy(duration: 0.3), value: deviceName)
+            PlayerAudioOutput(showsButton: buildsChrome, trackID: presentation.isVisible ? now.track.id : nil)
             Spacer()
             panelButton(.queue, systemImage: "list.bullet", label: "次に再生")
         }
@@ -949,8 +1009,6 @@ struct PlayerSheet: View {
         // 開くときはジャケットの上の歌詞をすぐ消す（閉じたときに出し直すのは、補いが出きってから）
         if panel == nil { withAnimation(.easeIn(duration: 0.08)) { lyricsShown = false } }
         withAnimation(Self.panelSpring) { panel = panel == target ? nil : target }
-        // 「次に再生」は開くたびに取り直す
-        if panel == .queue { Task { await refreshQueue() } }
     }
 
     private var showsPanel: Bool { panel != nil }
@@ -1007,12 +1065,20 @@ struct PlayerSheet: View {
 
     // MARK: - 歌詞（画面いっぱい）
 
+    private var lyricPlayheadRevision: UInt64 {
+        #if DEBUG
+        if DemoSettings.isPlaybackEnabled { return display.position.revision }
+        #endif
+        return AppleMusicCatalog.shared.lyricPlayheadRevision
+    }
+
     @ViewBuilder
     private func lyricsPanel(_ now: NowPlaying) -> some View {
         if let lyrics {
-            LyricsFullView(lines: lyrics, isPlaying: now.isPlaying,
+            LyricsFullView(timeline: lyrics, isPlaying: now.isPlaying,
                            positionMs: { currentMs(at: Date(), duration: max(now.track.durationMs, 1)) },
-                           onSeek: { ms in perform(.seek(ms: ms)) })
+                           onSeek: { ms in perform(.seek(ms: ms)) },
+                           playheadRevision: { lyricPlayheadRevision })
                 .id(now.track.id)
         } else {
             // 曲が変わって歌詞を探している間・見つからなかったとき
@@ -1073,14 +1139,16 @@ struct PlayerSheet: View {
         }
         #if DEBUG
         if model.isDemoPlayback {
-            lyrics = DemoLyrics.lines
+            lyrics = LyricPlaybackTimeline(lines: DemoLyrics.lines)
             isLoadingLyrics = false
             return
         }
         #endif
         // 調べてある曲はすぐに出す（「読み込み中」を一瞬だけ出してちらつかせない）
-        if let cached = await LyricsService.shared.cached(for: track) {
-            lyrics = cached
+        let cached = await LyricsService.shared.cached(for: track)
+        guard !Task.isCancelled, track.id == now?.track.id else { return }
+        if let cached {
+            lyrics = cached.map(LyricPlaybackTimeline.init(lines:))
             isLoadingLyrics = false
             await LyricsPrefetch.upcoming(after: track, model: model)
             return
@@ -1091,64 +1159,116 @@ struct PlayerSheet: View {
         // 通信できなかったときは、少し待って探し直す（曲が変わればやめる）
         let found = await LyricsService.shared.lyricsRetrying(for: track)
         guard !Task.isCancelled, track.id == now?.track.id else { return }
-        lyrics = found
+        lyrics = found.map(LyricPlaybackTimeline.init(lines:))
         isLoadingLyrics = false
         // 次の曲の歌詞も先に探しておく
         await LyricsPrefetch.upcoming(after: track, model: model)
     }
 
-    private func refreshDevice() async {
-        guard now != nil, let name = try? await model.playbackDeviceName() else { return }
-        guard !Task.isCancelled else { return }
-        deviceName = name
+    /// 曲順とタイトルはキューから直接出し、足りない画像は各行が必要になってから取得する。
+    private func refreshQueue(_ request: QueueRequest) {
+        guard panel == .queue, upcomingQueueRequest == request, !Task.isCancelled else { return }
+        queue = model.queueRows()[...]
     }
 
-    /// 並びをすぐ出し（ジャケットは覚えている分だけ）、ジャケットまで読めたら差し替える
-    private func refreshQueue() async {
-        guard now != nil else { return }
-        queue = model.queueNow()
-        if let tracks = try? await model.queue(), !Task.isCancelled { queue = tracks }
+    private func prefetchQueueArtwork(_ request: QueueRequest) async {
         guard !Task.isCancelled else { return }
         #if DEBUG
         // 読み込みが間に合わないときを確かめる間は、先に読まない（`--demo-artwork-delay`）
         if DemoTracks.artworkDelay != nil { return }
         #endif
         // 次の曲のジャケットを先に読んでおく（切り替えた瞬間に、空の枠を出さない。ジャケットは大きい大きさで描く）
-        for url in queue.prefix(2).compactMap(\.artworkURL) {
-            guard !Task.isCancelled else { return }
+        let urls = await model.upcomingArtwork(limit: 2)
+        for url in urls {
+            guard upcomingQueueRequest == request, !Task.isCancelled else { return }
             _ = await ArtworkCache.shared.image(url, pixels: artworkPixels.pixels)
         }
     }
 
     /// 再生中として見せるか（押した直後は押した方）
-    private func shownPlaying(_ now: NowPlaying) -> Bool { model.playingOverride ?? now.isPlaying }
+    private func shownPlaying(_ now: NowPlaying) -> Bool {
+        model.shownPlaying(trackID: now.track.id, fallback: now.isPlaying)
+    }
 
     private func perform(_ command: PlayerCommand) {
         model.queuePlayerCommand(command)
     }
 
     /// 「次に再生」の曲を再生する。終わったら並びを取り直す
-    private func playQueueItem(at index: Int) {
+    private func playQueueItem(_ row: PlaybackQueueRow) {
+        guard !isBusy, let queue, let rowIndex = queue.firstIndex(where: { $0.id == row.id }) else { return }
+        let index = queue.distance(from: queue.startIndex, to: rowIndex)
         isBusy = true
         // 押した曲より前の曲は、待たずに一覧から外しておく（送り終えたら並びを取り直す）
-        queue.removeFirst(min(index, queue.count))
-        pendingQueueIndex = 0
+        self.queue = queue[rowIndex...]
+        pendingQueueID = row.id
         Task {
             defer {
                 isBusy = false
-                pendingQueueIndex = nil
+                pendingQueueID = nil
+                queueSelectionRevision &+= 1
             }
             do {
-                try await model.playQueueItem(at: index)
+                try await model.playQueueItem(row, at: index)
             } catch {
                 TopBanner.shared.report(error)
             }
-            await refreshQueue()
         }
     }
 
     static func message(for error: Error) -> String {
         AppleMusicError.message(for: error) ?? error.localizedDescription
+    }
+}
+
+private struct QueueRowButton: View {
+    let row: PlaybackQueueRow
+    let isPending: Bool
+    let action: () -> Void
+
+    var body: some View {
+        let display = row.display { AppleMusicCatalog.shared.queueTrackPreview($0, includeSourceURL: false) }
+        if let (track, artwork) = display {
+            button(track: track, artwork: artwork)
+        }
+    }
+
+    private func button(track: TrackInfo, artwork: MusicKit.Artwork?) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                QueueRowArtwork(track: track, artwork: artwork)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(track.title).font(.subheadline).lineLimit(1)
+                    Text(track.artist).font(.caption).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                if isPending {
+                    ProgressView().tint(.white).controlSize(.small)
+                }
+            }
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(QueueRowStyle())
+        .accessibilityIdentifier("player.queue.track.\(track.id)")
+        .accessibilityHint("この曲を再生")
+    }
+}
+
+private struct QueueRowArtwork: View {
+    let track: TrackInfo
+    let artwork: MusicKit.Artwork?
+    @Environment(AppModel.self) private var model
+    @State private var fallback: (trackID: String, url: URL)?
+
+    var body: some View {
+        let needsFallback = track.artworkURL == nil && artwork == nil
+        let cached = fallback?.trackID == track.id ? fallback?.url : nil
+        MusicArtwork(artwork: artwork, size: 44, artworkURL: track.artworkURL ?? cached, cornerRadius: 4)
+            .task(id: needsFallback ? track.id : nil) {
+                guard needsFallback, cached == nil, let url = await model.queueArtwork(for: track), !Task.isCancelled else { return }
+                fallback = (track.id, url)
+            }
     }
 }
 
@@ -1212,6 +1332,7 @@ private struct PlayerMoreMenu: View, Equatable {
     let onAction: (TrackAction) -> Void
     let onShowArtist: (ArtistRef) -> Void
     let onOpenInMusic: () -> Void
+    let onAudioQuality: () -> Void
     var onSharePlay: () -> Void = {}
 
     static func == (a: Self, b: Self) -> Bool {
@@ -1263,6 +1384,9 @@ private struct PlayerMoreMenu: View, Equatable {
                     }
                 }
             }
+            Section {
+                Button(AppleMusicAudioQualityView.title, systemImage: "waveform", action: onAudioQuality)
+            }
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 15, weight: .bold))
@@ -1280,6 +1404,56 @@ private struct PlayerMoreMenu: View, Equatable {
 private final class DismissGate {
     var start: CGPoint?
     var allowed = false
+}
+
+/// 曲や再生状態が変わったときだけ、プレイヤー全体に通知する。
+@MainActor
+private final class PlayerDisplayState: ObservableObject {
+    @Published private(set) var nowPlaying: NowPlaying?
+    let position = PlayerDisplayPosition()
+    private var tracker: PlaybackTracker
+
+    init() {
+        let initial: PlaybackSnapshot?
+        #if DEBUG
+        initial = DemoSettings.isPlayerAppearanceDemo ? nil : PlaybackDisplaySnapshot.current()
+        #else
+        initial = PlaybackDisplaySnapshot.current()
+        #endif
+        tracker = PlaybackTracker(recordingStartedAt: initial?.observedAt ?? .now)
+        if let initial { update(initial) }
+    }
+
+    func update(_ snapshot: PlaybackSnapshot) {
+        position.update(snapshot)
+        _ = tracker.ingest(snapshot)
+        let next = tracker.nowPlaying
+        if nowPlaying != next { nowPlaying = next }
+    }
+}
+
+/// バーと歌詞は時間を補間する。止まっている位置や曲が変わったときはすぐに表示を更新する。
+@MainActor @Observable
+private final class PlayerDisplayPosition {
+    @ObservationIgnored private var latest: PlaybackSnapshot?
+    private(set) var revision: UInt64 = 0
+
+    var snapshot: PlaybackSnapshot? {
+        _ = revision
+        return latest
+    }
+
+    func update(_ snapshot: PlaybackSnapshot) {
+        let previous = latest
+        latest = snapshot
+        if previous?.track?.id != snapshot.track?.id || previous?.isPlaying != snapshot.isPlaying
+            || (!snapshot.isPlaying && previous?.progressMs != snapshot.progressMs) {
+            revision &+= 1
+        } else if let previous, snapshot.isPlaying {
+            let predicted = Double(previous.progressMs) + snapshot.observedAt.timeIntervalSince(previous.observedAt) * 1000
+            if PlaybackDisplayClock.isPositionJump(from: predicted, to: snapshot.progressMs) { revision &+= 1 }
+        }
+    }
 }
 
 /// 再生位置のバー。前回取れた位置から時計で進めて表示する（12秒ごとの取得の間もなめらかに動く）。
@@ -1335,16 +1509,16 @@ private struct PlayerProgressBar: View {
                 .font(.caption.weight(.medium).monospacedDigit())
                 .foregroundStyle(.white.opacity(0.55))
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("再生位置")
+            .accessibilityValue(TimeText.songPosition(ms))
+            .accessibilityAdjustableAction { direction in
+                let step = direction == .increment ? 15_000 : -15_000
+                onSeek(min(max(position(Date()) + step, 0), duration))
+            }
         }
         .sensoryFeedback(.selection, trigger: scrubbing)
         .onDisappear { settle?.cancel() }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("再生位置")
-        .accessibilityValue(TimeText.songPosition(position(Date())))
-        .accessibilityAdjustableAction { direction in
-            let step = direction == .increment ? 15_000 : -15_000
-            onSeek(min(max(position(Date()) + step, 0), duration))
-        }
     }
 
     /// なぞる。離したときに1回だけ移る（なぞっている間に何度も移ると、音が途切れ途切れになる）
@@ -1403,7 +1577,7 @@ private struct ArtworkBackdrop: View {
                     if let playback, playback.isMotionReady {
                         PlayerArtworkAmbient(playback: playback)
                     } else {
-                        SpinningBlur(url: url, spins: isPlaying && !reduceMotion)
+                        SpinningBlur(url: url, spins: url != nil && isPlaying && !reduceMotion)
                     }
                 }
                 .id(url)
@@ -1437,50 +1611,106 @@ private struct PlayerArtworkAmbient: View {
 }
 
 /// ぼかしたジャケットをゆっくり回す（1周90秒）。
-/// ぼかしは小さい画像にかけて1枚の絵にまとめ（drawingGroup）、それを大きく引き伸ばして回す。
-/// 大きい画像に毎フレームぼかしをかけ直すと重い（見た目はどのみち大きくぼけるので変わらない）。
-/// 回す動きは毎フレーム描き直さず、描画の仕組みに任せる
-private struct SpinningBlur: View {
+private struct SpinningBlur: UIViewControllerRepresentable {
     let url: URL?
     let spins: Bool
-    @State private var spin = SpinState()
 
-    private final class SpinState {
-        var angle: Double = 0
-        var last: Date?
+    func makeUIViewController(context: Context) -> RotatingBackdropController {
+        RotatingBackdropController(url: url)
     }
 
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 30, paused: !spins)) { context in
-            BlurredArtwork(url: url)
-                .rotationEffect(.degrees(angle(at: context.date)))
-        }
-        .onChange(of: spins) { spin.last = nil }
-    }
-
-    private func angle(at date: Date) -> Double {
-        guard spins else { return spin.angle }
-        defer { spin.last = date }
-        if let last = spin.last { spin.angle += min(date.timeIntervalSince(last), 0.1) * 4 }
-        return spin.angle
+    func updateUIViewController(_ controller: RotatingBackdropController, context: Context) {
+        controller.setArtwork(url: url, spins: spins)
     }
 }
 
-/// 小さい画像にぼかしをかけて1枚の絵にまとめ、大きく引き伸ばしたもの
+/// SwiftUIで描いた小さなぼかしを拡大し、親レイヤーの回転だけをCore Animationに任せる。
+private final class RotatingBackdropController: UIViewController {
+    private let artwork: UIHostingController<BlurredArtwork>
+    private let surface = UIView()
+    private static let rotationKey = "artworkRotation"
+
+    init(url: URL?) {
+        artwork = UIHostingController(rootView: BlurredArtwork(url: url))
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        view.isUserInteractionEnabled = false
+        view.accessibilityElementsHidden = true
+        surface.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(surface)
+
+        addChild(artwork)
+        artwork.safeAreaRegions = []
+        let tile = artwork.view!
+        tile.backgroundColor = .clear
+        tile.isOpaque = false
+        tile.clipsToBounds = false
+        tile.translatesAutoresizingMaskIntoConstraints = false
+        surface.addSubview(tile)
+        NSLayoutConstraint.activate([
+            surface.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            surface.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            surface.widthAnchor.constraint(equalToConstant: BlurredArtwork.side),
+            surface.heightAnchor.constraint(equalTo: surface.widthAnchor),
+            tile.centerXAnchor.constraint(equalTo: surface.centerXAnchor),
+            tile.centerYAnchor.constraint(equalTo: surface.centerYAnchor),
+            tile.widthAnchor.constraint(equalTo: surface.widthAnchor),
+            tile.heightAnchor.constraint(equalTo: surface.heightAnchor),
+        ])
+        tile.transform = CGAffineTransform(scaleX: 6, y: 6)
+        artwork.didMove(toParent: self)
+    }
+
+    func setArtwork(url: URL?, spins: Bool) {
+        loadViewIfNeeded()
+        if artwork.rootView.url != url { artwork.rootView = BlurredArtwork(url: url) }
+        let layer = surface.layer
+        let wasSpinning = layer.animation(forKey: Self.rotationKey) != nil
+        guard spins != wasSpinning else { return }
+        if spins {
+            let angle = atan2(layer.transform.m12, layer.transform.m11)
+            let rotation = CABasicAnimation(keyPath: "transform.rotation.z")
+            rotation.fromValue = angle
+            rotation.toValue = angle + 2 * .pi
+            rotation.duration = 90
+            rotation.repeatCount = .infinity
+            rotation.timingFunction = CAMediaTimingFunction(name: .linear)
+            layer.add(rotation, forKey: Self.rotationKey)
+        } else {
+            // 表示中の角度を確定してから回転を止める。再生はその位置から続ける。
+            let transform = layer.presentation()?.transform ?? layer.transform
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.transform = transform
+            layer.removeAnimation(forKey: Self.rotationKey)
+            CATransaction.commit()
+        }
+    }
+}
+
+/// 小さい画像にぼかしをかけて1枚の絵にまとめる。
 private struct BlurredArtwork: View {
     let url: URL?
+    static let side: CGFloat = 240
 
     var body: some View {
         SizedArtworkImage(url: url, pixels: 160) { phase in
             if let image = phase.image { image.resizable().scaledToFill() }
             else { Color(white: 0.2) }
         }
-        .frame(width: 240, height: 240)
+        .frame(width: Self.side, height: Self.side)
         .clipped()
         .blur(radius: 19)
         .saturation(1.5)
         .drawingGroup()
-        .scaleEffect(6)
     }
 }
 
@@ -1504,10 +1734,8 @@ private struct TransportButtonStyle: ButtonStyle {
 private struct VolumeSlider: View {
     /// 音量を受け取って動かせるか（プレイヤーが広がっている間は見た目だけ出し、音声の準備はしない）
     var isActive = true
-    @State private var volume = Double(AVAudioSession.sharedInstance().outputVolume)
     @State private var isDragging = false
-    @State private var observation: NSKeyValueObservation?
-    @State private var bridge = VolumeBridge()
+    @StateObject private var bridge = VolumeBridge()
     /// 固定している音量（0〜1）。固定していなければ負の値。プレイヤーを閉じても覚えておく
     @AppStorage("playerVolumeLock") private var lockedVolume = -1.0
     /// 指を置いた時刻・場所（長押しかどうかを決める）
@@ -1524,6 +1752,7 @@ private struct VolumeSlider: View {
     private static let lockDistance: CGFloat = 56
 
     private var isLocked: Bool { lockedVolume >= 0 }
+    private var volume: Double { bridge.volume }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -1570,35 +1799,35 @@ private struct VolumeSlider: View {
         .accessibilityAdjustableAction { direction in
             guard !isLocked else { return }
             let step = direction == .increment ? 0.0625 : -0.0625
-            volume = min(max(volume + step, 0), 1)
-            bridge.set(Float(volume))
+            bridge.set(min(max(volume + step, 0), 1))
         }
         .accessibilityAction(named: isLocked ? "音量の固定を解除" : "音量を固定") { isLocked ? unlock() : lock() }
-        .onChange(of: isActive, initial: true) { _, active in
-            guard active, observation == nil else { return }
-            // 音量の変化を受け取るには音声を有効にする必要がある。既定の設定（soloAmbient）のまま有効にすると、
-            // アプリの中の Apple Music のプレイヤーもほかのアプリの再生も止まるので、一緒に鳴らす設定にしてから有効にする
-            // （裏で鳴らせる種類にしておく。`PlaybackAudioSession`）。このアプリ自身は音を出さない
-            PlaybackAudioSession.configure()
-            let session = AVAudioSession.sharedInstance()
-            try? session.setActive(true, options: [])
-            volume = Double(AVAudioSession.sharedInstance().outputVolume)
-            // プレイヤーを閉じている間に本体のボタンで変えられていたら、固定した音量に戻す
-            if isLocked, abs(volume - lockedVolume) > 0.01 { restoreLockedVolume() }
-            observation = AVAudioSession.sharedInstance().observe(\.outputVolume) { session, _ in
-                let value = Double(session.outputVolume)
-                Task { @MainActor in
-                    if isLocked, abs(value - lockedVolume) > 0.01 {
-                        restoreLockedVolume()
-                    } else if !isDragging {
-                        withAnimation(.snappy) { volume = value }
-                    }
-                }
-            }
+        .task(id: isActive) {
+            if isActive { await observeVolume() }
         }
-        .onDisappear {
-            observation = nil
-            armTask?.cancel()
+        .onDisappear { armTask?.cancel() }
+    }
+
+    private func observeVolume() async {
+        try? await PlaybackAudioSession.activate()
+        guard !Task.isCancelled else { return }
+        let session = AVAudioSession.sharedInstance()
+        let (changes, continuation) = AsyncStream<Double>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let observation = session.observe(\.outputVolume, options: [.new]) { session, change in
+            continuation.yield(Double(change.newValue ?? session.outputVolume))
+        }
+        defer {
+            observation.invalidate()
+            continuation.finish()
+        }
+        continuation.yield(Double(session.outputVolume))
+        for await value in changes {
+            guard !Task.isCancelled else { return }
+            if isLocked, abs(value - lockedVolume) > 0.01 {
+                bridge.set(lockedVolume)
+            } else if !isDragging, volume != value {
+                withAnimation(.snappy) { bridge.update(value) }
+            }
         }
     }
 
@@ -1664,8 +1893,7 @@ private struct VolumeSlider: View {
 
     private func setVolume(at x: CGFloat, width: CGFloat) {
         let new = min(max(x / max(width, 1), 0), 1)
-        volume = new
-        bridge.set(Float(new))
+        bridge.set(new)
     }
 
     private func lock() {
@@ -1675,22 +1903,22 @@ private struct VolumeSlider: View {
     private func unlock() {
         lockedVolume = -1
     }
-
-    private func restoreLockedVolume() {
-        guard isLocked else { return }
-        volume = lockedVolume
-        bridge.set(Float(lockedVolume))
-    }
 }
 
 /// 見えない MPVolumeView のスライダーで音量を変える
 @MainActor
-private final class VolumeBridge {
+private final class VolumeBridge: ObservableObject {
+    @Published private(set) var volume = Double(AVAudioSession.sharedInstance().outputVolume)
     weak var view: MPVolumeView?
 
-    func set(_ value: Float) {
-        guard let slider = view?.subviews.compactMap({ $0 as? UISlider }).first else { return }
-        slider.setValue(value, animated: false)
+    func update(_ value: Double) {
+        if volume != value { volume = value }
+    }
+
+    func set(_ value: Double) {
+        update(value)
+        guard let slider = view?.subviews.lazy.compactMap({ $0 as? UISlider }).first else { return }
+        slider.setValue(Float(value), animated: false)
         slider.sendActions(for: .valueChanged)
     }
 }
@@ -1729,6 +1957,45 @@ private struct QueueRowStyle: ButtonStyle {
 private enum Panel {
     case queue
     case lyrics
+}
+
+private struct PlayerAudioOutput: View {
+    let showsButton: Bool
+    let trackID: String?
+    @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var deviceName: String?
+
+    var body: some View {
+        let request = scenePhase == .active ? trackID : nil
+        Group {
+            if showsButton { AirPlayButton() }
+            else { Color.clear }
+        }
+        .frame(width: 44, height: 44)
+        .overlay(alignment: .top) {
+            if let deviceName {
+                Text(deviceName)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(width: 160)
+                    .offset(y: 40)
+                    .transition(.opacity)
+                    .accessibilityIdentifier("player.audioOutput.deviceName")
+                    .id(deviceName)
+            }
+        }
+        .animation(.snappy(duration: 0.3), value: deviceName)
+        .task(id: request) {
+            guard request != nil else { return }
+            await AudioOutputChanges.observe {
+                let current = model.playbackDeviceName()
+                if deviceName != current { deviceName = current }
+            }
+        }
+    }
 }
 
 private struct AirPlayButton: UIViewRepresentable {

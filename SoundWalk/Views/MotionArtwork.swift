@@ -11,11 +11,12 @@ struct MotionArtwork: View {
     var onVideoReady: (Bool) -> Void = { _ in }
     @Environment(\.scenePhase) private var phase
     @Environment(\.reducesMotion) private var reduceMotion
+    @Environment(\.isLowPowerMode) private var lowPower
 
     var body: some View {
         Artwork(url: artworkURL, size: side, cornerRadius: cornerRadius)
             .overlay {
-                if let videoURL, !reduceMotion, phase == .active {
+                if let videoURL, !reduceMotion, !lowPower, phase == .active {
                     MotionArtworkVideo(url: videoURL, isPlaying: isPlaying, onReady: onVideoReady)
                         .id(videoURL)
                         .allowsHitTesting(false)
@@ -91,11 +92,22 @@ private struct MotionVideoSurface: UIViewRepresentable {
                 self.player = player
                 videoLayer.videoGravity = .resizeAspectFill
                 videoLayer.player = player
-                observation = videoLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
+                #if DEBUG
+                if url == MusicWorkspaceDemo.artistMotionFixtureURL { AppEventLog.record("artistVideoStarted") }
+                #endif
+                observation = videoLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self, weak player] layer, _ in
                     let ready = layer.isReadyForDisplay
-                    DispatchQueue.main.async {
-                        guard let self, self.currentURL == url, !self.failed else { return }
-                        if ready { self.timeout?.cancel() }
+                    DispatchQueue.main.async { [weak self, weak player] in
+                        guard let self, let player, player === self.player else { return }
+                        if ready {
+                            #if DEBUG
+                            if self.timeout != nil, url == MusicWorkspaceDemo.artistMotionFixtureURL {
+                                AppEventLog.record("artistVideoReady")
+                            }
+                            #endif
+                            self.timeout?.cancel()
+                            self.timeout = nil
+                        }
                         self.onReady?(ready)
                     }
                 }
@@ -118,8 +130,11 @@ private struct MotionVideoSurface: UIViewRepresentable {
         }
 
         private func fail() {
+            let url = currentURL
+            let onReady = onReady
+            stop()
+            currentURL = url
             failed = true
-            player?.pause()
             onReady?(false)
         }
 
@@ -133,6 +148,11 @@ private struct MotionVideoSurface: UIViewRepresentable {
             looper?.disableLooping()
             looper = nil
             videoLayer.player = nil
+            #if DEBUG
+            if player != nil, let currentURL, currentURL == MusicWorkspaceDemo.artistMotionFixtureURL {
+                AppEventLog.record("artistVideoStopped")
+            }
+            #endif
             player = nil
             currentURL = nil
             onReady = nil

@@ -6,41 +6,118 @@ import UserNotifications
 @main
 struct SoundWalkApp: App {
     @UIApplicationDelegateAdaptor private var appDelegate: AppDelegate
-    private let container: ModelContainer
-    @State private var model: AppModel
+    @State private var startup = ApplicationStartup.shared
+    @State private var lifecycle = ApplicationLifecycle()
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("onboardingCompleted") private var onboardingCompleted = false
 
-    init() {
-        do {
-            let container = try ModelContainer(for: Schema(PersistenceSchema.models))
-            self.container = container
+    var body: some Scene {
+        WindowGroup {
+            if let services = startup.services {
+                RootView()
+                    .modelContainer(services.container)
+                    .environment(services.model)
+                    .modifier(MotionSettingsProvider())
+            } else if startup.isOpening {
+                ProgressView("記録を読み込み中")
+            } else {
+                ContentUnavailableView {
+                    Label("記録データを開けません", systemImage: "externaldrive.badge.exclamationmark")
+                } actions: {
+                    Button("もう一度読み込む") { startup.retry() }
+                        .glassProminentButton()
+                        .accessibilityIdentifier("storage.retry")
+                }
+            }
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            if let model = startup.services?.model { lifecycle.update(phase, model: model) }
+            else if phase == .active { startup.retryWhenPossible() }
+        }
+        .onChange(of: startup.services != nil) {
+            if let model = startup.services?.model { lifecycle.update(scenePhase, model: model) }
+        }
+        .onChange(of: startup.services?.model.account, initial: true) { _, account in
+            if let account { lifecycle.accountChanged(to: account) }
+        }
+        .onChange(of: onboardingCompleted) { resumeRecording() }
+    }
+
+    private func resumeRecording() {
+        guard let model = startup.services?.model else { return }
+        Task { await model.resumeRecordingIfNeeded() }
+    }
+}
+
+/// 記録と再生を支えるサービスは、保存済みのストアを開けたときにだけ始める。
+@MainActor @Observable
+final class ApplicationStartup {
+    static let shared = ApplicationStartup()
+
+    struct Services {
+        let container: ModelContainer
+        let model: AppModel
+    }
+
+    private(set) var services: Services?
+    private(set) var isOpening = false
+    @ObservationIgnored private var opening: Task<Void, Never>?
+    @ObservationIgnored private var retryAfterOpening = false
+    private init() {
+        // バックグラウンド起動でもすぐ着手し、ストアを開く処理はメインスレッドを空けて行う。
+        retry()
+    }
+
+    func retry() {
+        guard services == nil, opening == nil else { return }
+        isOpening = true
+        let worker = Task.detached(priority: .userInitiated) { Result { try Self.openStore() } }
+        opening = Task {
+            finish(await worker.value)
+            opening = nil
+            if retryAfterOpening {
+                retryAfterOpening = false
+                retry()
+            }
+        }
+    }
+
+    func retryWhenPossible() {
+        // ロック解除がオープン中に届いた場合も、失敗したらもう一度開く。
+        if opening != nil { retryAfterOpening = true }
+        else { retry() }
+    }
+
+    func waitUntilReady() async -> Services? {
+        while let opening, !Task.isCancelled { await opening.value }
+        return services
+    }
+
+    private nonisolated static func openStore() throws -> ModelContainer {
+        let schema = Schema(PersistenceSchema.models)
+        return try ModelContainer(for: schema, configurations: ModelConfiguration(schema: schema))
+    }
+
+    private func finish(_ result: Result<ModelContainer, any Error>) {
+        isOpening = false
+        switch result {
+        case .failure(let error):
+            let failure = error as NSError
+            AppEventLog.record("storeOpenFailed", "\(failure.domain) \(failure.code)")
+        case .success(let container):
             let model = AppModel(container: container)
-            _model = State(initialValue: model)
             AppDelegate.onTerminate = { model.applicationWillTerminate() }
-            // 画面が固まったときの手がかりを、開発用のログに残す
             MainThreadHangMonitor.start()
             PlaybackAudioSession.start()
-            // 次に流れる曲がなくなったら、おすすめの曲を続けて流す
             AutoPlay.shared.start()
             EnergyMetrics.shared.start()
             ListenTogether.shared.startListening()
             PlaceMemories.shared.start(container: container)
-            WalkActivity.resume()
-            // Siri・Spotlight から記録を読めるように
+            WidgetBridge.configure(container: container)
             RecordStore.container = container
-            RecordStore.model = model
-            SpotlightIndexer.reindex()
-        } catch {
-            fatalError("ModelContainer の作成に失敗: \(error)")
+            SpotlightIndexer.reindex(onLaunch: true)
+            services = Services(container: container, model: model)
         }
-    }
-
-    var body: some Scene {
-        WindowGroup {
-            RootView()
-                .environment(model)
-                .modifier(ReducesMotionProvider())
-        }
-        .modelContainer(container)
     }
 }
 
@@ -59,8 +136,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         guard response.notification.request.content.categoryIdentifier == PlaceMemories.categoryID,
               let trackID = response.notification.request.content.userInfo["trackID"] as? String else { return }
-        await MainActor.run {
-            Task { try? await AppleMusicCatalog.shared.play(trackIDs: [trackID], from: 0) }
+        Task { @MainActor in
+            _ = await ApplicationStartup.shared.waitUntilReady()
+            try? await AppleMusicCatalog.shared.play(trackIDs: [trackID], from: 0)
         }
     }
 
@@ -71,7 +149,19 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 
     func applicationWillTerminate(_ application: UIApplication) {
-        MainActor.assumeIsolated { Self.onTerminate?() }
+        MainActor.assumeIsolated {
+            Self.onTerminate?()
+            AppEventLog.finishPendingWrites()
+        }
+    }
+
+    func applicationProtectedDataDidBecomeAvailable(_ application: UIApplication) {
+        MainActor.assumeIsolated { ApplicationStartup.shared.retryWhenPossible() }
+    }
+
+    func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
+        ArtworkCache.shared.discardDecodedImages()
+        MainActor.assumeIsolated { MusicPageCache.shared.discardGenreCache() }
     }
 
     func application(_ application: UIApplication,
@@ -115,21 +205,25 @@ extension View {
 }
 
 extension EnvironmentValues {
-    /// 動きを控えめにするか。視差効果を減らす設定に加えて、低電力モードの間も控えめにする（電池を持たせるため）。
-    /// 画面ではこちらを見る（`accessibilityReduceMotion` を直接見ない）
     @Entry var reducesMotion = false
+    /// 低電力モードでは動画アートワークを静止画にする。
+    @Entry var isLowPowerMode = false
 }
 
-/// 視差効果を減らす設定と低電力モードを見て、`reducesMotion` を下の画面に渡す
-private struct ReducesMotionProvider: ViewModifier {
+private struct MotionSettingsProvider: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
 
     func body(content: Content) -> some View {
         content
-            .environment(\.reducesMotion, reduceMotion || lowPower)
+            .environment(\.reducesMotion, reduceMotion)
+            .environment(\.isLowPowerMode, lowPower)
             .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: RunLoop.main)) { _ in
                 lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled }
             }
     }
 }

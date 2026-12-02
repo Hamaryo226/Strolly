@@ -17,7 +17,7 @@ targets:
       - App
       - ../../SoundWalk/Views/LaunchZoom.swift
       - ../../SoundWalk/Views/MusicZoom.swift
-      - ../../SoundWalk/Views/MusicZoomNavigation.swift
+      - ../../SoundWalk/Views/NavigationMemory.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: local.soundwalk.musiczoom.tests

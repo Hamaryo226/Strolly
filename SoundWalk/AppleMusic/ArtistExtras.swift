@@ -2,7 +2,7 @@ import MusicKit
 import SwiftUI
 
 /// 公開のMusicKitで読める、アーティストの追加の並び。基本の曲・作品とは別に読み、失敗しても基本のページは残す。
-struct ArtistExtras {
+struct ArtistExtras: Sendable {
     var live: [AlbumSummary] = []
     var compilations: [AlbumSummary] = []
     var appearsOn: [AlbumSummary] = []
@@ -10,6 +10,10 @@ struct ArtistExtras {
     var videos: [MusicVideo] = []
     var playlists: [Playlist] = []
     var similar: [Artist] = []
+
+    var itemCount: Int {
+        live.count + compilations.count + appearsOn.count + featured.count + videos.count + playlists.count + similar.count
+    }
 
     static func load(id: String) async throws -> Self {
         var request = MusicCatalogResourceRequest<Artist>(matching: \.id, equalTo: MusicItemID(id))
@@ -40,7 +44,7 @@ struct ArtistExtraShelves: View {
     enum Part { case videos, discovery }
     let extras: ArtistExtras
     var part: Part = .discovery
-    let onOpen: (MusicRoute) -> Void
+    let onOpen: (MusicDestination) -> Void
     /// 「同じタイプのアーティスト」の見出しの「›」（一覧のページはアーティストのページが出す）
     var onShowAllArtists: () -> Void = {}
     @Environment(\.openURL) private var openURL
@@ -113,17 +117,18 @@ struct ArtistExtraShelves: View {
             heading("さらに聴こう").padding(.bottom, 12)
             ForEach(Array(extras.playlists.enumerated()), id: \.element.id) { index, playlist in
                 HStack(spacing: 12) {
-                    Button { onOpen(.playlist(playlist.id.rawValue)) } label: {
+                    MusicZoomButton(key: "related-playlist-\(playlist.id)") {
+                        onOpen(MusicDestination(route: .playlist(playlist.id.rawValue), artworkSourceID: $0))
+                    } label: {
                         HStack(spacing: 12) {
-                            MusicArtwork(artwork: playlist.artwork, size: 92)
-                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                            MusicArtwork(artwork: playlist.artwork, size: 92, cornerRadius: 6)
                             Text(playlist.name).font(.subheadline.weight(.semibold))
                                 .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain)
                     Menu {
                         Button("プレイリストを開く", systemImage: "music.note.list") {
-                            onOpen(.playlist(playlist.id.rawValue))
+                            onOpen(MusicDestination(route: .playlist(playlist.id.rawValue)))
                         }
                         if let url = playlist.url {
                             ShareLink(item: url) { Label("共有", systemImage: "square.and.arrow.up") }
@@ -149,7 +154,10 @@ struct ArtistExtraShelves: View {
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: 12) {
                     ForEach(extras.similar) { artist in
-                        Button { onOpen(.artist(ArtistRef(id: artist.id.rawValue, name: artist.name))) } label: {
+                        MusicZoomButton(key: "similar-artist-\(artist.id)") {
+                            let route = MusicRoute.artist(ArtistRef(id: artist.id.rawValue, name: artist.name))
+                            onOpen(MusicDestination(route: route, artworkSourceID: $0))
+                        } label: {
                             VStack(spacing: 6) {
                                 MusicArtwork(artwork: artist.artwork, size: 96).clipShape(Circle())
                                 Text(artist.name).font(.footnote.weight(.semibold))

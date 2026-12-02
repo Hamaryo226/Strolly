@@ -72,9 +72,10 @@ public struct PlaybackSnapshot: Sendable, Equatable {
     }
 }
 
-/// 再生情報の供給元。Apple Music の再生状態を一定間隔で読んで、このストリームに流す。
+/// 再生情報の供給元。記録側が決めた時刻に現在の状態を読む。
 public protocol MusicSource: Sendable {
-    func snapshots() -> AsyncStream<PlaybackSnapshot>
+    var interval: TimeInterval { get }
+    @MainActor func snapshot() -> PlaybackSnapshot
 }
 
 // MARK: - 判定結果
@@ -136,4 +137,11 @@ public struct NowPlaying: Sendable, Equatable {
     public var isPlaying: Bool
     /// まだ記録対象の可能性があるか（シーク等で外れたらfalse）
     public var isEligible: Bool
+
+    public init(playID: UUID, track: TrackInfo, isPlaying: Bool, isEligible: Bool) {
+        self.playID = playID
+        self.track = track
+        self.isPlaying = isPlaying
+        self.isEligible = isEligible
+    }
 }

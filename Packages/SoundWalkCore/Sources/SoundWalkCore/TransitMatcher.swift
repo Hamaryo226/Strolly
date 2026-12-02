@@ -31,6 +31,7 @@ public struct RailNetwork: Sendable {
     public let stationNames: [String?]
     /// 節点ごとの、つながっている辺の番号
     let adjacency: [[Int]]
+    private let edgeIndex: RailEdgeIndex?
 
     public var isEmpty: Bool { edges.isEmpty }
 
@@ -95,6 +96,7 @@ public struct RailNetwork: Sendable {
         self.nodes = nodes
         self.edges = edges
         self.adjacency = adjacency
+        self.edgeIndex = RailEdgeIndex(nodes: nodes, edges: edges)
         self.stations = stations
         self.stationNames = stationNames.count == stations.count ? stationNames : Array(repeating: nil, count: stations.count)
     }
@@ -121,7 +123,7 @@ public struct RailNetwork: Sendable {
     }
 
     /// 線路の上の位置（辺の番号と、辺の始点からの割合）
-    struct Position {
+    struct Position: Equatable {
         let edge: Int
         let fraction: Double
         let point: GeoPoint
@@ -129,38 +131,35 @@ public struct RailNetwork: Sendable {
     }
 
     /// p に最も近い線路の上の点
-    func nearest(to p: GeoPoint) -> Position? {
+    func nearest(to p: GeoPoint, within radius: Double = .infinity) -> Position? {
+        guard radius >= 0 else { return nil }
         var best: Position?
         let plane = Geo.Plane(origin: p)
-        for (k, edge) in edges.enumerated() {
-            let a = nodes[edge.a], b = nodes[edge.b]
-            let pa = plane.xy(a), pb = plane.xy(b)
-            let dx = pb.x - pa.x, dy = pb.y - pa.y
-            let lengthSquared = dx * dx + dy * dy
-            let f = lengthSquared == 0 ? 0 : min(max((-pa.x * dx - pa.y * dy) / lengthSquared, 0), 1)
-            let x = pa.x + dx * f, y = pa.y + dy * f
-            let d = hypot(x, y)
-            if best == nil || d < best!.distance {
-                best = Position(edge: k, fraction: f, point: a.interpolated(to: b, fraction: f), distance: d)
+        forEachCandidate(near: p, plane: plane, radius: radius) { edge in
+            let (fraction, distance) = project(edge, in: plane)
+            guard radius == .infinity || distance <= radius else { return }
+            if let current = best {
+                guard distance < current.distance || (distance == current.distance && edge < current.edge) else { return }
             }
+            best = position(on: edge, fraction: fraction, distance: distance)
         }
         return best
     }
 
     /// p に近い線路の上の点を、近い順に count 個（線路1本につき1つ）
-    func nearest(to p: GeoPoint, count: Int) -> [Position] {
+    func nearest(to p: GeoPoint, count: Int, within radius: Double = .infinity) -> [Position] {
+        guard radius >= 0 else { return [] }
         let plane = Geo.Plane(origin: p)
         var found: [Position] = []
-        for (k, edge) in edges.enumerated() {
-            let a = nodes[edge.a], b = nodes[edge.b]
-            let pa = plane.xy(a), pb = plane.xy(b)
-            let dx = pb.x - pa.x, dy = pb.y - pa.y
-            let lengthSquared = dx * dx + dy * dy
-            let f = lengthSquared == 0 ? 0 : min(max((-pa.x * dx - pa.y * dy) / lengthSquared, 0), 1)
-            let d = hypot(pa.x + dx * f, pa.y + dy * f)
-            found.append(Position(edge: k, fraction: f, point: a.interpolated(to: b, fraction: f), distance: d))
+        forEachCandidate(near: p, plane: plane, radius: radius) { edge in
+            let (fraction, distance) = project(edge, in: plane)
+            guard radius == .infinity || distance <= radius else { return }
+            found.append(position(on: edge, fraction: fraction, distance: distance))
         }
-        found.sort { $0.distance < $1.distance }
+        found.sort {
+            if $0.distance == $1.distance { return $0.edge < $1.edge }
+            return $0.distance < $1.distance
+        }
         // 同じ所（つながった辺の端どうし）を重ねて数えない
         var result: [Position] = []
         for position in found where !result.contains(where: { $0.point.distance(to: position.point) < 15 }) {
@@ -168,6 +167,29 @@ public struct RailNetwork: Sendable {
             if result.count == count { break }
         }
         return result
+    }
+
+    private func forEachCandidate(near point: GeoPoint, plane: Geo.Plane, radius: Double, _ visit: (Int) -> Void) {
+        if let candidates = edgeIndex?.candidates(near: point, plane: plane, radius: radius) {
+            for candidate in candidates { visit(candidate.edge) }
+        } else {
+            for edge in edges.indices { visit(edge) }
+        }
+    }
+
+    private func project(_ index: Int, in plane: Geo.Plane) -> (fraction: Double, distance: Double) {
+        let edge = edges[index]
+        let a = plane.xy(nodes[edge.a]), b = plane.xy(nodes[edge.b])
+        let dx = b.x - a.x, dy = b.y - a.y
+        let lengthSquared = dx * dx + dy * dy
+        let fraction = lengthSquared == 0 ? 0 : min(max((-a.x * dx - a.y * dy) / lengthSquared, 0), 1)
+        return (fraction, hypot(a.x + dx * fraction, a.y + dy * fraction))
+    }
+
+    private func position(on index: Int, fraction: Double, distance: Double) -> Position {
+        let edge = edges[index]
+        return Position(edge: index, fraction: fraction,
+                        point: nodes[edge.a].interpolated(to: nodes[edge.b], fraction: fraction), distance: distance)
     }
 
     /// p から線路までの距離（m）
@@ -521,11 +543,14 @@ public struct TransitMatcher: Sendable {
     ///   乗っている間を続けて見分けるのに使う。線路に合わせるのは曲の時間の分だけ
     public func match(_ route: PlayRoute, rails: some RailNetworkProvider,
                       using router: some LegRouter, context: [TimedCoordinate] = []) async -> TransitMatchResult {
+        let cancelled = TransitMatchResult(route: route, matchedLegs: 0, totalLegs: 0, railStretches: 0)
+        guard !Task.isCancelled else { return cancelled }
         let loaded = await railNetwork(for: route, rails: rails, context: context)
         let network = loaded.network
         var segments: [RouteSegment] = []
         var matched = 0, total = 0, railCount = 0
         for segment in route.segments {
+            guard !Task.isCancelled else { return cancelled }
             var points: [TimedCoordinate] = []
             var cursor = 0
             let start = segment.points.first?.timestamp ?? .distantPast
@@ -535,12 +560,14 @@ public struct TransitMatcher: Sendable {
                     .compactMap { clip($0, to: segment.points) }
             } ?? []
             for stretch in stretches where stretch.range.lowerBound >= cursor {
+                guard !Task.isCancelled else { return cancelled }
                 // 乗る前に歩いた所
                 if stretch.range.lowerBound > cursor {
                     // 曲の始まりから歩いた所は、曲の前の位置も使って道を決める
                     let walked = await roadMatcher.match(points: Array(segment.points[cursor...stretch.range.lowerBound]),
                                                          using: router,
                                                          context: cursor == 0 ? context.filter { $0.timestamp < start } : [])
+                    guard !Task.isCancelled else { return cancelled }
                     append(walked.points, to: &points)
                     matched += walked.matched
                     total += walked.total
@@ -556,6 +583,7 @@ public struct TransitMatcher: Sendable {
                 let walked = await roadMatcher.match(
                     points: Array(segment.points[cursor...]), using: router,
                     context: context.filter { $0.timestamp > end || (cursor == 0 && $0.timestamp < start) })
+                guard !Task.isCancelled else { return cancelled }
                 append(walked.points, to: &points)
                 matched += walked.matched
                 total += walked.total
@@ -568,6 +596,7 @@ public struct TransitMatcher: Sendable {
             }
             segments.append(RouteSegment(songStartMs: segment.songStartMs, songEndMs: segment.songEndMs, points: points))
         }
+        guard !Task.isCancelled else { return cancelled }
         return TransitMatchResult(route: PlayRoute(segments: segments, hasApproximateEdges: route.hasApproximateEdges),
                                   matchedLegs: matched, totalLegs: total, railStretches: railCount,
                                   railsUnavailable: loaded.failed)
@@ -586,12 +615,16 @@ public struct TransitMatcher: Sendable {
     /// 候補の区間がある範囲（少し広げる）の線路の網
     private func railNetwork(for route: PlayRoute, rails: some RailNetworkProvider,
                              context: [TimedCoordinate]) async -> (network: RailNetwork?, failed: Bool) {
-        let candidates = route.segments.flatMap { segment in
+        var candidates: [GeoPoint] = []
+        for segment in route.segments {
+            guard !Task.isCancelled else { return (nil, false) }
             let points = extended(segment.points, context: context)
             let fast = candidateRanges(points)
-            return (fast + stationRideRanges(points, excluding: fast)).flatMap { points[$0].map(\.coordinate) }
+            for range in fast + stationRideRanges(points, excluding: fast) {
+                candidates.append(contentsOf: points[range].lazy.map(\.coordinate))
+            }
         }
-        guard let first = candidates.first else { return (nil, false) }
+        guard !Task.isCancelled, let first = candidates.first else { return (nil, false) }
         var south = first.latitude, north = first.latitude, west = first.longitude, east = first.longitude
         for p in candidates {
             south = min(south, p.latitude); north = max(north, p.latitude)
@@ -601,6 +634,7 @@ public struct TransitMatcher: Sendable {
         let margin = config.maxEndpointOffset + 100
         let dLat = margin / 111_320
         let dLon = margin / (111_320 * max(cos(first.latitude * .pi / 180), 0.1))
+        guard !Task.isCancelled else { return (nil, false) }
         do {
             let network = try await rails.network(
                 southWest: GeoPoint(latitude: south - dLat, longitude: west - dLon),
@@ -658,18 +692,21 @@ public struct TransitMatcher: Sendable {
               let from = network.nearest(to: end.coordinate), let to = network.nearest(to: start.coordinate),
               let path = network.path(from: from, to: to) else { return nil }
         let straight = end.coordinate.distance(to: start.coordinate)
-        guard Geo.length(path) <= max(straight * config.maxDetourRatio, straight + config.maxDetourExtra) else { return nil }
+        let prepared = Geo.PreparedPath(path)
+        guard prepared.length <= max(straight * config.maxDetourRatio, straight + config.maxDetourExtra) else { return nil }
         // 間の点が線路沿いの道のりの近くにある（駅に止まっていた点は駅の線路の近く）
         let inner = gap.dropFirst().dropLast()
+        let projections = path.count >= 2 ? inner.map { prepared.project($0.coordinate) } : []
         if !inner.isEmpty, path.count >= 2 {
-            guard followsRails(Array(inner), along: path,
+            guard followsRails(inner, projections: projections[...],
                                limits: (config.bridgeMedianOffset, config.bridgeP80Offset)) else { return nil }
         }
         // 線路沿いの道のりに、間の点の時刻を付ける（両端は前後の区間の端と同じ時刻・位置）
         var middle: [TimedCoordinate] = []
-        if path.count >= 2, Geo.length(path) > 1 {
+        if path.count >= 2, prepared.length > 1 {
             let leg = [end] + inner + [start]
-            middle = roadMatcher.retime(Array(leg), along: path)
+            middle = roadMatcher.retime(leg, along: prepared,
+                                        projectedProgress: [0] + projections.map { $0.along } + [prepared.length])
         }
         var joined = first.points
         for p in middle + second.points {
@@ -699,9 +736,12 @@ public struct TransitMatcher: Sendable {
             let net = leg[0].coordinate.distance(to: leg[leg.count - 1].coordinate)
             let ridingKnown = motion.map { $0.isRiding(from: leg[0].timestamp, to: leg[leg.count - 1].timestamp) } ?? false
             guard ridingKnown || net / max(duration, 1) >= config.minRideSpeed,
-                  let path = railPath(for: leg, network: network),
-                  leg.count <= 2 || followsRails(leg, along: path) else { return nil }
-            return RailStretch(range: trimmed, points: roadMatcher.retime(leg, along: path))
+                  let path = railPath(for: leg, network: network) else { return nil }
+            let prepared = Geo.PreparedPath(path)
+            let projections = leg.count > 2 ? leg.map { prepared.project($0.coordinate) } : nil
+            if let projections, !followsRails(leg[...], projections: projections[...]) { return nil }
+            return RailStretch(range: trimmed, points: roadMatcher.retime(leg, along: prepared,
+                               projectedProgress: projections?.map { $0.along }))
         }
     }
 
@@ -711,19 +751,26 @@ public struct TransitMatcher: Sendable {
         ranges.flatMap { range -> [RailStretch] in
             let leg = Array(points[range])
             guard let path = railPath(for: leg, network: network) else { return [] }
+            let prepared = Geo.PreparedPath(path)
             // 地下鉄で GPS が届かず点が少ないときは、両端が線路の近くにあればよい（railPath で確かめ済み）
-            if leg.count <= 2 || followsRails(leg, along: path) {
-                return [RailStretch(range: range, points: roadMatcher.retime(leg, along: path))]
+            if leg.count <= 2 {
+                return [RailStretch(range: range, points: roadMatcher.retime(leg, along: prepared))]
+            }
+            let projections = leg.map { prepared.project($0.coordinate) }
+            if followsRails(leg[...], projections: projections[...]) {
+                return [RailStretch(range: range, points: roadMatcher.retime(leg, along: prepared,
+                                    projectedProgress: projections.map { $0.along }))]
             }
             // 全体では外れても、GPS の揺れがひどかった所（深い切り通し・駅の屋根の下など）だけのせいかもしれない。
             // 線路沿いにおよそ `chunkLength` ごとに分けて確かめ、線路に沿っている所だけを電車の区間にする
-            return chunkedStretches(leg, offset: range.lowerBound, along: path)
+            return chunkedStretches(leg, offset: range.lowerBound, along: prepared, projections: projections)
         }
     }
 
     /// 区間を線路沿いの道のりで分けて確かめ、線路に沿っている所が続く範囲を電車の区間にする
-    private func chunkedStretches(_ leg: [TimedCoordinate], offset: Int, along path: [GeoPoint]) -> [RailStretch] {
-        let along = Geo.isotonic(leg.map { Geo.project($0.coordinate, onto: path).along })
+    private func chunkedStretches(_ leg: [TimedCoordinate], offset: Int, along path: Geo.PreparedPath,
+                                  projections: [Geo.Projection]) -> [RailStretch] {
+        let along = Geo.isotonic(projections.map { $0.along })
         // 区切り: 前の区切りから線路沿いに chunkLength 進んだ点
         var cuts = [0]
         for k in 1..<leg.count where along[k] - along[cuts[cuts.count - 1]] >= config.chunkLength { cuts.append(k) }
@@ -733,12 +780,13 @@ public struct TransitMatcher: Sendable {
             }
             cuts.append(leg.count - 1)
         }
-        var good = zip(cuts, cuts.dropFirst()).map { a, b in followsRails(Array(leg[a...b]), along: path) }
+        var good = zip(cuts, cuts.dropFirst()).map { a, b in followsRails(leg[a...b], projections: projections[a...b]) }
         // 前後とも線路に沿っている所にはさまれた外れた所は、乗っている途中で GPS が乱れただけ（速く動き続けていて、
         // 途中で降りられない）。線路から大きく離れていなければ（並行して離れていく道路でなければ）電車の区間に入れる
         if let firstGood = good.firstIndex(of: true), let lastGood = good.lastIndex(of: true), firstGood < lastGood {
             for k in firstGood...lastGood where !good[k] {
-                good[k] = followsRails(Array(leg[cuts[k]...cuts[k + 1]]), along: path,
+                let range = cuts[k]...cuts[k + 1]
+                good[k] = followsRails(leg[range], projections: projections[range],
                                        limits: (config.bridgeMedianOffset, config.bridgeP80Offset))
             }
         }
@@ -753,7 +801,7 @@ public struct TransitMatcher: Sendable {
             if along[b] - along[a] >= config.minDistance,
                let sub = Self.subpath(path, from: along[a], to: along[b]), sub.count >= 2 {
                 stretches.append(RailStretch(range: (offset + a)...(offset + b),
-                                             points: roadMatcher.retime(Array(leg[a...b]), along: sub)))
+                                             points: roadMatcher.retime(Array(leg[a...b]), along: Geo.PreparedPath(sub))))
             }
             k = j + 1
         }
@@ -761,24 +809,23 @@ public struct TransitMatcher: Sendable {
     }
 
     /// 道のりの s0 から s1 までの部分
-    static func subpath(_ path: [GeoPoint], from s0: Double, to s1: Double) -> [GeoPoint]? {
+    private static func subpath(_ path: Geo.PreparedPath, from s0: Double, to s1: Double) -> [GeoPoint]? {
         guard s1 > s0 else { return nil }
-        var result = [Geo.point(on: path, at: s0)]
-        var acc = 0.0
-        for (p, q) in zip(path, path.dropFirst()) {
-            acc += p.distance(to: q)
-            if acc > s0 && acc < s1 { result.append(q) }
+        var result = [path.point(at: s0)]
+        for index in path.points.indices.dropFirst() {
+            let distance = path.distance(atVertex: index)
+            if distance > s0 && distance < s1 { result.append(path.points[index]) }
         }
-        result.append(Geo.point(on: path, at: s1))
+        result.append(path.point(at: s1))
         return result
     }
 
     /// 点が線路沿いの道のりに沿っているか（電車か、並行する道路の車・バスか）。
     /// 一つひとつの点ではなく、点の離れ方の中央値と8割の所で見る（電車の中の GPS の揺れ・飛びに強い）
     /// - Parameter limits: 離れ方の上限（中央値・8割）。nil なら電車とみなす条件（乗り物と分かっていれば少し緩く）
-    func followsRails(_ leg: [TimedCoordinate], along path: [GeoPoint],
-                      limits: (median: Double, p80: Double)? = nil) -> Bool {
-        let offsets = leg.map { Geo.project($0.coordinate, onto: path).distance }.sorted()
+    private func followsRails(_ leg: ArraySlice<TimedCoordinate>, projections: ArraySlice<Geo.Projection>,
+                              limits: (median: Double, p80: Double)? = nil) -> Bool {
+        let offsets = projections.map { $0.distance }.sorted()
         guard !offsets.isEmpty else { return false }
         let median = offsets[offsets.count / 2]
         let p80 = offsets[min(offsets.count - 1, Int(Double(offsets.count) * 0.8))]
@@ -796,15 +843,13 @@ public struct TransitMatcher: Sendable {
         var anchors: [RailNetwork.Position] = []
         // 両端は、近い線路をいくつか試す。乗り降りするのは乗り換え駅が多く、いちばん近いのが別の路線
         // （町田の小田急、長津田の田園都市線、中山のグリーンライン）や車庫の線路で、つながらないことがある
-        let firsts = network.nearest(to: leg[0].coordinate, count: config.endpointCandidates)
-            .filter { $0.distance <= config.maxEndpointOffset }
-        let lasts = network.nearest(to: leg[leg.count - 1].coordinate, count: config.endpointCandidates)
-            .filter { $0.distance <= config.maxEndpointOffset }
+        let firsts = network.nearest(to: leg[0].coordinate, count: config.endpointCandidates, within: config.maxEndpointOffset)
+        let lasts = network.nearest(to: leg[leg.count - 1].coordinate, count: config.endpointCandidates, within: config.maxEndpointOffset)
         guard let first = firsts.first, let last = lasts.first else { return nil }
         anchors.append(first)
         var lastAnchor = leg[0].coordinate
         for p in leg.dropFirst().dropLast() where p.coordinate.distance(to: lastAnchor) >= config.anchorSpacing {
-            guard let position = network.nearest(to: p.coordinate), position.distance <= config.anchorRadius
+            guard let position = network.nearest(to: p.coordinate, within: config.anchorRadius)
             else { continue }
             anchors.append(position)
             lastAnchor = p.coordinate
@@ -899,7 +944,8 @@ public struct TransitMatcher: Sendable {
                 result.outcome = result.railCoverage > 0 ? .partlyRail : .noRailPath
                 return result
             }
-            let offsets = leg.map { Geo.project($0.coordinate, onto: path).distance }.sorted()
+            let prepared = Geo.PreparedPath(path)
+            let offsets = leg.map { prepared.project($0.coordinate).distance }.sorted()
             result.medianOffset = offsets[offsets.count / 2]
             result.p80Offset = offsets[min(offsets.count - 1, Int(Double(offsets.count) * 0.8))]
             result.outcome = result.railCoverage > 0 ? .partlyRail : .notAlongRails

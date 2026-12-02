@@ -5,7 +5,26 @@ import Foundation
 public enum LineSimplifier {
     /// toleranceMeters より線からずれない点は省く（先頭と末尾は必ず残す）
     public static func simplify(_ points: [GeoPoint], toleranceMeters: Double) -> [GeoPoint] {
+        simplify(points, toleranceMeters: toleranceMeters, checkCancellation: {})
+    }
+
+    public static func simplify(_ points: [GeoPoint], toleranceMeters: Double, checkCancellation: () throws -> Void) rethrows -> [GeoPoint] {
+        try checkCancellation()
         guard points.count > 2, toleranceMeters > 0 else { return points }
-        return Geo.douglasPeucker(points, tolerance: toleranceMeters).map { points[$0] }
+        return try simplifiedPoints(points[...], toleranceMeters: toleranceMeters, checkCancellation: checkCancellation)
+    }
+
+    public static func simplify(_ points: ArraySlice<GeoPoint>, toleranceMeters: Double,
+                                checkCancellation: () throws -> Void) rethrows -> [GeoPoint] {
+        try checkCancellation()
+        guard points.count > 2, toleranceMeters > 0 else { return Array(points) }
+        return try simplifiedPoints(points, toleranceMeters: toleranceMeters, checkCancellation: checkCancellation)
+    }
+
+    private static func simplifiedPoints(_ points: ArraySlice<GeoPoint>, toleranceMeters: Double,
+                                         checkCancellation: () throws -> Void) rethrows -> [GeoPoint] {
+        return try Geo.douglasPeucker(points, tolerance: toleranceMeters, checkCancellation: checkCancellation).map {
+            points[points.startIndex + $0]
+        }
     }
 }

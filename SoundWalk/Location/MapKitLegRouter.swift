@@ -6,8 +6,8 @@ import SoundWalkCore
 /// 経路検索ではAppleの地図サービスに区間の始点と終点の座標を送る（設定画面で説明している）。
 /// MKDirections は短時間に呼びすぎると `loadingThrottled` になるので、間隔を空けて1件ずつ呼ぶ。
 actor MapKitLegRouter: LegRouter {
-    private var lastRequestAt = Date.distantPast
-    private let minimumInterval: TimeInterval = 1.0
+    private let clock = ContinuousClock()
+    private var nextRequestAt: ContinuousClock.Instant?
     private let maxAttempts = 3
 
     func route(from start: GeoPoint, to end: GeoPoint) async throws -> [GeoPoint]? {
@@ -21,9 +21,12 @@ actor MapKitLegRouter: LegRouter {
 
     private func request(from start: GeoPoint, to end: GeoPoint, alternates: Bool) async throws -> [[GeoPoint]] {
         for attempt in 0..<maxAttempts {
-            let wait = minimumInterval - Date().timeIntervalSince(lastRequestAt)
-            if wait > 0 { try await Task.sleep(for: .seconds(wait)) }
-            lastRequestAt = Date()
+            // 待っている間にも別の呼び出しが始められるため、起きたところで間隔を確認し直す。
+            while let deadline = nextRequestAt, deadline > clock.now {
+                try await clock.sleep(until: deadline)
+            }
+            try Task.checkCancellation()
+            nextRequestAt = clock.now.advanced(by: .seconds(1))
 
             let request = MKDirections.Request()
             request.source = MKMapItem(placemark: MKPlacemark(coordinate: start.clCoordinate))
@@ -32,7 +35,9 @@ actor MapKitLegRouter: LegRouter {
             request.requestsAlternateRoutes = alternates
 
             do {
-                let response = try await MKDirections(request: request).calculate()
+                let directions = await WalkingDirectionsRequest(MKDirections(request: request))
+                let response = try await directions.calculate()
+                try Task.checkCancellation()
                 return response.routes.compactMap { route in
                     let polyline = route.polyline
                     guard polyline.pointCount >= 2 else { return nil }
@@ -49,6 +54,44 @@ actor MapKitLegRouter: LegRouter {
             }
         }
         return []
+    }
+}
+
+/// 経路検索を止めるときは MapKit の完了を待たずに呼び出し側も解放する。
+@MainActor
+private final class WalkingDirectionsRequest {
+    private let directions: MKDirections
+    private var continuation: CheckedContinuation<MKDirections.Response, any Error>?
+
+    init(_ directions: MKDirections) { self.directions = directions }
+
+    func calculate() async throws -> MKDirections.Response {
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                self.continuation = continuation
+                directions.calculate { [weak self] response, error in
+                    Task { @MainActor in self?.finish(response, error: error) }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in self.cancel() }
+        }
+    }
+
+    private func finish(_ response: MKDirections.Response?, error: (any Error)?) {
+        guard let continuation else { return }
+        self.continuation = nil
+        if let error { continuation.resume(throwing: error) }
+        else if let response { continuation.resume(returning: response) }
+        else { continuation.resume(throwing: MKError(.directionsNotFound)) }
+    }
+
+    private func cancel() {
+        guard let continuation else { return }
+        self.continuation = nil
+        directions.cancel()
+        continuation.resume(throwing: CancellationError())
     }
 }
 

@@ -1,7 +1,7 @@
 # Music zoom navigation regression tests
 
-This standalone fixture compiles `SoundWalk/Views/MusicZoom.swift` and
-`MusicZoomNavigation.swift` directly. Only album/catalog content is replaced.
+This standalone fixture compiles `SoundWalk/Views/MusicZoom.swift` directly.
+Only album/catalog content is replaced.
 No Apple Music account or network connection is needed.
 
 From the repository root, choose an available simulator UDID, then run:
@@ -14,12 +14,9 @@ xcodebuild -project /tmp/MusicZoomRegression/MusicZoomRegression.xcodeproj \
   -derivedDataPath /tmp/MusicZoomRegression/build test
 ```
 
-The live-scroll tests use the DEBUG-only `--music-zoom-slow-test` launch argument
-so the return overlay lasts three seconds. They require a real change in scroll
-offset **during an interacting scroll phase while that overlay is present**.
-Layout changes when a page reappears do not count. Vertical and horizontal source
-lists are checked, along with cancellation, nested navigation and repeated returns.
-The normal animation duration remains 0.32 seconds or less after releasing a swipe.
+The artwork tests exercise SwiftUI's zoom transition and its interactive return.
+They check scroll position and scrolling after a return in vertical and horizontal
+lists, as well as cancellation, nested navigation, and repeated returns.
 
 Screenshots are attached to the test result. Physical-device feel and real catalog
 artwork still need device verification.

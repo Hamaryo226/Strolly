@@ -1,4 +1,5 @@
 import Foundation
+import MusicKit
 import SoundWalkCore
 
 /// アルバム（シングル・コンピレーションも）のページに出すもの
@@ -44,13 +45,17 @@ struct MusicAlbum: Sendable, Equatable {
     var artworkBackground: [Double]? = nil
     /// まだ発売されていない（近日リリース）
     var isUpcoming = false
+    /// ライブラリの画像は MusicKit の ArtworkImage で描く。
+    var libraryArtwork: MusicKit.Artwork? = nil
+    var isFromLibrary = false
+    /// Library tracks and imported singles must keep their MusicKit playback items with the open page.
+    var playbackTracks: [MusicKit.Track]? = nil
 
     var year: String? { releaseDate.map { String($0.prefix(4)) } }
-    var hasManyDiscs: Bool { Set(tracks.map(\.disc)).count > 1 }
 }
 
 /// アルバムのページの下の段（`AppleMusicCatalog.albumShelves`）
-struct AlbumShelves {
+struct AlbumShelves: Equatable {
     var moreByArtist: [MusicShelfItem] = []
     var appearsOn: [MusicShelfItem] = []
     var related: [MusicShelfItem] = []
@@ -68,13 +73,29 @@ struct ArtistPageContent: Sendable, Equatable {
     let name: String
     let imageURL: URL?
     let topTracks: [TopTrack]?
-    let albums: [AlbumSummary]?
+    var albums: [AlbumSummary]?
     /// ジャンル（「i」のシートに出す）
     var genres: [String] = []
     /// 紹介文（「i」のシートに出す。ないアーティストも多い）
     var notes: String? = nil
     /// Apple Music が写真ごとに決めている背景の色（sRGB の 0〜1）。ページの背景の色に使う
     var artworkBackground: [Double]? = nil
+    var libraryArtwork: MusicKit.Artwork? = nil
+    let albumSession = UUID()
+    var albumRevision = 0
+    var albumContinuation: ArtistAlbumContinuation? = nil
+}
+
+struct ArtistAlbumContinuation: Sendable, Equatable {
+    let id = UUID()
+    let load: @MainActor @Sendable () async throws -> ArtistAlbumBatch
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+}
+
+struct ArtistAlbumBatch: Sendable {
+    let albums: [AlbumSummary]
+    let continuation: ArtistAlbumContinuation?
 }
 
 /// アーティストのページに並べる作品（中身は開いたときに読む）
@@ -89,6 +110,8 @@ struct AlbumSummary: Sendable, Equatable, Identifiable, Hashable {
     var isExplicit = false
     /// 参加作品では、ページを開いているアーティストではなく作品のアーティストを添える
     var artistName: String? = nil
+    var libraryArtwork: MusicKit.Artwork? = nil
+    var isFromLibrary = false
 
     var year: String? { releaseDate.map { String($0.prefix(4)) } }
 }
