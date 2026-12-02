@@ -101,6 +101,26 @@ final class PlaceMemoryCatalogTests: XCTestCase {
         }
     }
 
+    func testPlaceCatalogChecksTheRouteContentBeforeReusingASpotlightPoint() throws {
+        try withStore { container in
+            let context = container.mainContext
+            let play = try insertPlay("original", at: now - 9 * day, in: context)
+            play.processedAt = play.observedAt + 30
+            try context.save()
+
+            var points = SpotlightRoutePoints()
+            _ = points.point(for: play.playID, data: play.routeData, revision: play.processedAt)
+            points.save(in: container)
+            XCTAssertEqual(try read(container, version: 1).spots.values.first?.center.latitude, 35)
+
+            let corrected = try route(at: play.observedAt, latitude: 36)
+            play.storeRoute(try JSONEncoder().encode(corrected), decoded: corrected)
+            try context.save()
+            XCTAssertEqual(try read(container, version: 2).spots.values.first?.center.latitude, 36)
+            XCTAssertEqual(SpotlightRoutePoints.load(in: container).matching(play.playID, revision: play.processedAt)?.point?.latitude, 35)
+        }
+    }
+
     func testTimeZoneChangeRecountsDaysUsingExistingVisits() throws {
         try withStore { container in
             let context = container.mainContext

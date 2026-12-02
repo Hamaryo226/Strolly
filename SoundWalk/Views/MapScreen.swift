@@ -468,7 +468,7 @@ struct MapScreen: View {
         .onChange(of: clusterIDs) { if isSheetPresented { syncShownContent() } }
         .onChange(of: selectedID) {
             scrub.position = 0
-            guard let camera = selectedRoute?.route.detailCameraPosition else { return }
+            guard let camera = selectedRoute?.detailCameraPosition else { return }
             // シートが上がるのと同じ速さ・同じ動き方で、ルートをシートの上の空いた所へ映す
             // （地図の下の余白は、シートの高さを測り終えた次の描画で決まるので、その後に動かす）
             moveCamera(to: camera, duration: Self.sheetMotionDuration)
@@ -848,7 +848,7 @@ struct MapScreen: View {
             try? await Task.sleep(for: .milliseconds(120))
             guard count == rotationCount else { return }
             isRotating = false
-            guard !isPlayerUp, let camera = selectedRoute?.route.detailCameraPosition else { return }
+            guard !isPlayerUp, let camera = selectedRoute?.detailCameraPosition else { return }
             withAnimation(.snappy(duration: 0.4)) { position = camera }
         }
     }
@@ -985,7 +985,7 @@ struct MapScreen: View {
                 }
                 .annotationTitles(.hidden)
             }
-            if selected.hasMovement {
+            if selectedRoute.facts.hasMovement {
                 RouteScrubAnnotation(scrub: scrub, route: selectedRoute.route, color: selected.color)
             }
         }
@@ -1121,6 +1121,11 @@ struct MapScreen: View {
         let route: PlayRoute
         let facts: PlayDetailFacts
         let pausePoints: [GeoPoint]
+        let bounds: (southWest: GeoPoint, northEast: GeoPoint)?
+
+        var detailCameraPosition: MapCameraPosition? {
+            bounds.flatMap { PlayRoute.detailCameraPosition(for: $0) }
+        }
     }
 
     private func loadSelectedRoute(_ request: RouteSelection) async {
@@ -1132,7 +1137,7 @@ struct MapScreen: View {
             }
             try Task.checkCancellation()
             return SelectedRoute(request: request, route: route, facts: PlayDetailFacts(route: route),
-                                 pausePoints: route.pausePoints)
+                                 pausePoints: route.pausePoints, bounds: route.bounds)
         }
         guard let selection = try? await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() }),
               !Task.isCancelled, selectionRequest == request else { return }

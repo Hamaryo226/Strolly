@@ -186,8 +186,10 @@ targets:
       - SoundWalk/Views/MapEdgeEffectRemover.swift
       - SoundWalk/Views/MapHistoryUpdate.swift
       - SoundWalk/Views/MapRouteBoundsIndex.swift
+      - SoundWalk/Views/MapRouteCache.swift
       - SoundWalk/Views/MapRouteStrokeGeometry.swift
       - SoundWalk/Views/NearbyRouteArea.swift
+      - SoundWalk/Views/PlayDetailFacts.swift
       - SoundWalk/Views/RecordingTrailStroke.swift
     dependencies:
       - package: SoundWalkCore

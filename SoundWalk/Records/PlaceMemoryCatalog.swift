@@ -95,9 +95,10 @@ struct PlaceMemoryCatalog: Sendable {
             \.playID, \.routeData, \.trackID, \.title, \.artist, \.startedAt, \.observedAt
         ]
         var visits: [Visit] = []
+        let routePoints = SpotlightRoutePoints.load(in: container)
 
         func collect(_ record: TrackPlayRecord) {
-            guard let middle = SpotlightRoutePoints.middle(of: record.routeData),
+            guard let data = record.routeData, let middle = routePoints.resolvedPoint(for: record.playID, data: data),
                   (-90...90).contains(middle.latitude), (-180...180).contains(middle.longitude) else { return }
             // 約150mの升目。経路の展開結果は地点だけ残す。
             let key = "\(Int((middle.latitude * 750).rounded())):\(Int((middle.longitude * 600).rounded()))"
@@ -114,11 +115,8 @@ struct PlaceMemoryCatalog: Sendable {
                 try Task.checkCancellation()
                 try autoreleasepool {
                     let batch = Array(requested[start..<min(start + batchSize, requested.count)])
-                    var descriptor = FetchDescriptor<TrackPlayRecord>(predicate: #Predicate {
-                        batch.contains($0.playID) && $0.statusRaw == processed && $0.observedAt >= since && $0.routeData != nil
-                    })
-                    descriptor.propertiesToFetch = properties
-                    for record in try context.fetch(descriptor) {
+                    let records = try TrackPlayRecord.processedRecords(withIDs: batch, fetching: properties, in: context)
+                    for record in records where record.observedAt >= since {
                         try Task.checkCancellation()
                         collect(record)
                     }

@@ -9,7 +9,6 @@ final class MapRouteCache: @unchecked Sendable {
         let start: GeoPoint?
         let middle: GeoPoint?
         let bounds: (southWest: GeoPoint, northEast: GeoPoint)?
-        let hasMovement: Bool
 
         init(route: PlayRoute, record: MapPlayRecord) throws {
             lines = try route.segments.map { segment in
@@ -26,7 +25,6 @@ final class MapRouteCache: @unchecked Sendable {
             } else {
                 bounds = route.bounds
             }
-            hasMovement = route.distanceMeters >= 1
         }
     }
 
@@ -49,6 +47,8 @@ final class MapRouteCache: @unchecked Sendable {
     }
 
     private static let boundsWriter = DispatchQueue(label: "soundwalk.route-bounds", qos: .utility)
+    private let population = NSCondition()
+    private var loadingIDs: Set<UUID> = []
 
     private let entries: NSCache<NSUUID, Entry> = {
         let cache = NSCache<NSUUID, Entry>()
@@ -114,33 +114,75 @@ final class MapRouteCache: @unchecked Sendable {
             try Task.checkCancellation()
             try autoreleasepool {
                 let range = start..<min(start + batchSize, records.count)
-                let cached = range.map { entry(for: records[$0]) }
-                let missing = zip(range, cached).compactMap { index, entry -> UUID? in
-                    let record = records[index]
-                    if case .noRoute = record.indexedBounds { return nil }
-                    return entry == nil ? record.playID : nil
-                }
-                let models = try Self.routeRecords(missing, in: context)
-                let byID = Dictionary(models.map { ($0.playID, $0) }, uniquingKeysWith: { first, _ in first })
-                for (index, saved) in zip(range, cached) {
+                let batch = try loadBatch(records[range], in: context, using: decoder, bounds: &pendingBounds)
+                for (index, loaded) in zip(range, batch) {
                     try Task.checkCancellation()
-                    let record = records[index]
-                    if let saved {
-                        if let geometry = saved.geometry { try visit(index, record, geometry) }
-                    } else if let model = byID[record.playID], (model.roadMatchedAt ?? model.processedAt) == record.routeVersion {
-                        let geometry = try Self.decode(model.routeData, using: decoder).map { try Geometry(route: $0, record: record) }
-                        if model.routeBoundsSource != model.routeBoundsRevision {
-                            pendingBounds.append(BoundsUpdate(id: record.playID, version: record.routeVersion, bounds: geometry?.bounds))
-                        }
-                        let pointCount = geometry?.lines.reduce(0) { $0 + $1.coordinates.count } ?? 0
-                        let lineCount = geometry?.lines.count ?? 0
-                        entries.setObject(Entry(record: record, geometry: geometry), forKey: record.playID as NSUUID,
-                                          cost: 192 + lineCount * 48 + pointCount * MemoryLayout<CLLocationCoordinate2D>.stride)
-                        if let geometry { try visit(index, record, geometry) }
-                    }
+                    if let geometry = loaded?.geometry { try visit(index, records[index], geometry) }
                 }
             }
         }
+    }
+
+    private func loadBatch(_ records: ArraySlice<MapPlayRecord>, in context: ModelContext,
+                           using decoder: JSONDecoder, bounds: inout [BoundsUpdate]) throws -> [Entry?] {
+        var batch = records.map { entry(for: $0) }
+        let uncached = records.indices.filter { index in
+            guard batch[index - records.startIndex] == nil else { return false }
+            if case .noRoute = records[index].indexedBounds { return false }
+            return true
+        }
+        guard !uncached.isEmpty else { return batch }
+        let missing = try claimUncached(uncached, in: records, batch: &batch)
+        guard !missing.isEmpty else { return batch }
+        let ids = missing.map { records[$0].playID }
+        defer {
+            population.lock()
+            loadingIDs.subtract(ids)
+            population.broadcast()
+            population.unlock()
+        }
+        let models = try Self.routeRecords(ids, in: context)
+        let byID = Dictionary(models.map { ($0.playID, $0) }, uniquingKeysWith: { first, _ in first })
+        for index in missing {
+            try Task.checkCancellation()
+            let record = records[index]
+            guard let model = byID[record.playID], (model.roadMatchedAt ?? model.processedAt) == record.routeVersion else { continue }
+            let geometry = try Self.decode(model.routeData, using: decoder).map { try Geometry(route: $0, record: record) }
+            if model.routeBoundsSource != model.routeBoundsRevision {
+                bounds.append(BoundsUpdate(id: record.playID, version: record.routeVersion, bounds: geometry?.bounds))
+            }
+            let pointCount = geometry?.lines.reduce(0) { $0 + $1.coordinates.count } ?? 0
+            let lineCount = geometry?.lines.count ?? 0
+            let loaded = Entry(record: record, geometry: geometry)
+            entries.setObject(loaded, forKey: record.playID as NSUUID,
+                              cost: 192 + lineCount * 48 + pointCount * MemoryLayout<CLLocationCoordinate2D>.stride)
+            batch[index - records.startIndex] = loaded
+        }
+        return batch
+    }
+
+    // 同じ経路の読み込みだけを待つ。取得・デコード・描画はこのロックの外で進める。
+    private func claimUncached(_ uncached: [Int], in records: ArraySlice<MapPlayRecord>,
+                               batch: inout [Entry?]) throws -> [Int] {
+        population.lock()
+        defer { population.unlock() }
+        var missing = uncached
+        while !missing.isEmpty {
+            try Task.checkCancellation()
+            missing.removeAll { index in
+                let loaded = entry(for: records[index])
+                batch[index - records.startIndex] = loaded
+                return loaded != nil
+            }
+            let ids = missing.lazy.map { records[$0].playID }
+            if loadingIDs.isDisjoint(with: ids) {
+                loadingIDs.formUnion(ids)
+                return missing
+            }
+            // 別のタブへ移った直後も、待機中のタスクがキャンセルを確認できるようにする。
+            _ = population.wait(until: Date(timeIntervalSinceNow: 0.05))
+        }
+        return []
     }
 
     /// レンダリング・検索の結果を待たせず、現在のルートに対応する範囲だけを追記する。
