@@ -4,174 +4,6 @@ import SoundWalkCore
 import SwiftData
 import SwiftUI
 
-/// 集計する期間
-enum ListeningStatsPeriod: String, CaseIterable, Identifiable {
-    case week, month, year, all
-
-    var id: Self { self }
-
-    var label: String {
-        switch self {
-        case .week: return "7日間"
-        case .month: return "30日間"
-        case .year: return "1年"
-        case .all: return "すべて"
-        }
-    }
-
-    /// 期間の始まり（すべては nil）
-    func start(now: Date = Date()) -> Date? {
-        let days: Double
-        switch self {
-        case .week: days = 7
-        case .month: days = 30
-        case .year: days = 365
-        case .all: return nil
-        }
-        return now.addingTimeInterval(-days * 24 * 3600)
-    }
-}
-
-/// 記録した曲からの集計（アプリの記録だけで数える。Apple Music の再生回数とは別）
-struct ListeningStats {
-    /// 1回の記録（集計のあいだに記録が消えても困らないよう、値だけ写しておく）
-    struct Play {
-        let trackID: String
-        let title: String
-        let artist: String
-        let album: String?
-        let artworkURL: URL?
-        let durationMs: Int
-        let distanceMeters: Double
-        let at: Date
-    }
-
-    struct SongRank: Identifiable {
-        var id: String { trackID }
-        let trackID: String
-        let title: String
-        let artist: String
-        let artworkURL: URL?
-        let count: Int
-        let distanceMeters: Double
-    }
-
-    struct ArtistRank: Identifiable {
-        var id: String { name }
-        let name: String
-        let count: Int
-        let songCount: Int
-        /// アーティストのページを探す曲（カタログの曲を優先）と、写真の代わりのジャケット
-        let trackID: String
-        let artworkURL: URL?
-    }
-
-    struct AlbumRank: Identifiable {
-        var id: String { "\(title)\u{1F}\(artist)" }
-        let title: String
-        let artist: String
-        let count: Int
-        let trackID: String
-        let artworkURL: URL?
-    }
-
-    let playCount: Int
-    let listenedMs: Int
-    let distanceMeters: Double
-    let days: Int
-    let songs: [SongRank]
-    let artists: [ArtistRank]
-    let albums: [AlbumRank]
-    /// 歩いた距離の長い曲
-    let walkedSongs: [SongRank]
-    /// この期間に初めて記録した曲（多く聴いた順）
-    let newSongs: [SongRank]
-    /// 時間帯ごと（0〜23時）・曜日ごと（日〜土。Calendar の weekday - 1）の回数
-    let hours: [Int]
-    let weekdays: [Int]
-
-    var isEmpty: Bool { playCount == 0 }
-    var uniqueSongs: Int { songs.count }
-    var uniqueArtists: Int { artists.count }
-    /// 聴いた回数のうち、上位3人のアーティストの割合
-    var topArtistsShare: Double {
-        guard playCount > 0 else { return 0 }
-        return Double(artists.prefix(3).map(\.count).reduce(0, +)) / Double(playCount)
-    }
-
-    /// heardBefore: 期間より前に記録したことのある曲の ID
-    init(plays: [Play], heardBefore: Set<String>) {
-        let calendar = Calendar.current
-        playCount = plays.count
-        listenedMs = plays.map(\.durationMs).reduce(0, +)
-        distanceMeters = plays.map(\.distanceMeters).reduce(0, +)
-        days = Set(plays.map { calendar.startOfDay(for: $0.at) }).count
-
-        // 同じ数なら、最近聴いたほうを上に
-        func latest(_ group: [Play]) -> Date { group.map(\.at).max() ?? .distantPast }
-
-        let bySong = Dictionary(grouping: plays, by: \.trackID)
-        let songRanks = bySong.values.map { group -> (SongRank, Date) in
-            let first = group.first { $0.artworkURL != nil } ?? group[0]
-            return (SongRank(trackID: first.trackID, title: first.title, artist: first.artist, artworkURL: first.artworkURL,
-                             count: group.count, distanceMeters: group.map(\.distanceMeters).reduce(0, +)), latest(group))
-        }
-        songs = songRanks.sorted { ($0.0.count, $0.1) > ($1.0.count, $1.1) }.map(\.0)
-        walkedSongs = songs.filter { $0.distanceMeters >= 1 }.sorted { $0.distanceMeters > $1.distanceMeters }
-        newSongs = songs.filter { !heardBefore.contains($0.trackID) }
-
-        let byArtist = Dictionary(grouping: plays.filter { !$0.artist.isEmpty }, by: \.artist)
-        artists = byArtist.map { name, group -> (ArtistRank, Date) in
-            // その人のいちばん聴いた曲（カタログの曲を優先）
-            let counts = Dictionary(grouping: group, by: \.trackID).sorted {
-                (MusicLinks.isCatalogID($0.key) ? 1 : 0, $0.value.count) > (MusicLinks.isCatalogID($1.key) ? 1 : 0, $1.value.count)
-            }
-            let sample = counts.first?.value.first ?? group[0]
-            return (ArtistRank(name: name, count: group.count, songCount: counts.count, trackID: sample.trackID,
-                               artworkURL: group.lazy.compactMap(\.artworkURL).first), latest(group))
-        }
-        .sorted { ($0.0.count, $0.1) > ($1.0.count, $1.1) }.map(\.0)
-
-        let byAlbum = Dictionary(grouping: plays.filter { !($0.album ?? "").isEmpty }) { "\($0.album ?? "")\u{1F}\($0.artist)" }
-        albums = byAlbum.values.map { group -> (AlbumRank, Date) in
-            let sample = group.first { MusicLinks.isCatalogID($0.trackID) } ?? group[0]
-            return (AlbumRank(title: sample.album ?? "", artist: sample.artist, count: group.count, trackID: sample.trackID,
-                              artworkURL: group.lazy.compactMap(\.artworkURL).first), latest(group))
-        }
-        .sorted { ($0.0.count, $0.1) > ($1.0.count, $1.1) }.map(\.0)
-
-        var hours = Array(repeating: 0, count: 24)
-        var weekdays = Array(repeating: 0, count: 7)
-        for play in plays {
-            hours[calendar.component(.hour, from: play.at)] += 1
-            weekdays[calendar.component(.weekday, from: play.at) - 1] += 1
-        }
-        self.hours = hours
-        self.weekdays = weekdays
-    }
-
-    /// 記録から読む
-    @MainActor
-    static func load(_ period: ListeningStatsPeriod, context: ModelContext) -> ListeningStats {
-        let processed = TrackPlayStatus.processed.rawValue
-        let start = period.start() ?? .distantPast
-        let records = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
-            predicate: #Predicate { $0.statusRaw == processed && $0.observedAt >= start }))) ?? []
-        let plays = records.map {
-            Play(trackID: $0.trackID, title: $0.title, artist: $0.artist, album: $0.album, artworkURL: $0.artworkURL,
-                 durationMs: $0.durationMs, distanceMeters: $0.distanceMeters ?? 0, at: $0.observedAt)
-        }
-        var before = Set<String>()
-        if period != .all {
-            var descriptor = FetchDescriptor<TrackPlayRecord>(
-                predicate: #Predicate { $0.statusRaw == processed && $0.observedAt < start })
-            descriptor.propertiesToFetch = [\.trackID]
-            before = Set(((try? context.fetch(descriptor)) ?? []).map(\.trackID))
-        }
-        return ListeningStats(plays: plays, heardBefore: before)
-    }
-}
-
 /// ランキングの種類（集計のページでは5件まで、「すべて表示」で一覧のページ `ListeningStatsRankingPage`）
 enum StatsRanking: String, Identifiable, Hashable {
     case artists, songs, albums, walked, new
@@ -212,16 +44,38 @@ enum StatsRanking: String, Identifiable, Hashable {
 /// 期間を切り替えると、数字は桁ごとに入れ替わり、グラフと順位は新しい値へ動いて移る。
 /// 曲とアルバムはタップでアルバムのページ、アーティストはタップでアーティストのページへ（長押しでどちらへも）
 struct ListeningStatsView: View {
+    let homeNavigation: HomeNavigation
     var onOpenPlayer: () -> Void = {}
 
     @Environment(\.modelContext) private var context
     @Remembered("period") private var period = ListeningStatsPeriod.week
-    @State private var stats: ListeningStats?
+    @State private var loaded: LoadedStats?
+    @State private var loadFailed = false
+    @State private var retry = 0
     @Remembered("next") private var next: MusicRoute? = nil
     /// 「すべて表示」で開いた一覧
     @Remembered("ranking") private var shownRanking: StatsRanking? = nil
 
+    private struct Request: Equatable {
+        let period: ListeningStatsPeriod
+        let revision: ListeningStatsCache.Revision
+        let calendar: Calendar
+    }
+
+    private struct LoadedStats {
+        let request: Request
+        let stats: ListeningStats
+    }
+
+    private var request: Request {
+        Request(period: period, revision: .init(version: RecordChanges.shared.summaryVersion,
+                                               deletions: RecordChanges.shared.deletions, retry: retry),
+                calendar: .current)
+    }
+
     var body: some View {
+        let request = request
+        let displayed = loaded?.request.revision.deletions == request.revision.deletions ? loaded : nil
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 PageHeading("リスニング分析")
@@ -229,16 +83,20 @@ struct ListeningStatsView: View {
                     ForEach(ListeningStatsPeriod.allCases) { Text($0.label).tag($0) }
                 }
                 .pickerStyle(.segmented)
-                if let stats {
+                if loadFailed {
+                    Button("もう一度読み込む", systemImage: "arrow.clockwise") { retry += 1 }
+                }
+                if let displayed {
+                    let stats = displayed.stats
                     if stats.isEmpty {
                         ContentUnavailableView("この期間の記録はありません", systemImage: "music.note.list",
                                                description: Text("曲を聴きながら歩くと集計されます"))
                             .padding(.top, 40)
                             .transition(.opacity)
                     } else {
-                        content(stats)
+                        content(stats, period: displayed.request.period)
                     }
-                } else {
+                } else if !loadFailed {
                     ProgressView().frame(maxWidth: .infinity).padding(.top, 60)
                 }
             }
@@ -246,37 +104,64 @@ struct ListeningStatsView: View {
             .padding(.bottom, 24)
         }
         .background(Color(uiColor: .systemGroupedBackground))
+        .appBottomBarSafeArea()
         .navigationTitle("リスニング分析")
         .hidesBarTitle()
-        .musicDestination($next, onOpenPlayer: onOpenPlayer)
+        .scopedDestination(item: $next, "next") { MusicPage(route: $0, onOpenPlayer: onOpenPlayer) }
         .scopedDestination(item: $shownRanking, "ranking") { ranking in
-            if let stats {
-                ListeningStatsRankingPage(ranking: ranking, stats: stats, period: period, onOpenPlayer: onOpenPlayer)
+            if let displayed {
+                ListeningStatsRankingPage(ranking: ranking, stats: displayed.stats,
+                                          period: displayed.request.period, onOpenPlayer: onOpenPlayer)
             }
         }
-        .task(id: period) {
-            let loaded = ListeningStats.load(period, context: context)
-            // 初めて読んだときは動かさず、期間を切り替えたときだけ新しい値へ動かす
-            if stats == nil {
-                stats = loaded
-            } else {
-                withAnimation(.snappy(duration: 0.45)) { stats = loaded }
-            }
+        .task(id: request) { await load(request) }
+    }
+
+    private func load(_ request: Request) async {
+        guard !Task.isCancelled, self.request == request else { return }
+        loadFailed = false
+        let now = Date()
+        if let loaded, loaded.request == request, loaded.stats.coversSamePlays(now: now, calendar: request.calendar) {
+            return
         }
-        .task(id: RecordChanges.shared.version) { stats = ListeningStats.load(period, context: context) }
+        if let stats = homeNavigation.listeningStatsCache.result(for: request.period, revision: request.revision,
+                                                                 now: now, calendar: request.calendar) {
+            display(stats, for: request)
+            return
+        }
+        let container = context.container
+        let stats = await RecordPageReader.fetch {
+            try ListeningStats.load(request.period, context: ModelContext(container), now: now, calendar: request.calendar)
+        }
+        guard !Task.isCancelled, self.request == request else { return }
+        guard let stats else {
+            loadFailed = true
+            return
+        }
+        homeNavigation.listeningStatsCache.store(stats, revision: request.revision)
+        display(stats, for: request)
+    }
+
+    private func display(_ stats: ListeningStats, for request: Request) {
+        let result = LoadedStats(request: request, stats: stats)
+        if let loaded, loaded.request.revision.deletions == request.revision.deletions, loaded.request.period != request.period {
+            withAnimation(.snappy(duration: 0.45)) { self.loaded = result }
+        } else {
+            loaded = result
+        }
     }
 
     @ViewBuilder
-    private func content(_ stats: ListeningStats) -> some View {
+    private func content(_ stats: ListeningStats, period: ListeningStatsPeriod) -> some View {
         summary(stats)
         insights(stats)
-        section(.artists, stats)
-        section(.songs, stats)
-        section(.albums, stats)
+        section(.artists, stats, period: period)
+        section(.songs, stats, period: period)
+        section(.albums, stats, period: period)
         timeChart(stats)
         weekdayChart(stats)
-        section(.walked, stats)
-        if period != .all { section(.new, stats) }
+        section(.walked, stats, period: period)
+        if period != .all { section(.new, stats, period: period) }
     }
 
     // MARK: - まとめ
@@ -405,7 +290,7 @@ struct ListeningStatsView: View {
 
     /// 5件まで出し、6件以上あれば「すべて表示」で一覧のページへ
     @ViewBuilder
-    private func section(_ ranking: StatsRanking, _ stats: ListeningStats) -> some View {
+    private func section(_ ranking: StatsRanking, _ stats: ListeningStats, period: ListeningStatsPeriod) -> some View {
         let count = ranking.count(in: stats)
         if count > 0 {
             VStack(alignment: .leading, spacing: 8) {
@@ -455,9 +340,10 @@ struct ListeningStatsRankingPage: View {
             .padding(.bottom, 24)
         }
         .background(Color(uiColor: .systemGroupedBackground))
+        .appBottomBarSafeArea()
         .navigationTitle(ranking.title)
         .hidesBarTitle()
-        .musicDestination($next, onOpenPlayer: onOpenPlayer)
+        .scopedDestination(item: $next, "next") { MusicPage(route: $0, onOpenPlayer: onOpenPlayer) }
     }
 
     /// 「7日間・32曲」と、あれば説明

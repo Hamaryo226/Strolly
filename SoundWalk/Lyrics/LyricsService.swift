@@ -1,50 +1,6 @@
 import Foundation
 import SoundWalkCore
 
-/// 再生位置に合わせて出す歌詞（時刻付き）の1行。text が空なら間奏（前奏）
-struct LyricLine: Equatable, Sendable, Identifiable, Codable {
-    let id: Int
-    /// この行が始まる曲内位置（ミリ秒）
-    let ms: Int
-    let text: String
-    /// 文字（単語）ごとの歌っている時間。Apple Music の音節の時刻が分かるときだけ。分かれば塗りを歌に合わせる
-    var words: [LyricWord] = []
-    /// 文字ごとの塗りの時刻（text の文字と同じ数。`LyricsService.timeline` で決める）
-    var spans: [LyricTiming.Span] = []
-    /// 後ろで重ねて歌う声（Apple Music の歌詞だけ。本文の下に小さく出す）。なければ空
-    var background = ""
-    /// background の文字ごとの塗りの時刻
-    var backgroundSpans: [LyricTiming.Span] = []
-    /// background の単語ごとの時刻（分かるときだけ）
-    var backgroundWords: [LyricWord] = []
-    /// デュエットの2人目が歌う行（画面いっぱいの歌詞では右に寄せる。Apple Music の歌詞だけ）
-    var isSecondVoice = false
-    /// 歌い終わる曲内位置（ミリ秒）。分からなければ nil（次の行まで）
-    var endMs: Int?
-    /// 文字ごとに、どの音節（words の番号）から来たか（text の文字と同じ数。音節の時刻がなければ空・合わない文字は -1）。
-    /// 長く伸ばして歌う単語を光らせるのに使う
-    var syllables: [Int] = []
-    /// 行全体を一度に明るくする（取得元を問わず、行ごとの時刻しかない歌詞は塗り進めない）
-    var highlightsWholeLine = false
-    /// 訳と、読み（ローマ字など。Apple Music の歌詞だけ）
-    var translation: String?
-    var transliteration: String?
-
-    var isInterlude: Bool { text.isEmpty }
-    /// 音節ごとの時刻が分かる行（塗りに合わせて文字を浮かせ、長く伸ばす単語を光らせる）
-    var isSyllableTimed: Bool { syllables.count == text.count && syllables.contains { $0 >= 0 } }
-    /// 保存済みの推定spansがあっても、元の単語時刻がなければ塗りを有効にしない。
-    var hasWordTiming: Bool {
-        !highlightsWholeLine && LyricTiming.hasTimedWords(words) && spans.count == text.count
-    }
-    var hasBackgroundWordTiming: Bool {
-        LyricTiming.hasTimedWords(backgroundWords) && backgroundSpans.count == background.count
-    }
-}
-
-/// 1文字（1単語）の歌っている時間
-typealias LyricWord = LyricTiming.Word
-
 enum LyricsSettings {
     static let key = "lyricsEnabled"
     static let onMapKey = "lyricsOnMapEnabled"
@@ -66,7 +22,28 @@ enum LyricsSettings {
 actor LyricsService {
     static let shared = LyricsService()
 
-    private var cache: [String: [LyricLine]?] = [:]
+    private final class CachedLyrics {
+        let lines: [LyricLine]?
+        init(_ lines: [LyricLine]?) { self.lines = lines }
+
+        var cost: Int {
+            (lines ?? []).reduce(1) { total, line in
+                let text = line.text.utf8.count + line.background.utf8.count
+                    + (line.translation?.utf8.count ?? 0) + (line.transliteration?.utf8.count ?? 0)
+                let words = (line.words.count + line.backgroundWords.count) * MemoryLayout<LyricWord>.stride
+                let spans = (line.spans.count + line.backgroundSpans.count) * MemoryLayout<LyricTiming.Span>.stride
+                return total + MemoryLayout<LyricLine>.stride + text + words + spans
+                    + line.syllables.count * MemoryLayout<Int>.stride
+            }
+        }
+    }
+
+    private let cache: NSCache<NSString, CachedLyrics> = {
+        let cache = NSCache<NSString, CachedLyrics>()
+        cache.countLimit = 64
+        cache.totalCostLimit = 4 * 1024 * 1024
+        return cache
+    }()
     /// 探している途中の曲（同じ曲をいくつもの所から同時に探しても、問い合わせは1回）
     private var inFlight: [String: Task<[LyricLine]??, Never>] = [:]
     private var cacheGeneration = 0
@@ -75,14 +52,16 @@ actor LyricsService {
         "apple:\(AppleMusicWebSettings.revision):\(AppleMusicWebSettings.lyricsEnabled):\(trackID)"
     }
 
-    func cached(for track: TrackInfo) -> [LyricLine]?? { cache[cacheKey(track.id)] }
+    func cached(for track: TrackInfo) -> [LyricLine]?? {
+        cache.object(forKey: cacheKey(track.id) as NSString).map(\.lines)
+    }
 
     /// 認証・設定の更新時に、記憶と取得中の要求をリセットする。
     func clearCache() {
         cacheGeneration += 1
         inFlight.values.forEach { $0.cancel() }
         inFlight = [:]
-        cache = [:]
+        cache.removeAllObjects()
     }
 
     /// 通信できず分からなかったときに探し直すまでの待ち（秒）。だんだん長くする
@@ -91,23 +70,28 @@ actor LyricsService {
     /// 見つかるか、見つからないと分かるまで探す（通信できなかったときは少し待って探し直す）。
     /// 探し直しの途中で止められたら（曲が変わった）、そこでやめる
     func lyricsRetrying(for track: TrackInfo) async -> [LyricLine]? {
-        var found = await lyrics(for: track)
-        for delay in Self.retryDelays where found == nil && cache[cacheKey(track.id)] == nil {
-            try? await Task.sleep(for: .seconds(delay))
-            if Task.isCancelled { return nil }
-            found = await lyrics(for: track)
+        if let found = await lookup(for: track) { return found }
+        for delay in Self.retryDelays {
+            do { try await Task.sleep(for: .seconds(delay)) }
+            catch { return nil }
+            if let found = await lookup(for: track) { return found }
         }
-        return found
+        return nil
     }
 
     func lyrics(for track: TrackInfo) async -> [LyricLine]? {
-        if let cached = cached(for: track) { return cached }
+        await lookup(for: track) ?? nil
+    }
+
+    /// 外側の nil は取得失敗、内側の nil は歌詞なし。キャッシュの追い出しに関係なく再試行を判定する。
+    private func lookup(for track: TrackInfo) async -> [LyricLine]?? {
+        if let hit = cached(for: track) { return .some(hit) }
         let key = cacheKey(track.id)
         let generation = cacheGeneration
         if let running = inFlight[key] {
             let result = await running.value
             guard generation == cacheGeneration, key == cacheKey(track.id) else { return nil }
-            return result ?? nil
+            return result
         }
         let task = Task { await self.find(track) }
         inFlight[key] = task
@@ -116,9 +100,10 @@ actor LyricsService {
         guard generation == cacheGeneration, key == cacheKey(track.id) else { return nil }
         // 通信できなかったとき（取れたかどうか分からない）は覚えない
         if let found {
-            cache[key] = .some(found)
+            let entry = CachedLyrics(found)
+            cache.setObject(entry, forKey: key as NSString, cost: entry.cost)
         }
-        return found ?? nil
+        return found
     }
 
     /// Apple Music 以外の取得元へは問い合わせない。
@@ -264,8 +249,7 @@ enum LyricsPrefetch {
     static func upcoming(after track: TrackInfo, model: AppModel) async {
         guard LyricsSettings.isEnabled, lastTrackID != track.id else { return }
         lastTrackID = track.id
-        guard let tracks = try? await model.queue() else { return }
-        for next in tracks.prefix(2) where next.id != track.id {
+        for next in model.queueNow(limit: 2) where next.id != track.id {
             if Task.isCancelled { return }
             if await LyricsService.shared.cached(for: next) != nil { continue }
             _ = await LyricsService.shared.lyrics(for: next)

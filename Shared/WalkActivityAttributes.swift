@@ -10,11 +10,12 @@ struct WalkActivityAttributes: ActivityAttributes {
         var isPlaying: Bool
         var todaySongs: Int
         var todayMeters: Double
-        /// ジャケットの画像を書き換えた回数（同じファイル名に書き直すので、変わったことを知らせて描き直してもらう）
+        /// 以前の版が使っていた固定ファイル名のジャケットを引き継ぐために残す。
         var artworkVersion: Int
+        var artworkFile: String?
 
         var distanceText: String {
-            todayMeters >= 1000 ? String(format: "%.1fkm", todayMeters / 1000) : "\(Int(todayMeters))m"
+            WidgetData.distanceText(meters: todayMeters)
         }
     }
 

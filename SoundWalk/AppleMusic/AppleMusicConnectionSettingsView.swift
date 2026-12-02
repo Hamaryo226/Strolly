@@ -9,6 +9,8 @@ struct AppleMusicConnectionSettingsView: View {
     @State private var bearer = ""
     @State private var userToken = ""
     @State private var message: String?
+    @State private var authenticationSummary: String?
+    @State private var isUpdatingCredentials = false
 
     var body: some View {
         List {
@@ -28,7 +30,7 @@ struct AppleMusicConnectionSettingsView: View {
             }
 
             Section {
-                Text(client.authenticationSummary).font(.subheadline).foregroundStyle(.secondary)
+                Text(authenticationSummary ?? "確認中").font(.subheadline).foregroundStyle(.secondary)
                     .accessibilityIdentifier("appleMusic.authenticationStatus")
                 SecureField("media-user-token", text: $userToken)
                     .accessibilityIdentifier("appleMusic.userToken")
@@ -51,6 +53,7 @@ struct AppleMusicConnectionSettingsView: View {
             .autocorrectionDisabled()
             .textInputAutocapitalization(.never)
             .privacySensitive()
+            .disabled(isUpdatingCredentials)
 
             Section {
                 LabeledContent("歌詞", value: client.lyricsStatus)
@@ -65,6 +68,10 @@ struct AppleMusicConnectionSettingsView: View {
         }
         .navigationTitle("歌詞・動画と認証")
         .navigationBarTitleDisplayMode(.inline)
+        .taskAfterNavigationAppearance(id: client.revision) {
+            let summary = await client.authenticationSummary()
+            if !Task.isCancelled { authenticationSummary = summary }
+        }
         .onChange(of: lyricsEnabled) { reset() }
         .onChange(of: motionEnabled) { reset() }
         .onChange(of: storefront) { reset() }
@@ -72,23 +79,32 @@ struct AppleMusicConnectionSettingsView: View {
     }
 
     private func save() {
-        do {
-            try client.saveCredentials(bearer: bearer, userToken: userToken)
-            bearer = ""
-            userToken = ""
-            message = "この端末に保存しました"
-            Task { await LyricsService.shared.clearCache() }
-        } catch { message = "保存できませんでした。入力内容と端末の状態を確認してください。" }
+        let credentials = (bearer, userToken)
+        updateCredentials(success: "この端末に保存しました", failure: "保存できませんでした。入力内容と端末の状態を確認してください。") {
+            try await client.saveCredentials(bearer: credentials.0, userToken: credentials.1)
+        }
     }
 
     private func delete() {
-        do {
-            try client.deleteCredentials()
-            bearer = ""
-            userToken = ""
-            message = "保存した認証情報を削除しました"
-            Task { await LyricsService.shared.clearCache() }
-        } catch { message = "削除できませんでした。端末の状態を確認してください。" }
+        updateCredentials(success: "保存した認証情報を削除しました", failure: "削除できませんでした。端末の状態を確認してください。") {
+            try await client.deleteCredentials()
+        }
+    }
+
+    private func updateCredentials(success: String, failure: String,
+                                   action: @escaping @MainActor () async throws -> Void) {
+        guard !isUpdatingCredentials else { return }
+        isUpdatingCredentials = true
+        Task {
+            defer { isUpdatingCredentials = false }
+            do {
+                try await action()
+                bearer = ""
+                userToken = ""
+                message = success
+                await LyricsService.shared.clearCache()
+            } catch { message = failure }
+        }
     }
 
     private func reset() {

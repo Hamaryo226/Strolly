@@ -21,7 +21,7 @@ struct MusicPage: View {
 
 struct FixturePage: View {
     let title: String
-    @State private var next: MusicRoute?
+    @State private var next: MusicDestination?
     @State private var scrolledDuringZoom = false
     @State private var dragging = false
     private var horizontal: Bool { ProcessInfo.processInfo.arguments.contains("--horizontal-source") && title == "Home" }
@@ -36,7 +36,7 @@ struct FixturePage: View {
         }
         .onScrollPhaseChange { _, phase in dragging = phase == .interacting }
         .onScrollGeometryChange(for: CGFloat.self) { horizontal ? $0.contentOffset.x : $0.contentOffset.y } action: { old, new in
-            let animating = zoomOverlayIsVisible()
+            let animating = launchZoomOverlayIsVisible()
             // Layout changes when a page reappears must not count as user scrolling.
             if dragging && abs(new - old) > 1 && animating { scrolledDuringZoom = true }
         }
@@ -45,13 +45,15 @@ struct FixturePage: View {
                 .accessibilityIdentifier("scroll-proof")
         }
         .navigationTitle(title)
-        .toolbar { Button("Plain") { next = .album(99) } }
+        .toolbar { Button("Plain") { next = MusicDestination(route: .album(99)) } }
         .musicDestination($next, onOpenPlayer: {})
     }
 
     private var items: some View {
         ForEach(0..<30) { i in
-            MusicZoomButton(key: "item-\(i)", wholeLabel: true) { next = .album(i) } label: {
+            MusicZoomButton(key: "item-\(i)", wholeLabel: true) {
+                next = MusicDestination(route: .album(i), artworkSourceID: $0)
+            } label: {
                 RoundedRectangle(cornerRadius: 14).fill(.blue.gradient)
                     .frame(width: horizontal ? 160 : nil, height: 150)
                     .overlay { Text("Item \(i)").foregroundStyle(.white) }
@@ -60,9 +62,9 @@ struct FixturePage: View {
     }
 }
 
-@MainActor private func zoomOverlayIsVisible() -> Bool {
+@MainActor private func launchZoomOverlayIsVisible() -> Bool {
     func contains(_ view: UIView) -> Bool {
-        if ["music-zoom-overlay", "launch-zoom-overlay"].contains(view.accessibilityIdentifier ?? "") { return true }
+        if view.accessibilityIdentifier == "launch-zoom-overlay" { return true }
         return view.subviews.contains(where: contains)
     }
     return UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }

@@ -21,9 +21,17 @@ final class PlayerArtworkPlayback {
     @ObservationIgnored private var failureObserver: NSObjectProtocol?
     @ObservationIgnored private var displayLink: CADisplayLink?
     @ObservationIgnored private var timeout: Task<Void, Never>?
-    /// 動画のコマを縮めるときに初めて作る（作るのに時間がかかる。プレイヤーの `@State` の初期値は
-    /// 描き直すたびに作られるので、ここで作ると、開閉の最中に何度も手間がかかる）
-    @ObservationIgnored private lazy var context = CIContext(options: [.cacheIntermediates: false])
+    @ObservationIgnored private var isRenderingFrame = false
+    @ObservationIgnored private var frameGeneration: UInt64 = 0
+    @ObservationIgnored private var frameRenderer: FrameRenderer?
+    private nonisolated static let renderQueue = DispatchQueue(label: "com.soundwalk.artwork-frame", qos: .userInitiated)
+    private let framePixelLimit: CGFloat
+    private let preferredVideoResolution: CGFloat
+
+    init(framePixelLimit: CGFloat = 384, preferredVideoResolution: CGFloat = 1080) {
+        self.framePixelLimit = framePixelLimit
+        self.preferredVideoResolution = preferredVideoResolution
+    }
 
     func configure(trackID: String, videoURL: URL?, isPlaying: Bool) {
         let changed = self.trackID != trackID || movieURL != videoURL
@@ -44,7 +52,7 @@ final class PlayerArtworkPlayback {
             queue.audiovisualBackgroundPlaybackPolicy = .pauses
             let item = AVPlayerItem(url: videoURL)
             item.preferredPeakBitRate = 2_000_000
-            item.preferredMaximumResolution = CGSize(width: 1080, height: 1080)
+            item.preferredMaximumResolution = CGSize(width: preferredVideoResolution, height: preferredVideoResolution)
             looper = AVPlayerLooper(player: queue, templateItem: item)
             player = queue
             itemObservation = queue.observe(\.currentItem, options: [.initial, .new]) { [weak self] _, _ in
@@ -82,25 +90,61 @@ final class PlayerArtworkPlayback {
         item.add(output)
         outputItem = item
         self.output = output
+        frameGeneration &+= 1
     }
 
     fileprivate func sampleFrame() {
+        // 変換中は次の描画時刻を待つ。動画を切り替えたときも古いフレームを並べない。
+        guard !isRenderingFrame else { return }
         attachOutput()
         guard let output else { return }
         let time = output.itemTime(forHostTime: CACurrentMediaTime())
         guard output.hasNewPixelBuffer(forItemTime: time),
               let buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) else { return }
-        autoreleasepool {
-            let image = CIImage(cvPixelBuffer: buffer)
-            let scale = min(1, 384 / max(image.extent.width, image.extent.height))
-            let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            guard let frame = context.createCGImage(small, from: small.extent) else { return }
-            motionFrame = UIImage(cgImage: frame)
-            if !isMotionReady {
-                isMotionReady = true
-                timeout?.cancel()
-                updatePlayback()
+        let sample = VideoFrame(buffer: buffer)
+        let generation = frameGeneration
+        let renderer = frameRenderer ?? FrameRenderer(pixelLimit: framePixelLimit)
+        frameRenderer = renderer
+        isRenderingFrame = true
+        Self.renderQueue.async { [weak self] in
+            let frame = renderer.image(for: sample)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.isRenderingFrame = false
+                guard self.frameGeneration == generation, let frame else { return }
+                self.showFrame(frame)
             }
+        }
+    }
+
+    // AVPlayerItemVideoOutput から得たバッファを保持し、描画キューで読み取り専用に使う。
+    private struct VideoFrame: @unchecked Sendable {
+        let buffer: CVPixelBuffer
+    }
+
+    /// CIContext の作成と再利用は描画キューだけで行う。
+    private final class FrameRenderer: @unchecked Sendable {
+        private lazy var context = CIContext(options: [.cacheIntermediates: false])
+        private let pixelLimit: CGFloat
+
+        init(pixelLimit: CGFloat) { self.pixelLimit = pixelLimit }
+
+        func image(for frame: VideoFrame) -> CGImage? {
+            autoreleasepool {
+                let image = CIImage(cvPixelBuffer: frame.buffer)
+                let scale = min(1, pixelLimit / max(image.extent.width, image.extent.height))
+                let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                return context.createCGImage(small, from: small.extent)
+            }
+        }
+    }
+
+    private func showFrame(_ frame: CGImage) {
+        motionFrame = UIImage(cgImage: frame)
+        if !isMotionReady {
+            isMotionReady = true
+            timeout?.cancel()
+            updatePlayback()
         }
     }
 
@@ -118,12 +162,14 @@ final class PlayerArtworkPlayback {
 
     func stop() {
         stopVideo()
+        frameRenderer = nil
         trackID = ""
         movieURL = nil
         failed = false
     }
 
     private func stopVideo() {
+        frameGeneration &+= 1
         timeout?.cancel()
         timeout = nil
         displayLink?.invalidate()

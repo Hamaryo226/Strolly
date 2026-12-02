@@ -5,6 +5,7 @@ import SoundWalkCore
 @MainActor
 final class ArtistMotionArtworkClient {
     static let shared = ArtistMotionArtworkClient()
+    typealias LoadData = @MainActor @Sendable (URLRequest) async throws -> (Data, URLResponse)
 
     struct Artwork: Sendable {
         let name: String?
@@ -13,13 +14,14 @@ final class ArtistMotionArtworkClient {
         let logo: AppleMusicPayload.ArtistLogo?
     }
     private struct Cached { let artwork: Artwork; let expires: Date }
-    private var cache: [String: Cached] = [:]
-    private var pending: [String: Task<Artwork?, Never>] = [:]
-    private var retryAfter: [String: Date] = [:]
+    private var cache = MusicDetailCache<String, Cached>(countLimit: 64)
+    private var retryAfter = MusicDetailCache<String, Date>(countLimit: 64)
+    private let requests = SharedMusicRequests<String, Artwork?>()
+    private enum TokenRequest: Hashable, Sendable { case bootstrap }
+    private let tokenRequests = SharedMusicRequests<TokenRequest, AppleMusicWebBootstrap.Token>()
     private var token: AppleMusicWebBootstrap.Token?
-    private var bootstrap: Task<AppleMusicWebBootstrap.Token, Error>?
-    private let redirects = ArtistArtworkRedirects()
-    private lazy var session: URLSession = {
+    private let loadData: LoadData
+    private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieStorage = nil
@@ -27,30 +29,49 @@ final class ArtistMotionArtworkClient {
         config.urlCache = nil
         config.timeoutIntervalForRequest = 12
         config.timeoutIntervalForResource = 25
-        return URLSession(configuration: config, delegate: redirects, delegateQueue: nil)
+        return URLSession(configuration: config, delegate: ArtistArtworkRedirects(), delegateQueue: nil)
     }()
 
-    func artwork(id: String, storefront: String) async -> Artwork? {
-        guard let url = AppleMusicPayload.url(storefront: storefront, kind: "artists", id: id) else { return nil }
-        let key = "\(storefront):\(id)"
-        if let cached = cache[key], cached.expires > .now { return cached.artwork }
-        if let task = pending[key] { return await task.value }
-        guard retryAfter[key, default: .distantPast] <= .now else { return nil }
-        let task = Task { await self.fetch(url, id: id, key: key) }
-        pending[key] = task
-        defer { pending[key] = nil }
-        return await task.value
+    init(loadData: @escaping LoadData = { try await ArtistMotionArtworkClient.session.data(for: $0) }) {
+        self.loadData = loadData
     }
 
-    private func fetch(_ url: URL, id: String, key: String) async -> Artwork? {
+    func artwork(id: String, storefront: String) async -> Artwork? {
+        guard !Task.isCancelled,
+              let url = AppleMusicPayload.url(storefront: storefront, kind: "artists", id: id) else { return nil }
+        let key = "\(storefront):\(id)"
+        if let cached = cachedArtwork(for: key) { return cached }
+        return try? await requests.value(for: key) { [self] in
+            if let cached = cachedArtwork(for: key) { return cached }
+            if let retry = retryAfter.value(for: key) {
+                guard retry <= .now else { return nil }
+                retryAfter.remove(key)
+            }
+            return try await fetch(url, id: id, key: key)
+        }
+    }
+
+    private func cachedArtwork(for key: String) -> Artwork? {
+        guard let cached = cache.value(for: key) else { return nil }
+        if cached.expires > .now { return cached.artwork }
+        cache.remove(key)
+        return nil
+    }
+
+    private func fetch(_ url: URL, id: String, key: String) async throws -> Artwork? {
         do {
+            let bearer = try await publicToken()
+            try Task.checkCancellation()
             var request = URLRequest(url: url)
-            request.setValue("Bearer \(try await publicToken())", forHTTPHeaderField: "Authorization")
+            request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
             request.setValue("https://music.apple.com", forHTTPHeaderField: "Origin")
             request.setValue("https://music.apple.com/", forHTTPHeaderField: "Referer")
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await loadData(request)
+            try Task.checkCancellation()
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                if let http = response as? HTTPURLResponse, [401, 403].contains(http.statusCode) { token = nil }
+                if let http = response as? HTTPURLResponse, [401, 403].contains(http.statusCode), token?.value == bearer {
+                    token = nil
+                }
                 throw URLError(.badServerResponse)
             }
             let payload = try JSONDecoder().decode(AppleMusicPayload.self, from: data)
@@ -69,36 +90,48 @@ final class ArtistMotionArtworkClient {
                                  logo: payload.artistLogo(resourceID: id))
             // 項目省略・未知のvariantは「動画なし」として長期保存しない。
             if video != nil || result.logo != nil || state == .emptyVideoField {
-                if cache.count >= 64 { cache = [:] }
-                cache[key] = Cached(artwork: result, expires: .now.addingTimeInterval(video == nil && result.logo == nil ? 300 : 21600))
+                let lifetime: TimeInterval = video == nil && result.logo == nil ? 300 : 21600
+                cache.insert(Cached(artwork: result, expires: .now.addingTimeInterval(lifetime)), for: key)
             }
             return result
         } catch {
-            if retryAfter.count >= 64 { retryAfter = [:] }
-            retryAfter[key] = .now.addingTimeInterval(60)
-            return nil
+            try Task.checkCancellation()
+            if !(error is CancellationError), (error as? URLError)?.code != .cancelled {
+                retryAfter.insert(.now.addingTimeInterval(60), for: key)
+            }
+            throw error
         }
     }
 
     private func publicToken() async throws -> String {
         if let token, token.expires.timeIntervalSinceNow > 300 { return token.value }
-        if let bootstrap { return try await bootstrap.value.value }
-        let task = Task { () throws -> AppleMusicWebBootstrap.Token in
-            let (html, response) = try await session.data(from: URL(string: "https://music.apple.com/us/browse")!)
-            guard (response as? HTTPURLResponse)?.statusCode == 200,
-                  let text = String(data: html, encoding: .utf8),
-                  let bundle = AppleMusicWebBootstrap.bundleURL(in: text) else { throw URLError(.cannotParseResponse) }
-            let (javascript, scriptResponse) = try await session.data(from: bundle)
-            guard (scriptResponse as? HTTPURLResponse)?.statusCode == 200,
-                  let script = String(data: javascript, encoding: .utf8),
-                  let token = AppleMusicWebBootstrap.token(in: script) else { throw URLError(.cannotParseResponse) }
+        let loaded = try await tokenRequests.value(for: .bootstrap) { [self] in
+            if let token, token.expires.timeIntervalSinceNow > 300 { return token }
+            let token = try await Self.fetchPublicToken(loadData: loadData)
+            try Task.checkCancellation()
+            self.token = token
             return token
         }
-        bootstrap = task
-        defer { bootstrap = nil }
-        let loaded = try await task.value
-        token = loaded
         return loaded.value
+    }
+
+    // HTMLとJavaScriptの走査は画面の描画と並行して行う。
+    @concurrent
+    private nonisolated static func fetchPublicToken(loadData: LoadData) async throws -> AppleMusicWebBootstrap.Token {
+        try Task.checkCancellation()
+        let landing = URL(string: "https://music.apple.com/us/browse")!
+        let (html, response) = try await loadData(URLRequest(url: landing))
+        try Task.checkCancellation()
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let text = String(data: html, encoding: .utf8),
+              let bundle = AppleMusicWebBootstrap.bundleURL(in: text) else { throw URLError(.cannotParseResponse) }
+        try Task.checkCancellation()
+        let (javascript, scriptResponse) = try await loadData(URLRequest(url: bundle))
+        try Task.checkCancellation()
+        guard (scriptResponse as? HTTPURLResponse)?.statusCode == 200,
+              let script = String(data: javascript, encoding: .utf8),
+              let token = AppleMusicWebBootstrap.token(in: script) else { throw URLError(.cannotParseResponse) }
+        return token
     }
 }
 

@@ -1,4 +1,3 @@
-import LinkPresentation
 import SwiftUI
 import UIKit
 
@@ -54,18 +53,61 @@ enum ShareCardStyle: String, CaseIterable, Identifiable {
     var plate: Color { isDark ? .white.opacity(0.1) : .black.opacity(0.05) }
 }
 
+struct ShareCardRenderSelection: Equatable {
+    struct Map: Hashable {
+        let format: ShareCardFormat
+        let isDark: Bool
+    }
+
+    let format: ShareCardFormat
+    let style: ShareCardStyle
+
+    var map: Map { Map(format: format, isDark: style.isDark) }
+
+    struct Image {
+        let selection: ShareCardRenderSelection
+        let scale: CGFloat
+        let image: UIImage
+    }
+}
+
+enum ShareCardRenderSource: String {
+    case music, walk, recap
+}
+
 /// 共有の画像を書き出す。画面と同じ SwiftUI のカードを、決まった大きさ・3倍の細かさで描く。
 /// ImageRenderer は素材（Material）や読み込み中の画像を描かないので、カードには読み終えた UIImage だけを渡す
 enum ShareCardRenderer {
+    static let exportScale: CGFloat = 3
+
+    static func previewScale(fitting size: CGSize, format: ShareCardFormat, displayScale: CGFloat) -> CGFloat? {
+        let card = format.size
+        let height = min(size.height, size.width * card.height / card.width)
+        let pixels = (height * displayScale).rounded(.up)
+        guard pixels > 0, pixels.isFinite else { return nil }
+        return min(pixels / card.height, exportScale)
+    }
+
     @MainActor
-    static func image(_ content: some View, format: ShareCardFormat) -> UIImage? {
+    static func image(_ content: some View, format: ShareCardFormat, scale: CGFloat = exportScale) -> UIImage? {
         let size = format.size
         let renderer = ImageRenderer(content: content.frame(width: size.width, height: size.height))
         renderer.proposedSize = ProposedViewSize(size)
-        renderer.scale = 3
+        renderer.scale = scale
         renderer.isOpaque = true
         return renderer.uiImage
     }
+
+    #if DEBUG
+    private static let profilesRasters = ProcessInfo.processInfo.arguments.contains("--profile-share-cards")
+
+    @MainActor
+    static func profile(_ image: UIImage, source: ShareCardRenderSource, purpose: String,
+                        selection: ShareCardRenderSelection) {
+        guard profilesRasters, let bitmap = image.cgImage else { return }
+        AppEventLog.record("shareCardRaster", "source=\(source.rawValue) purpose=\(purpose) format=\(selection.format.rawValue) style=\(selection.style.rawValue) width=\(bitmap.width) height=\(bitmap.height) bytes=\(bitmap.bytesPerRow * bitmap.height)")
+    }
+    #endif
 }
 
 /// 共有の画像の色の元（ジャケットの平均の色。ジャケットがなければ、名前から決まる色）
@@ -208,58 +250,32 @@ enum ActivityShare {
         // プレビュー側の一時ファイルが閉じられても、共有先の読み取りが終わるまでは別コピーを保つ。
         let copy = FileManager.default.temporaryDirectory.appendingPathComponent("Strolly-\(UUID().uuidString).mp4")
         do { try FileManager.default.copyItem(at: video, to: copy) } catch { TopBanner.shared.error("共有する動画を準備できませんでした。"); return }
-        var items: [Any] = [copy]
-        if let url { items.append(url) }
+        present(temporaryFile: copy, title: title, link: url)
+    }
+
+    /// 共有先がファイルを読み終えるまで、エクスポートした一時ファイルを残す。
+    static func present(temporaryFile file: URL, removing directory: URL? = nil, title: String? = nil, link: URL? = nil) {
+        let cleanup = directory ?? file
+        var items: [Any] = [file]
+        if let link { items.append(link) }
         let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
-        controller.setValue(title, forKey: "subject")
-        controller.completionWithItemsHandler = { _, _, _, _ in try? FileManager.default.removeItem(at: copy) }
-        guard let top = ShareSheetPresenter.top else { try? FileManager.default.removeItem(at: copy); return }
+        if let title { controller.setValue(title, forKey: "subject") }
+        controller.completionWithItemsHandler = { _, _, _, _ in try? FileManager.default.removeItem(at: cleanup) }
+        guard let top = ShareSheetPresenter.top else { try? FileManager.default.removeItem(at: cleanup); return }
         controller.popoverPresentationController?.sourceView = top.view
         controller.popoverPresentationController?.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.maxY - 80, width: 1, height: 1)
         top.present(controller, animated: true)
     }
 
     static func present(image: UIImage, title: String, url: URL?) {
+        guard let top = ShareSheetPresenter.top else { return }
         var items: [Any] = [ShareImageSource(image: image, title: title, url: url)]
         if let url { items.append(url) }
         let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
-        guard let top = ShareSheetPresenter.top else { return }
         controller.popoverPresentationController?.sourceView = top.view
         controller.popoverPresentationController?.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.maxY - 80,
                                                                       width: 1, height: 1)
         top.present(controller, animated: true)
-    }
-}
-
-/// 共有シートに渡す画像。見出し（LPLinkMetadata）に画像そのものと名前を出す
-private final class ShareImageSource: NSObject, UIActivityItemSource {
-    let image: UIImage
-    let title: String
-    let url: URL?
-
-    init(image: UIImage, title: String, url: URL?) {
-        self.image = image
-        self.title = title
-        self.url = url
-    }
-
-    func activityViewControllerPlaceholderItem(_ controller: UIActivityViewController) -> Any { image }
-
-    func activityViewController(_ controller: UIActivityViewController, itemForActivityType activityType: UIActivity.ActivityType?) -> Any? {
-        image
-    }
-
-    func activityViewController(_ controller: UIActivityViewController, subjectForActivityType activityType: UIActivity.ActivityType?) -> String {
-        title
-    }
-
-    func activityViewControllerLinkMetadata(_ controller: UIActivityViewController) -> LPLinkMetadata? {
-        let metadata = LPLinkMetadata()
-        metadata.title = title
-        metadata.originalURL = url
-        metadata.imageProvider = NSItemProvider(object: image)
-        metadata.iconProvider = NSItemProvider(object: image)
-        return metadata
     }
 }
 

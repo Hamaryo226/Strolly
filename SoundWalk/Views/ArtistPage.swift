@@ -1,30 +1,37 @@
 import AVFoundation
+import MusicKit
 import SoundWalkCore
 import SwiftUI
 
-/// アルバム・アーティストのページへの移動先
+/// 音楽の詳細ページへの移動先
 enum MusicRoute: Hashable {
     /// 曲の入っているアルバム（曲の ID）
-    case albumOfTrack(String)
+    case albumOfTrack(String, inLibrary: Bool = false)
     /// アルバム（アルバムの ID）
-    case album(String)
+    case album(String, inLibrary: Bool = false)
     case artist(ArtistRef)
     /// Apple Music のプレイリスト（ミュージックのタブから）
-    case playlist(String)
+    case playlist(String, inLibrary: Bool = false)
 }
 
 /// 移動先のページ。ページの中からさらに移るときも、これで次のページを作る
 struct MusicPage: View {
     let route: MusicRoute
+    var albumPreview: MusicShelfItem? = nil
     var onOpenPlayer: () -> Void = {}
 
     var body: some View {
-        switch route {
-        case .albumOfTrack(let trackID): AlbumPage(source: .track(trackID), onOpenPlayer: onOpenPlayer)
-        case .album(let albumID): AlbumPage(source: .album(albumID), onOpenPlayer: onOpenPlayer)
-        case .artist(let artist): ArtistPage(artist: artist, onOpenPlayer: onOpenPlayer)
-        case .playlist(let id): PlaylistPage(playlistID: id, onOpenPlayer: onOpenPlayer)
+        Group {
+            switch route {
+            case .albumOfTrack(let trackID, let inLibrary):
+                AlbumPage(source: .track(trackID, inLibrary: inLibrary), openingPreview: albumPreview, onOpenPlayer: onOpenPlayer)
+            case .album(let albumID, let inLibrary):
+                AlbumPage(source: .album(albumID, inLibrary: inLibrary), openingPreview: albumPreview, onOpenPlayer: onOpenPlayer)
+            case .artist(let artist): ArtistPage(artist: artist, onOpenPlayer: onOpenPlayer)
+            case .playlist(let id, let inLibrary): PlaylistPage(playlistID: id, inLibrary: inLibrary, onOpenPlayer: onOpenPlayer)
+            }
         }
+        .appBottomBarSafeArea()
     }
 }
 
@@ -40,16 +47,26 @@ struct ArtistPage: View {
     let artist: ArtistRef
     var onOpenPlayer: () -> Void = {}
 
+    init(artist: ArtistRef, onOpenPlayer: @escaping () -> Void = {}) {
+        self.artist = artist
+        self.onOpenPlayer = onOpenPlayer
+        let catalog = AppleMusicCatalog.shared
+        _page = State(initialValue: catalog.cachedArtistPage(id: artist.id))
+        _loadedExtras = State(initialValue: catalog.cachedArtistExtras(id: artist.id).map { (artist.id, $0) })
+    }
+
     @Environment(AppModel.self) private var model
     @Environment(\.showsNowPlayingBar) private var showsNowPlayingBar
     @Environment(\.openURL) private var openURL
+    @Environment(\.isAppPageActive) private var isTabActive
+    @Environment(\.isExpandedPlayerPresented) private var isPlayerPresented
+    @Environment(\.scenePhase) private var scenePhase
     @State private var page: ArtistPageContent?
-    @State private var extras = ArtistExtras()
+    @State private var loadedExtras: (id: String, value: ArtistExtras)?
     @State private var extrasError: String?
-    @State private var extrasLoading = false
-    /// 写真の代わりに流す短い映像（Apple Music のアーティストで、映像があるときだけ）
-    @State private var motionVideo: URL?
-    @State private var artistLogo: AppleMusicPayload.ArtistLogo?
+    @State private var extrasLoad: (id: String, token: UUID)?
+    @State private var loadedHero: (id: String, artwork: ArtistMotionArtworkClient.Artwork)?
+    @State private var isPageVisible = false
     @State private var loadError: String?
     @State private var canControl = true
     @State private var playingID: String?
@@ -58,21 +75,49 @@ struct ArtistPage: View {
     @State private var accent: Color?
     @Remembered("topSongs") private var showsAllTopTracks = false
     @Remembered("similar") private var showsAllSimilar = false
+    @Remembered("albumShelf") private var selectedAlbumShelf: AlbumShelf? = nil
+    @State private var isAlbumShelfVisible = false
+    @State private var failedAlbumContinuation: UUID?
     @State private var showsInfo = false
     /// ライブラリに追加した作品（最新の作品のカードの「＋」）
     @State private var addedAlbums: Set<String> = []
     @State private var addingAlbum: String?
     /// このページから移る先（作品・別のアーティスト）
-    @Remembered("next") private var next: MusicRoute? = nil
-    /// ジャケットから移るときの、広がり始めるジャケットの印（iOS 18 から。ジャケット以外から移るときは nil）
-    @State private var zoom = MusicZoomSource()
+    @Remembered("next") private var next: MusicDestination? = nil
+    @Remembered("topSongsNext") private var topSongsNext: MusicDestination? = nil
+    @Remembered("albumShelfNext") private var albumShelfNext: MusicDestination? = nil
     /// 一覧を送った量。毎フレーム変わるので、ページの状態には持たず、後ろの写真だけが読む
     @State private var scroll = ScrollTracker()
 
     private var nowPlaying: NowPlaying? { model.coordinator.nowPlaying }
+    private var extras: ArtistExtras {
+        guard let loadedExtras, loadedExtras.id == artist.id else { return ArtistExtras() }
+        return loadedExtras.value
+    }
     private var background: Color { tint ?? Color(white: 0.12) }
+    private var heroArtwork: ArtistMotionArtworkClient.Artwork? {
+        guard let loadedHero, loadedHero.id == artist.id else { return nil }
+        return loadedHero.artwork
+    }
+    private var heroRequest: String? {
+        isPageVisible && isTabActive && !isPlayerPresented && !showsInfo && scenePhase == .active ? artist.id : nil
+    }
     /// ミュージックでアーティストを開くリンク
     private var musicURL: URL? { MusicLinks.artistURL(artist.id) }
+
+    private enum AlbumShelf: String {
+        case albums, singles, live, other, appearsOn
+
+        var title: String {
+            switch self {
+            case .albums: "アルバム"
+            case .singles: "シングルとEP"
+            case .live: "ライブアルバム"
+            case .other: "ベストアルバム、その他"
+            case .appearsOn: "参加作品"
+            }
+        }
+    }
 
     var body: some View {
         Group {
@@ -134,20 +179,19 @@ struct ArtistPage: View {
             }
         }
         // ジャケットから移るときは、押したジャケットからページが広がる（ミュージックアプリと同じ）
-        .musicDestination($next, source: zoom, onOpenPlayer: onOpenPlayer)
+        .musicDestination($next, onOpenPlayer: onOpenPlayer)
         // トップソングの見出しの「›」で、全部を別のページに出す
         .scopedDestination(isPresented: $showsAllTopTracks, "topSongs") { topSongsPage(page?.topTracks ?? []) }
         // 同じタイプのアーティストの見出しの「›」も、別のページに一覧を出す
         .scopedDestination(isPresented: $showsAllSimilar, "similar") { similarArtistsPage }
+        .scopedDestination(item: $selectedAlbumShelf, "albumShelf") { albumShelfPage($0) }
+        .onNavigationVisibilityChange { isPageVisible = $0 }
         .task(id: artist.id) { await load() }
         .task(id: artist.id) { await loadExtras() }
-        .task(id: artist.id) {
-            motionVideo = nil
-            artistLogo = nil
-            let artwork = await model.artistHeroArtwork(id: artist.id)
-            guard !Task.isCancelled else { return }
-            motionVideo = artwork?.videoURL
-            artistLogo = artwork?.logo
+        .task(id: heroRequest, priority: .utility) {
+            guard let id = heroRequest, heroArtwork == nil, !Task.isCancelled,
+                  let artwork = await model.artistHeroArtwork(id: id), !Task.isCancelled else { return }
+            loadedHero = (id, artwork)
         }
         .task(id: page?.imageURL) {
             // Apple Music が写真ごとに決めている背景の色があれば、それを使う（ミュージックアプリと同じ色になる）
@@ -180,20 +224,20 @@ struct ArtistPage: View {
             let heroHeight = width > 600 ? min(width * Self.heroAspect, max(geo.size.height * 0.6, 360))
                                          : width * Self.heroAspect
             ZStack(alignment: .top) {
-                HeroBackdrop(url: page.imageURL, video: motionVideo, scroll: scroll, width: width, height: heroHeight,
+                HeroBackdrop(url: page.imageURL, artwork: page.libraryArtwork, video: heroArtwork?.videoURL,
+                             allowsMotion: isPageVisible && !showsInfo,
+                             scroll: scroll, width: width, height: heroHeight,
                              background: background)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 30) {
                         heroOverlay(page, width: width, height: heroHeight)
                         if let latest = page.albums?.first { latestRelease(latest) }
                         if let top = page.topTracks, !top.isEmpty { topSongs(top) }
-                        let albums = page.albums ?? []
-                        shelf("アルバム", albums.filter { album in
-                            album.kind == .album && !extras.live.contains { $0.id == album.id }
-                                && !extras.compilations.contains { $0.id == album.id }
-                        })
-                        shelf("シングルとEP", albums.filter { $0.kind == .single })
-                        ArtistExtraShelves(extras: extras, part: .videos) { open($0, zoomingFrom: nil) }
+                        shelf(.albums)
+                        shelf(.singles)
+                        albumPager(automatic: false, screenIsVisible: isPageVisible)
+                            .padding(.horizontal, 20)
+                        ArtistExtraShelves(extras: extras, part: .videos) { next = $0 }
                         if let musicURL {
                             VStack(alignment: .leading, spacing: 10) {
                                 Text("コンサート情報").font(.title3.bold())
@@ -205,13 +249,15 @@ struct ArtistPage: View {
                                     .font(.footnote).foregroundStyle(.white.opacity(0.6))
                             }.padding(.horizontal, 20)
                         }
-                        shelf("ライブアルバム", extras.live)
+                        shelf(.live)
                         // 編集盤と通常の分類に入らない注目作品を、同じ段にまとめる
-                        shelf("ベストアルバム、その他", otherAlbums(albums))
-                        shelf("参加作品", extras.appearsOn, showsArtist: true)
-                        ArtistExtraShelves(extras: extras, part: .discovery, onOpen: { open($0, zoomingFrom: nil) },
+                        shelf(.other)
+                        shelf(.appearsOn)
+                        ArtistExtraShelves(extras: extras, part: .discovery, onOpen: { next = $0 },
                                            onShowAllArtists: { showsAllSimilar = true })
-                        if extrasLoading { ProgressView().frame(maxWidth: .infinity) }
+                        if extrasLoad?.id == artist.id, loadedExtras?.id != artist.id {
+                            ProgressView().frame(maxWidth: .infinity)
+                        }
                         if let extrasError {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text(extrasError).font(.footnote).foregroundStyle(.white.opacity(0.6))
@@ -228,7 +274,10 @@ struct ArtistPage: View {
                     }
                     .padding(.bottom, 16)
                     // 送った量（いちばん上で0、上へ送ると負、下へ引くと正）。写真だけが読む（ページは描き直さない）
-                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.scrollSpace)).minY } action: { [scroll] y in
+                    .onGeometryChange(for: CGFloat.self) {
+                        // 写真が隠れた先では、スクロールしてもぼかしと位置は変わらない。
+                        max(-heroHeight, $0.frame(in: .named(Self.scrollSpace)).minY)
+                    } action: { [scroll] y in
                         scroll.offset = y
                     }
                 }
@@ -247,7 +296,7 @@ struct ArtistPage: View {
     private func heroOverlay(_ page: ArtistPageContent, width: CGFloat, height: CGFloat) -> some View {
         VStack(spacing: 18) {
             Spacer(minLength: 0)
-            if let logo = artistLogo {
+            if let logo = heroArtwork?.logo {
                 // 公式の見出しと同じく幅の約6割。縦長ロゴは写真と操作を隠さない高さに収める。
                 let logoWidth = min(width * 0.60, 360)
                 SizedArtworkImage(url: logo.url, fills: false) { phase in
@@ -321,9 +370,8 @@ struct ArtistPage: View {
     }
 
     /// 次のページへ移る。ジャケットから移るときは、そのジャケットから広がる
-    private func open(_ route: MusicRoute, zoomingFrom source: String?) {
-        zoom.tap(source)
-        next = route
+    private func open(_ route: MusicRoute, from sourceID: String? = nil) {
+        next = MusicDestination(route: route, artworkSourceID: sourceID)
     }
 
     /// 最新の作品のカード（ミュージックアプリの「最新リリース」。右にライブラリに追加の丸いボタン）
@@ -331,10 +379,9 @@ struct ArtistPage: View {
         let added = addedAlbums.contains(album.id)
         let card = RoundedRectangle(cornerRadius: 26, style: .continuous)
         return HStack(spacing: 14) {
-            Button { open(.album(album.id), zoomingFrom: "latest-\(album.id)") } label: {
+            MusicZoomButton(key: "latest-\(album.id)") { open(.album(album.id, inLibrary: album.isFromLibrary), from: $0) } label: {
                 HStack(spacing: 14) {
-                    Artwork(url: album.artworkURL, size: 96, cornerRadius: 8)
-                        .musicZoomSource("latest-\(album.id)", cornerRadius: 8)
+                    albumArtwork(album, size: 96)
                     VStack(alignment: .leading, spacing: 3) {
                         if let date = Self.releaseLabel(album.releaseDate) {
                             Text(date).font(.subheadline).foregroundStyle(.white.opacity(0.7))
@@ -355,7 +402,8 @@ struct ArtistPage: View {
             .buttonStyle(.plain)
             .accessibilityHint("最新の作品を開く")
             // 長押しで、アルバムの操作のリスト
-            .albumContextMenu(id: album.id, name: album.name, artist: artist.name, artworkURL: album.artworkURL)
+            .albumContextMenu(id: album.id, name: album.name, artist: artist.name,
+                              artworkURL: album.artworkURL, inLibrary: album.isFromLibrary)
             Button { addToLibrary(album) } label: {
                 Group {
                     if addingAlbum == album.id {
@@ -369,7 +417,7 @@ struct ArtistPage: View {
                 .background(.white.opacity(0.14), in: Circle())
             }
             .buttonStyle(.plain)
-            .disabled(added || addingAlbum != nil)
+            .disabled(added || addingAlbum != nil || !MusicLinks.isCatalogID(album.id))
             .accessibilityLabel(added ? "ライブラリに追加済み" : "ライブラリに追加")
         }
         .padding(12)
@@ -403,7 +451,7 @@ struct ArtistPage: View {
             .padding(.bottom, 6)
             .accessibilityHint("トップソングをすべて表示")
             ForEach(Array(shown.enumerated()), id: \.element.id) { index, song in
-                topSongRow(song, index: index, tracks: tracks, isLast: index == shown.count - 1)
+                topSongRow(song, index: index, tracks: tracks, isLast: index == shown.count - 1) { next = $0 }
             }
         }
         .padding(.horizontal, 20)
@@ -415,13 +463,14 @@ struct ArtistPage: View {
         return ScrollView {
             LazyVStack(spacing: 0) {
                 ForEach(Array(songs.enumerated()), id: \.element.id) { index, song in
-                    topSongRow(song, index: index, tracks: tracks, isLast: index == songs.count - 1, zoomable: false)
+                    topSongRow(song, index: index, tracks: tracks, isLast: index == songs.count - 1) { topSongsNext = $0 }
                 }
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 8)
         }
         .modifier(listPageChrome("トップソング"))
+        .musicDestination($topSongsNext, onOpenPlayer: onOpenPlayer)
     }
 
     /// 同じタイプのアーティストの一覧のページ（見出しの「›」から。丸い写真・名前・「›」の行）
@@ -430,7 +479,7 @@ struct ArtistPage: View {
         return ScrollView {
             LazyVStack(spacing: 0) {
                 ForEach(Array(artists.enumerated()), id: \.element.id) { index, artist in
-                    Button { open(.artist(ArtistRef(id: artist.id.rawValue, name: artist.name)), zoomingFrom: nil) } label: {
+                    Button { open(.artist(ArtistRef(id: artist.id.rawValue, name: artist.name))) } label: {
                         HStack(spacing: 14) {
                             MusicArtwork(artwork: artist.artwork, size: 58).clipShape(Circle())
                             Text(artist.name).font(.body.weight(.medium)).lineLimit(1)
@@ -460,21 +509,30 @@ struct ArtistPage: View {
                              showsBar: model.coordinator.isRecording && showsNowPlayingBar, onOpenPlayer: onOpenPlayer)
     }
 
-    /// - Parameters:
-    ///   - horizontalInset: 押したときに光る所を、左右どこまで広げるか（ページの余白の分）
-    ///   - zoomable: ジャケットからアルバムのページが広がるか（一覧のページでは、元のページのジャケットと重ならないよう使わない）
     private func topSongRow(_ song: TopTrack, index: Int, tracks: [TrackInfo], isLast: Bool,
-                            horizontalInset: CGFloat = 20, zoomable: Bool = true) -> some View {
+                            onOpen: @escaping (MusicDestination) -> Void) -> some View {
         let track = song.track
+        let artworkSourceID = "song-\(track.id)"
         let isCurrent = nowPlaying?.isSameSong(id: track.id, title: track.title, artist: track.artist) == true
         let subtitle = [track.album, song.year.map { "\($0)年" }].compactMap { $0 }.joined(separator: "·")
         return VStack(spacing: 0) {
-            // 行は押している間だけ薄く光る（`TrackRowButtonStyle`。左右はページの余白の所まで）。「…」は行の上に重ねる
-            ZStack(alignment: .trailing) {
+            HStack(spacing: 12) {
+                MusicZoomButton(key: artworkSourceID) { sourceID in
+                    onOpen(MusicDestination(route: .albumOfTrack(track.id), artworkSourceID: sourceID))
+                } label: {
+                    Artwork(url: track.artworkURL, size: 44)
+                        .musicZoomSource(cornerRadius: ArtworkStyle.cornerRadius)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .songContextMenu(id: track.id, share: .song(track))
+                .accessibilityLabel(track.title)
+                .accessibilityHint("収録アルバムを開く")
+                .accessibilityIdentifier("music.artist.songArtwork.\(track.id)")
+
                 Button { if canControl { play(tracks, from: index) } } label: {
                     HStack(spacing: 12) {
-                        Artwork(url: track.artworkURL, size: 44)
-                            .musicZoomSource(zoomable ? "song-\(track.id)" : nil, cornerRadius: 4)
                         VStack(alignment: .leading, spacing: 2) {
                             Self.title(track.title, isExplicit: song.isExplicit).lineLimit(1)
                             if !subtitle.isEmpty {
@@ -491,21 +549,22 @@ struct ArtistPage: View {
                         } else if isCurrent {
                             NowPlayingIndicator(isPlaying: nowPlaying?.isPlaying == true, color: accent ?? .white)
                         }
-                        // 「…」の分を空ける
-                        Color.clear.frame(width: 36, height: 1)
                     }
                     .foregroundStyle(.white)
+                    .frame(minHeight: 44)
                     .padding(.vertical, 6)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(TrackRowButtonStyle(leading: horizontalInset, trailing: horizontalInset))
-                // 長押しで、曲の操作のリスト（次に再生・あとに再生など）
+                .buttonStyle(TrackRowButtonStyle(leading: 76, trailing: 68))
                 .songContextMenu(id: track.id, share: .song(track))
                 .accessibilityHint("トップソングをこの曲から再生")
+
                 Menu {
                     Button { play(tracks, from: index) } label: { Label("再生", systemImage: "play") }
                         .disabled(!canControl)
-                    Button { open(.albumOfTrack(track.id), zoomingFrom: zoomable ? "song-\(track.id)" : nil) } label: {
+                    Button {
+                        onOpen(MusicDestination(route: .albumOfTrack(track.id)))
+                    } label: {
                         Label("アルバムへ移動", systemImage: "square.stack")
                     }
                     if MusicLinks.trackURL(track.id) != nil {
@@ -527,40 +586,53 @@ struct ArtistPage: View {
 
     /// 公開カタログの編集盤を優先し、重複する作品を1枚にまとめる
     private func otherAlbums(_ albums: [AlbumSummary]) -> [AlbumSummary] {
-        let compilations = extras.compilations + albums.filter { $0.kind == .compilation }
-        let remaining = extras.featured.filter { featured in
-            !albums.contains { $0.id == featured.id } && !extras.live.contains { $0.id == featured.id }
+        var candidates = extras.compilations + albums.filter { $0.kind == .compilation }
+        if !extras.featured.isEmpty {
+            let existing = Set(albums.map(\.id)).union(extras.live.map(\.id))
+            candidates.append(contentsOf: extras.featured.filter { !existing.contains($0.id) })
         }
         var seen = Set<String>()
-        return (compilations + remaining).filter { seen.insert($0.id).inserted }
+        return candidates.filter { seen.insert($0.id).inserted }
+    }
+
+    @ViewBuilder
+    private func albumArtwork(_ album: AlbumSummary, size: CGFloat) -> some View {
+        if let artwork = album.libraryArtwork {
+            MusicArtwork(artwork: artwork, size: size, cornerRadius: 8)
+        } else {
+            Artwork(url: album.artworkURL, size: size, cornerRadius: 8)
+                .musicZoomSource(cornerRadius: 8)
+        }
+    }
+
+    private func albums(in shelf: AlbumShelf) -> [AlbumSummary] {
+        let albums = page?.albums ?? []
+        switch shelf {
+        case .albums:
+            let omitted = Set(extras.live.map(\.id)).union(extras.compilations.map(\.id))
+            return albums.filter { $0.kind == .album && !omitted.contains($0.id) }
+        case .singles: return albums.filter { $0.kind == .single }
+        case .live: return extras.live
+        case .other: return otherAlbums(albums)
+        case .appearsOn: return extras.appearsOn
+        }
     }
 
     /// 作品の横に送れる並び
     @ViewBuilder
-    private func shelf(_ title: String, _ albums: [AlbumSummary], showsArtist: Bool = false) -> some View {
+    private func shelf(_ shelf: AlbumShelf) -> some View {
+        let albums = albums(in: shelf)
         if !albums.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
-                Text(title).font(.title3.bold()).padding(.horizontal, 20)
+                albumShelfHeading(shelf, showsAll: albums.count > 5)
+                    .font(.title3.bold())
+                    .padding(.horizontal, 20)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("artist.shelf.\(shelf.rawValue)")
                 ScrollView(.horizontal) {
                     LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(albums) { album in
-                            Button { open(.album(album.id), zoomingFrom: "\(title)-\(album.id)") } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Artwork(url: album.artworkURL, size: 150, cornerRadius: 8)
-                                        .musicZoomSource("\(title)-\(album.id)", cornerRadius: 8)
-                                    Text(album.name)
-                                        .font(.subheadline)
-                                        .lineLimit(1)
-                                    if showsArtist, let name = album.artistName {
-                                        Text(name).font(.footnote).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
-                                    } else if let year = album.year {
-                                        Text("\(year)年").font(.footnote).foregroundStyle(.white.opacity(0.6))
-                                    }
-                                }
-                                .frame(width: 150, alignment: .leading)
-                            }
-                            .buttonStyle(.plain)
-                            .albumContextMenu(id: album.id, name: album.name, artist: artist.name, artworkURL: album.artworkURL)
+                            albumCard(album, shelf: shelf, size: 150) { next = $0 }
                         }
                     }
                     .padding(.horizontal, 20)
@@ -568,6 +640,100 @@ struct ArtistPage: View {
                 .scrollIndicators(.hidden)
             }
         }
+    }
+
+    @ViewBuilder
+    private func albumShelfHeading(_ shelf: AlbumShelf, showsAll: Bool) -> some View {
+        if showsAll {
+            Button { selectedAlbumShelf = shelf } label: {
+                HStack(spacing: 6) {
+                    Text(shelf.title)
+                    Image(systemName: "chevron.right")
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.6))
+                        .accessibilityHidden(true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("一覧を開く")
+        } else {
+            Text(shelf.title)
+        }
+    }
+
+    private func albumShelfPage(_ shelf: AlbumShelf) -> some View {
+        GeometryReader { proxy in
+            let width = max(0, proxy.size.width - 40)
+            let columnCount = max(2, Int((width + 14) / 174))
+            let artworkSize = max(0, (width - 14 * CGFloat(columnCount - 1)) / CGFloat(columnCount))
+            ScrollView {
+                LazyVStack(spacing: 20) {
+                    LazyVGrid(columns: Array(repeating: GridItem(.fixed(artworkSize), spacing: 14, alignment: .topLeading), count: columnCount),
+                              spacing: 20) {
+                        ForEach(albums(in: shelf)) { album in
+                            albumCard(album, shelf: shelf, size: artworkSize) { albumShelfNext = $0 }
+                        }
+                    }
+                    if shelf == .albums || shelf == .singles || shelf == .other {
+                        albumPager(automatic: true, screenIsVisible: isAlbumShelfVisible)
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+            }
+            .accessibilityIdentifier("artist.discography.grid")
+        }
+        .onNavigationVisibilityChange { isAlbumShelfVisible = $0 }
+        .modifier(listPageChrome(shelf.title))
+        .musicDestination($albumShelfNext, onOpenPlayer: onOpenPlayer)
+    }
+
+    @ViewBuilder
+    private func albumPager(automatic: Bool, screenIsVisible: Bool) -> some View {
+        if page?.id == artist.id, let continuation = page?.albumContinuation {
+            ArtistAlbumPager(continuationID: continuation.id, automatic: automatic, screenIsVisible: screenIsVisible,
+                             failed: failedAlbumContinuation == continuation.id, load: loadNextAlbums)
+        }
+    }
+
+    private func loadNextAlbums(after id: UUID) async {
+        guard !Task.isCancelled, let page, page.id == artist.id, page.albumContinuation?.id == id else { return }
+        do {
+            let updated = try await AppleMusicCatalog.shared.nextArtistAlbums(after: page)
+            guard !Task.isCancelled, self.page?.albumContinuation?.id == id else { return }
+            self.page = updated
+            failedAlbumContinuation = nil
+        } catch is CancellationError {
+        } catch {
+            guard !Task.isCancelled, self.page?.albumContinuation?.id == id else { return }
+            failedAlbumContinuation = id
+        }
+    }
+
+    private func albumCard(_ album: AlbumSummary, shelf: AlbumShelf, size: CGFloat,
+                           onOpen: @escaping (MusicDestination) -> Void) -> some View {
+        MusicZoomButton(key: "\(shelf.rawValue)-\(album.id)") { sourceID in
+            let preview = MusicShelfItem(id: album.id, kind: .album, title: album.name, subtitle: album.artistName ?? artist.name,
+                                         artwork: album.libraryArtwork, wideArtworkURL: album.artworkURL)
+            onOpen(MusicDestination(route: .album(album.id, inLibrary: album.isFromLibrary), artworkSourceID: sourceID, albumPreview: preview))
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                albumArtwork(album, size: size)
+                Text(album.name).font(.subheadline).lineLimit(1)
+                if shelf == .appearsOn, let name = album.artistName {
+                    Text(name).font(.footnote).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                } else if let year = album.year {
+                    Text("\(year)年").font(.footnote).foregroundStyle(.white.opacity(0.6))
+                }
+            }
+            .frame(width: size, alignment: .leading)
+        }
+        .buttonStyle(.plain)
+        .albumContextMenu(id: album.id, name: album.name, artist: album.artistName ?? artist.name,
+                          artworkURL: album.artworkURL, inLibrary: album.isFromLibrary)
+        .accessibilityIdentifier("artist.release.\(shelf.rawValue).\(album.id)")
     }
 
     private var footer: some View {
@@ -616,16 +782,24 @@ struct ArtistPage: View {
 
     /// 追加の並びは基本のページと独立して読む。空の段は表示しない。
     private func loadExtras() async {
-        extrasLoading = true
+        let id = artist.id
+        guard !Task.isCancelled, MusicLinks.isCatalogID(id) else { return }
         extrasError = nil
-        defer { extrasLoading = false }
+        let catalog = AppleMusicCatalog.shared
+        if let cached = catalog.cachedArtistExtras(id: id) {
+            loadedExtras = (id, cached)
+            return
+        }
+        let token = UUID()
+        extrasLoad = (id, token)
+        defer { if extrasLoad?.token == token { extrasLoad = nil } }
         do {
-            let loaded = try await ArtistExtras.load(id: artist.id)
-            try Task.checkCancellation()
-            extras = loaded
+            let loaded = try await catalog.artistExtras(id: id)
+            guard !Task.isCancelled, extrasLoad?.token == token else { return }
+            loadedExtras = (id, loaded)
         } catch is CancellationError {
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, extrasLoad?.token == token else { return }
             extrasError = "追加の作品を読み込めませんでした。"
         }
     }
@@ -633,11 +807,12 @@ struct ArtistPage: View {
     private func load() async {
         loadError = nil
         do {
-            page = try await model.artistPage(id: artist.id)
-            // 開きそうな作品（最新と、並びの初めの方）を先に読んでおく
-            AppleMusicCatalog.shared.prefetchAlbums((page?.albums ?? []).prefix(6).map(\.id))
+            let first = try await model.artistPage(id: artist.id)
+            guard !Task.isCancelled else { return }
+            if let page, page.id == first.id, page.albumRevision > first.albumRevision { return }
+            page = first
         } catch {
-            loadError = PlayerSheet.message(for: error)
+            if !Task.isCancelled, page == nil { loadError = PlayerSheet.message(for: error) }
         }
     }
 
@@ -648,10 +823,56 @@ struct ArtistPage: View {
         Task {
             defer { playingID = nil }
             do {
-                try await model.play(tracks: tracks, from: index, shuffle: shuffle)
+                try await model.play(tracks: tracks, from: index, shuffle: shuffle,
+                                     inLibrary: !MusicLinks.isCatalogID(artist.id))
             } catch {
                 TopBanner.shared.report(error)
             }
+        }
+    }
+}
+
+private struct ArtistAlbumPager: View {
+    let continuationID: UUID
+    let automatic: Bool
+    let screenIsVisible: Bool
+    let failed: Bool
+    let load: @MainActor (UUID) async -> Void
+
+    @State private var isInViewport = false
+    @State private var manualRequest: UUID?
+    @State private var loadingRequest: UUID?
+
+    private var request: UUID? {
+        guard screenIsVisible else { return nil }
+        if let manualRequest { return manualRequest }
+        return automatic && isInViewport && !failed ? continuationID : nil
+    }
+
+    var body: some View {
+        Group {
+            if loadingRequest != nil {
+                ProgressView().accessibilityLabel("作品を読み込み中")
+            } else {
+                Button(failed ? "もう一度読み込む" : "作品をさらに表示") { manualRequest = UUID() }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier(failed ? "artist.discography.retry" : "artist.discography.more")
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 44)
+        .foregroundStyle(.white)
+        .onGeometryChange(for: Bool.self) { [automatic] proxy in
+            guard automatic, let bounds = proxy.bounds(of: .scrollView) else { return false }
+            return proxy.frame(in: .scrollView).intersects(CGRect(origin: .zero, size: bounds.size))
+        } action: { isInViewport = $0 }
+        .task(id: request, priority: .utility) {
+            guard let request, !Task.isCancelled else { return }
+            loadingRequest = request
+            defer {
+                if loadingRequest == request { loadingRequest = nil }
+                if manualRequest == request { manualRequest = nil }
+            }
+            await load(continuationID)
         }
     }
 }
@@ -664,6 +885,7 @@ private struct ArtistListPageChrome: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .appBottomBarSafeArea()
             .foregroundStyle(.white)
             .background(Color.black.ignoresSafeArea())
             .environment(\.colorScheme, .dark)
@@ -753,7 +975,9 @@ final class ScrollTracker {
 /// 後ろに止めておく大きな写真。上へ送るとぼけて暗くなり、いちばん上から下へ引くと上から伸びる（ミュージックアプリと同じ）
 private struct HeroBackdrop: View {
     let url: URL?
+    let artwork: MusicKit.Artwork?
     let video: URL?
+    let allowsMotion: Bool
     let scroll: ScrollTracker
     let width: CGFloat
     let height: CGFloat
@@ -767,7 +991,7 @@ private struct HeroBackdrop: View {
         // 写真は画面の幅いっぱいの正方形に描く（ミュージックアプリと同じ）。写真の場所（縦長）いっぱいに広げると、
         // 正方形の写真の左右が切れて、端の人の顔が見切れる。写真の下は背景の色へ溶かし、その上に名前とボタンを置く
         let photoHeight = min(width, height)
-        HeroPhoto(url: url, video: video, isVisible: scrolled < height)
+        HeroPhoto(url: url, artwork: artwork, width: width, video: video, isVisible: allowsMotion && scrolled < height)
             // 下へ引いた分だけ高くし、上を起点に広げる（写真の上端は画面の上に付いたまま）
             .frame(width: width, height: photoHeight + pull)
             .clipped()
@@ -790,20 +1014,29 @@ private struct HeroBackdrop: View {
 /// （ミュージックアプリと同じ。音は出さない。視差効果を減らす設定・低電力モードのときは写真のまま）
 private struct HeroPhoto: View {
     let url: URL?
+    let artwork: MusicKit.Artwork?
+    let width: CGFloat
     var video: URL?
     var isVisible = true
     @Environment(\.reducesMotion) private var reduceMotion
+    @Environment(\.isLowPowerMode) private var lowPower
     @Environment(\.scenePhase) private var phase
+    @Environment(\.isAppPageActive) private var isTabActive
+    @Environment(\.isExpandedPlayerPresented) private var isPlayerPresented
 
     var body: some View {
         ZStack {
-            SizedArtworkImage(url: url) { phase in
-                if let image = phase.image { image.resizable().scaledToFill() } else {
-                    Color.white.opacity(0.08)
-                        .overlay(Image(systemName: "music.microphone").font(.largeTitle).foregroundStyle(.white.opacity(0.4)))
+            if let artwork {
+                ArtworkImage(artwork, width: width)
+            } else {
+                SizedArtworkImage(url: url) { phase in
+                    if let image = phase.image { image.resizable().scaledToFill() } else {
+                        Color.white.opacity(0.08)
+                            .overlay(Image(systemName: "music.microphone").font(.largeTitle).foregroundStyle(.white.opacity(0.4)))
+                    }
                 }
             }
-            if let video, isVisible, !reduceMotion, phase == .active {
+            if let video, isVisible, isTabActive, !isPlayerPresented, !reduceMotion, !lowPower, phase == .active {
                 // 映像の最初の絵が出るまでは写真のまま。出たら写真から映像へ溶かす
                 MotionArtworkVideo(url: video, isPlaying: true, onReady: { _ in }, fadeDuration: 0.6)
                     .id(video)

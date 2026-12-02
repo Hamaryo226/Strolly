@@ -53,15 +53,45 @@ enum PhotoVideoShareDemo {
             let audio = try audio(in: folder)
             let cover = UIGraphicsImageRenderer(size: CGSize(width: 180, height: 180)).image { c in UIColor.systemPink.setFill(); c.fill(CGRect(x: 0, y: 0, width: 180, height: 180)) }
             var report: [[String: Any]] = []
+            if ProcessInfo.processInfo.arguments.contains("--photo-audio-import-check") {
+                try await verifyAudioImport(audio, in: folder)
+                report.append(["audioImportLatestAndCleanup":true])
+            }
+            let timeline = LyricPlaybackTimeline(lines: lines)
+            let before = PhotoVideoLyric.current(timeline, at: 4999)
+            let boundary = PhotoVideoLyric.current(timeline, at: 5000)
+            let middle = PhotoVideoLyric.current(timeline, at: 5120)
+            let after = PhotoVideoLyric.current(timeline, at: 5240)
+            let gap = LyricPlaybackTimeline(lines: [LyricLine(id: 0, ms: 2000, text: "前の行", endMs: 4500),
+                                                    LyricLine(id: 1, ms: 5000, text: "次の行", endMs: 7000)])
+            let interlude = LyricPlaybackTimeline(lines: [LyricLine(id: 0, ms: 2000, text: "前の行", endMs: 4500),
+                                                          LyricLine(id: 1, ms: 4500, text: "", endMs: 5000),
+                                                          LyricLine(id: 2, ms: 5000, text: "次の行", endMs: 7000)])
+            guard before?.line.ms == 2000, (before?.opacity ?? 0) > 0.99,
+                  boundary?.line.ms == 5000, boundary?.previous?.ms == 2000,
+                  boundary?.transition == 0, abs((middle?.transition ?? 0) - 0.5) < 0.001,
+                  middle?.previous?.ms == 2000, after?.previous == nil, after?.opacity == 1,
+                  PhotoVideoLyric.current(timeline, at: 5500) == PhotoVideoLyric.current(timeline, at: 5533),
+                  PhotoVideoLyric.current(timeline, at: 2250) != PhotoVideoLyric.current(timeline, at: 2283),
+                  PhotoVideoLyric.current(gap, at: 4750) == nil,
+                  PhotoVideoLyric.current(gap, at: 5120)?.previous == nil,
+                  PhotoVideoLyric.current(interlude, at: 4750) == nil,
+                  PhotoVideoLyric.current(interlude, at: 5120)?.previous == nil else {
+                throw PhotoVideoExporter.Failure.message("歌詞の行遷移の検証に失敗しました。")
+            }
+            report.append(["lyricTransition":true, "gapAndInterlude":true, "transitionDurationMs":240])
             let remote = ProcessInfo.processInfo.arguments.firstIndex(of: "--photo-video-demo-hls").flatMap { index in
                 let args = ProcessInfo.processInfo.arguments
                 return index + 1 < args.count ? URL(string: args[index + 1]) : nil
             }
             for format in ShareCardFormat.allCases {
                 let request = PhotoVideoExporter.Request(item: item, photo: photo, artwork: cover, tint: .pink, format: format,
-                    clip: ShareVideoTiming.Clip(startMs: 2000, durationMs: 8000, songDurationMs: 12_000), lyrics: lines,
+                    clip: ShareVideoTiming.Clip(startMs: 2000, durationMs: 8000, songDurationMs: 12_000), lyrics: timeline,
                     motionURL: remote ?? motion, audioURL: audio, audioOriginMs: 0)
-                let url = try await PhotoVideoExporter.export(request, folder: folder) { _, _ in }
+                var frameProgressUpdates = 0
+                let url = try await PhotoVideoExporter.export(request, folder: folder) { _, message in
+                    if message == "動画を書き出し中" { frameProgressUpdates += 1 }
+                }
                 let target = folder.appendingPathComponent("\(format.rawValue).mp4")
                 try? FileManager.default.removeItem(at: target)
                 try FileManager.default.moveItem(at: url, to: target)
@@ -74,27 +104,41 @@ enum PhotoVideoShareDemo {
                 generator.appliesPreferredTrackTransform = true
                 generator.requestedTimeToleranceBefore = .zero
                 generator.requestedTimeToleranceAfter = .zero
-                for time in [0.7, 1.5, 3.5, 4.7, 5.5] {
+                for time in [0.7, 1.5, 2.967, 3.0, 3.133, 3.267, 3.5, 4.7, 5.0, 5.133, 5.267, 5.5] {
                     let frame = try await generator.image(at: CMTime(seconds: time, preferredTimescale: 600))
                     try UIImage(cgImage: frame.image).pngData()?.write(to: folder.appendingPathComponent("\(format.rawValue)-\(time).png"))
                 }
                 report.append(["format":format.rawValue, "duration":duration, "width":size.width, "height":size.height, "audioTracks":audioCount,
+                               "frameProgressUpdates":frameProgressUpdates,
                                "wordTimedLines":lines.filter(\.hasWordTiming).count, "lineTimedLines":lines.filter { !$0.isInterlude && !$0.hasWordTiming }.count])
             }
             // 失敗時に完成動画を残さず、音源不足を明確に返すことを確認する。
             do {
                 let request = PhotoVideoExporter.Request(item: item, photo: photo, artwork: cover, tint: .pink, format: .square,
-                    clip: ShareVideoTiming.Clip(startMs: 9000, durationMs: 8000, songDurationMs: nil), lyrics: [], motionURL: nil,
+                    clip: ShareVideoTiming.Clip(startMs: 9000, durationMs: 8000, songDurationMs: nil), lyrics: nil, motionURL: nil,
                     audioURL: audio, audioOriginMs: 0)
                 _ = try await PhotoVideoExporter.export(request, folder: folder) { _, _ in }
                 report.append(["audioRangeRejected":false])
             } catch { report.append(["audioRangeRejected":true]) }
             let silentRequest = PhotoVideoExporter.Request(item: item, photo: photo, artwork: cover, tint: .pink, format: .square,
-                clip: ShareVideoTiming.Clip(startMs: 0, durationMs: 2000, songDurationMs: nil), lyrics: [], motionURL: nil,
+                clip: ShareVideoTiming.Clip(startMs: 0, durationMs: 2000, songDurationMs: nil), lyrics: nil, motionURL: nil,
                 audioURL: nil, audioOriginMs: 0)
             let silentURL = try await PhotoVideoExporter.export(silentRequest, folder: folder) { _, _ in }
-            let silentCount = try await AVURLAsset(url: silentURL).loadTracks(withMediaType: .audio).count
-            report.append(["silentAudioTracks":silentCount])
+            let silentAsset = AVURLAsset(url: silentURL)
+            let silentCount = try await silentAsset.loadTracks(withMediaType: .audio).count
+            guard let track = try await silentAsset.loadTracks(withMediaType: .video).first else {
+                throw PhotoVideoExporter.Failure.message("静止画動画の映像トラックがありません。")
+            }
+            let reader = try AVAssetReader(asset: silentAsset)
+            let video = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+            reader.add(video)
+            guard reader.startReading() else { throw reader.error ?? PhotoVideoExporter.Failure.message("静止画動画を読み取れませんでした。") }
+            var frames = 0
+            while let sample = video.copyNextSampleBuffer() { frames += CMSampleBufferGetNumSamples(sample) }
+            guard reader.status == .completed, frames == 60, silentCount == 0 else {
+                throw PhotoVideoExporter.Failure.message("静止画動画のフレーム数または音声に誤りがあります。")
+            }
+            report.append(["silentAudioTracks":silentCount, "silentVideoFrames":frames])
             try FileManager.default.removeItem(at: silentURL)
             var cancellable: Task<URL, Error>?
             cancellable = Task {
@@ -116,6 +160,54 @@ enum PhotoVideoShareDemo {
         } catch {
             try? Data("export failed: \(error.localizedDescription)".utf8).write(to: folder.appendingPathComponent("failure.txt"))
             print("PhotoVideoDemo: failed")
+        }
+    }
+
+    private static func verifyAudioImport(_ audio: URL, in folder: URL) async throws {
+        let share = PhotoVideoShare()
+        defer { share.stop() }
+        let newer = folder.appendingPathComponent("replacement-\(UUID().uuidString).wav")
+        let invalid = folder.appendingPathComponent("invalid-\(UUID().uuidString).wav")
+        defer {
+            try? FileManager.default.removeItem(at: newer)
+            try? FileManager.default.removeItem(at: invalid)
+        }
+        try FileManager.default.copyItem(at: audio, to: newer)
+        try Data("無効な音源".utf8).write(to: invalid)
+        func waitForImport() async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while share.importingAudio, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            guard !share.importingAudio else { throw CocoaError(.fileReadUnknown) }
+        }
+
+        share.importAudio(audio)
+        share.importAudio(newer)
+        try await waitForImport()
+        guard let kept = share.audioURL, share.audioName == newer.lastPathComponent, share.error == nil else {
+            throw PhotoVideoExporter.Failure.message("新しい音源への切り替えを確認できませんでした。")
+        }
+        share.importAudio(invalid)
+        try await waitForImport()
+        let staged = try FileManager.default.contentsOfDirectory(atPath: kept.deletingLastPathComponent().path)
+        guard share.error != nil, share.audioURL == kept, staged == [kept.lastPathComponent] else {
+            throw PhotoVideoExporter.Failure.message("失敗した音源の後片付けを確認できませんでした。")
+        }
+        share.removeAudio()
+        guard share.audioURL == nil, !FileManager.default.fileExists(atPath: kept.path) else {
+            throw PhotoVideoExporter.Failure.message("音源を削除できませんでした。")
+        }
+        share.importAudio(newer)
+        share.stop()
+        share.importAudio(audio)
+        let directory = kept.deletingLastPathComponent()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while FileManager.default.fileExists(atPath: directory.path), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        guard !share.importingAudio, share.audioURL == nil, !FileManager.default.fileExists(atPath: directory.path) else {
+            throw PhotoVideoExporter.Failure.message("共有画面を閉じたあとの音源が残っています。")
         }
     }
 }

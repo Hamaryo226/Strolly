@@ -18,7 +18,7 @@ import SwiftUI
 /// Mac の Finder から取り出せる）。共有ボタンで AirDrop・メールなどで送ることもできる
 enum MovementLogExport {
     /// 記録がある日と、その日の件数
-    struct Day: Identifiable, Hashable {
+    struct Day: Identifiable, Hashable, Sendable {
         var id: Date { start }
         let start: Date
         var locations = 0
@@ -32,19 +32,20 @@ enum MovementLogExport {
     }
 
     /// 記録がある日（新しい順）
-    @MainActor
-    static func days(context: ModelContext) -> [Day] {
+    static func days(context: ModelContext) throws -> [Day] {
         let calendar = Calendar.current
         var days: [Date: Day] = [:]
         var locations = FetchDescriptor<LocationSample>()
         locations.propertiesToFetch = [\.timestamp]
-        for sample in (try? context.fetch(locations)) ?? [] {
+        try context.enumerate(locations) { sample in
+            try Task.checkCancellation()
             let day = calendar.startOfDay(for: sample.timestamp)
             days[day, default: Day(start: day)].locations += 1
         }
         var plays = FetchDescriptor<TrackPlayRecord>()
         plays.propertiesToFetch = [\.observedAt]
-        for play in (try? context.fetch(plays)) ?? [] {
+        try context.enumerate(plays) { play in
+            try Task.checkCancellation()
             let day = calendar.startOfDay(for: play.observedAt)
             days[day, default: Day(start: day)].plays += 1
         }
@@ -57,37 +58,31 @@ enum MovementLogExport {
     }
 
     /// その日の分を書き出して、ファイルの場所を返す
-    @MainActor
-    static func export(day: Date, context: ModelContext) async throws -> URL {
+    static func export(day: Date, container: ModelContainer) async throws -> URL {
+        let worker = Task.detached(priority: .userInitiated) {
+            try await exportDay(day, container: container)
+        }
+        return try await withTaskCancellationHandler(operation: { try await worker.value },
+                                                     onCancel: { worker.cancel() })
+    }
+
+    private static func exportDay(_ day: Date, container: ModelContainer) async throws -> URL {
         let calendar = Calendar.current
         let start = calendar.startOfDay(for: day)
         let end = calendar.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(24 * 3600)
 
-        let locations = try context.fetch(FetchDescriptor<LocationSample>(
-            predicate: #Predicate { $0.timestamp >= start && $0.timestamp < end }, sortBy: [SortDescriptor(\.timestamp)]))
-        let snapshots = try context.fetch(FetchDescriptor<PlaybackSnapshotRecord>(
-            predicate: #Predicate { $0.observedAt >= start && $0.observedAt < end }, sortBy: [SortDescriptor(\.observedAt)]))
-        let plays = try context.fetch(FetchDescriptor<TrackPlayRecord>(
-            predicate: #Predicate { $0.observedAt >= start && $0.observedAt < end }, sortBy: [SortDescriptor(\.observedAt)]))
-        let sessions = try context.fetch(FetchDescriptor<RecordingSession>(sortBy: [SortDescriptor(\.startedAt)]))
-            .filter { $0.startedAt < end && ($0.endedAt ?? .distantFuture) >= start }
-
+        let records = try readRecords(container: container, start: start, end: end)
         let dayMotion = await dayMotion(from: start, to: min(end, Date()))
-        let events = AppEventLog.events(on: start)
+        try Task.checkCancellation()
+        let events = await AppEventLog.events(on: start)
+        try Task.checkCancellation()
         let analysis = await MovementLogAnalysis.analyze(
-            points: locations.map(\.timedCoordinate),
-            plays: plays.map { play in
-                let begin = play.startedAt ?? play.observedAt
-                return MovementLogAnalysis.PlayInfo(
-                    playID: play.playID, title: "\(play.title) / \(play.artist)", status: play.statusRaw,
-                    failureReason: play.failureReason, discardReason: play.discardReasonRaw,
-                    roadMatch: play.roadMatchRaw, start: begin,
-                    end: play.endedAt ?? begin.addingTimeInterval(Double(play.durationMs) / 1000),
-                    route: play.route, rawRoute: play.rawRoute)
-            },
-            snapshots: snapshots.map { .init(time: $0.observedAt, isPlaying: $0.isPlaying && $0.contentID != nil) },
+            points: records.locations.map(\.timedCoordinate),
+            plays: records.plays.map(\.analysisInfo),
+            snapshots: records.snapshots.map { .init(time: $0.t, isPlaying: $0.isPlaying && $0.contentID != nil) },
             events: events,
             motion: dayMotion?.timeline)
+        try Task.checkCancellation()
 
         let info = Bundle.main.infoDictionary
         let log = Log(
@@ -97,32 +92,65 @@ enum MovementLogExport {
                        timeZone: TimeZone.current.identifier),
             analysis: analysis,
             day: dayString(start), start: start, end: end,
-            counts: .init(locations: locations.count, snapshots: snapshots.count, plays: plays.count,
-                          processed: plays.filter { $0.status == .processed }.count),
-            sessions: sessions.map { .init(id: $0.id, startedAt: $0.startedAt, endedAt: $0.endedAt) },
-            locations: locations.map {
-                .init(t: $0.timestamp, lat: $0.latitude, lon: $0.longitude, accuracy: $0.horizontalAccuracy,
-                      speed: $0.speed, session: $0.sessionID)
-            },
-            snapshots: snapshots.map {
-                .init(t: $0.observedAt, kind: $0.contentKind, contentID: $0.contentID, progressMs: $0.progressMs,
-                      isPlaying: $0.isPlaying)
-            },
-            plays: plays.map(Play.init),
+            counts: .init(locations: records.locations.count, snapshots: records.snapshots.count, plays: records.plays.count,
+                          processed: records.plays.count { $0.status == TrackPlayStatus.processed.rawValue }),
+            sessions: records.sessions, locations: records.locations, snapshots: records.snapshots, plays: records.plays,
             events: events,
             motion: dayMotion)
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        let timestamp = DateFormatter()
+        timestamp.calendar = Calendar(identifier: .gregorian)
+        timestamp.locale = Locale(identifier: "en_US_POSIX")
+        timestamp.timeZone = .current
+        timestamp.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSSXXX"
         encoder.dateEncodingStrategy = .custom { date, encoder in
             var container = encoder.singleValueContainer()
             try container.encode(timestamp.string(from: date))
         }
         let data = try encoder.encode(log)
+        try Task.checkCancellation()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let url = directory.appendingPathComponent(fileName(for: start))
         try data.write(to: url, options: .atomic)
         return url
+    }
+
+    private struct DayRecords {
+        let sessions: [Log.Session]
+        let locations: [Log.Location]
+        let snapshots: [Log.Snapshot]
+        let plays: [Play]
+    }
+
+    /// バックグラウンドのモデルから値だけを取り出す。非同期の分析に移る前にコンテキストを手放す。
+    private static func readRecords(container: ModelContainer, start: Date, end: Date) throws -> DayRecords {
+        try Task.checkCancellation()
+        let context = ModelContext(container)
+        let locations = try context.fetch(FetchDescriptor<LocationSample>(
+            predicate: #Predicate { $0.timestamp >= start && $0.timestamp < end }, sortBy: [SortDescriptor(\.timestamp)]))
+            .map {
+                Log.Location(t: $0.timestamp, lat: $0.latitude, lon: $0.longitude, accuracy: $0.horizontalAccuracy,
+                             speed: $0.speed, session: $0.sessionID)
+            }
+        let snapshots = try context.fetch(FetchDescriptor<PlaybackSnapshotRecord>(
+            predicate: #Predicate { $0.observedAt >= start && $0.observedAt < end }, sortBy: [SortDescriptor(\.observedAt)]))
+            .map {
+                Log.Snapshot(t: $0.observedAt, kind: $0.contentKind, contentID: $0.contentID, progressMs: $0.progressMs,
+                             isPlaying: $0.isPlaying)
+            }
+        let plays = try context.fetch(FetchDescriptor<TrackPlayRecord>(
+            predicate: #Predicate { $0.observedAt >= start && $0.observedAt < end }, sortBy: [SortDescriptor(\.observedAt)]))
+            .map {
+                try Task.checkCancellation()
+                return Play($0)
+            }
+        let sessions = try context.fetch(FetchDescriptor<RecordingSession>(
+            predicate: #Predicate { $0.startedAt < end }, sortBy: [SortDescriptor(\.startedAt)]))
+            .filter { ($0.endedAt ?? .distantFuture) >= start }
+            .map { Log.Session(id: $0.id, startedAt: $0.startedAt, endedAt: $0.endedAt) }
+        return DayRecords(sessions: sessions, locations: locations, snapshots: snapshots, plays: plays)
     }
 
     // MARK: - 形
@@ -155,6 +183,10 @@ enum MovementLogExport {
             let accuracy: Double
             let speed: Double
             let session: UUID
+
+            var timedCoordinate: TimedCoordinate {
+                TimedCoordinate(timestamp: t, coordinate: GeoPoint(latitude: lat, longitude: lon))
+            }
         }
 
         struct Snapshot: Encodable {
@@ -207,6 +239,14 @@ enum MovementLogExport {
         let rawRoute: PlayRoute?
         let motion: MotionTimeline?
 
+        var analysisInfo: MovementLogAnalysis.PlayInfo {
+            let begin = startedAt ?? observedAt
+            return MovementLogAnalysis.PlayInfo(
+                playID: playID, title: "\(title) / \(artist)", status: status,
+                failureReason: failureReason, discardReason: discardReason, roadMatch: roadMatch, start: begin,
+                end: endedAt ?? begin.addingTimeInterval(Double(durationMs) / 1000), route: route, rawRoute: rawRoute)
+        }
+
         init(_ play: TrackPlayRecord) {
             playID = play.playID
             trackID = play.trackID
@@ -227,7 +267,7 @@ enum MovementLogExport {
             roadMatch = play.roadMatchRaw
             railStretchCount = play.railStretchCount
             distanceMeters = play.distanceMeters
-            session = play.session?.id
+            session = play.owningSessionID
             runs = play.runs
             route = play.route
             rawRoute = play.rawRoute
@@ -303,7 +343,7 @@ enum MovementLogExport {
         let pedometer = CMPedometer()
         var result: [DayMotion.Steps] = []
         var from = start
-        while from < end {
+        while from < end && !Task.isCancelled {
             let to = min(from.addingTimeInterval(10 * 60), end)
             let data: CMPedometerData? = await withCheckedContinuation { continuation in
                 pedometer.queryPedometerData(from: from, to: to) { data, _ in continuation.resume(returning: data) }
@@ -320,24 +360,14 @@ enum MovementLogExport {
     // MARK: - 日付
 
     private static func dayString(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: date)
+        date.formatted(Date.ISO8601FormatStyle(timeZone: .current).year().month().day().dateSeparator(.dash))
     }
 
-    /// 端末の時間帯付きの ISO 8601（ミリ秒まで）
-    private static let timestamp: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        formatter.timeZone = .current
-        return formatter
-    }()
 }
 
 /// 開発用: 移動ログを日付ごとに書き出すページ（設定の「開発者向け」から）
 struct MovementLogExportView: View {
+    @Environment(AppModel.self) private var model
     @Environment(\.modelContext) private var context
     @State private var days: [MovementLogExport.Day]?
     /// 書き出したファイル（日ごと）
@@ -365,13 +395,31 @@ struct MovementLogExportView: View {
         }
         .navigationTitle("移動ログの書き出し")
         .navigationBarTitleDisplayMode(.inline)
-        .task {
-            days = MovementLogExport.days(context: context)
-            // 前に書き出したファイルがあれば、そのまま送れるようにする
-            for day in days ?? [] {
+        .taskAfterNavigationAppearance(id: true) { await loadDays() }
+    }
+
+    private func loadDays() async {
+        let container = context.container
+        let worker = Task.detached(priority: .userInitiated) {
+            let days = try MovementLogExport.days(context: ModelContext(container))
+            var files: [Date: URL] = [:]
+            for day in days {
+                try Task.checkCancellation()
                 let url = MovementLogExport.directory.appendingPathComponent(MovementLogExport.fileName(for: day.start))
                 if FileManager.default.fileExists(atPath: url.path) { files[day.start] = url }
             }
+            return (days, files)
+        }
+        do {
+            let (days, files) = try await withTaskCancellationHandler(operation: { try await worker.value },
+                                                                     onCancel: { worker.cancel() })
+            guard !Task.isCancelled else { return }
+            self.days = days
+            self.files = files
+        } catch {
+            guard !Task.isCancelled else { return }
+            days = []
+            errorText = "読み込めませんでした（\(error.localizedDescription)）"
         }
     }
 
@@ -406,7 +454,9 @@ struct MovementLogExportView: View {
         Task {
             defer { exporting = nil }
             do {
-                files[day] = try await MovementLogExport.export(day: day, context: context)
+                try await model.coordinator.flushInputs()
+                if context.hasChanges { try context.save() }
+                files[day] = try await MovementLogExport.export(day: day, container: context.container)
             } catch {
                 errorText = "書き出せませんでした（\(error.localizedDescription)）"
             }

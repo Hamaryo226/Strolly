@@ -9,8 +9,12 @@ struct NowPlayingIndicator: View {
     var color: Color = .white
     /// 全体の高さ（棒の太さと間隔はこれに合わせる）
     var height: CGFloat = 14
+    var isVisible = true
 
     @Environment(\.reducesMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.isAppPageActive) private var isTabActive
+    @Environment(\.isExpandedPlayerPresented) private var isPlayerPresented
 
     /// 棒ごとの動き: 2つの揺れを重ねて、決まった周期に見えないようにする（周期は秒）
     private static let bars: [(slow: Double, fast: Double, phase: Double, rest: CGFloat)] = [
@@ -21,7 +25,7 @@ struct NowPlayingIndicator: View {
     ]
 
     var body: some View {
-        let animate = isPlaying && !reduceMotion
+        let animate = isPlaying && isVisible && isTabActive && !isPlayerPresented && scenePhase == .active && !reduceMotion
         TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !animate)) { context in
             let t = context.date.timeIntervalSinceReferenceDate
             HStack(alignment: .center, spacing: height * 0.16) {

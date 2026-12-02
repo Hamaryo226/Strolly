@@ -2,6 +2,7 @@ import CoreLocation
 import Foundation
 import SoundWalkCore
 import SwiftData
+import UIKit
 import UserNotifications
 
 /// 前に曲を聴いた場所に来たら、「前にここで聴いた曲」を知らせる（設定でオンにしたときだけ）。
@@ -25,26 +26,17 @@ final class PlaceMemories {
     static let categoryID = "placeMemory"
     static let playActionID = "play"
 
-    private struct Spot: Sendable {
-        let key: String
-        let center: GeoPoint
-        let trackID: String
-        let title: String
-        let artist: String
-        let heardAt: Date
-    }
-
-    private var monitor: CLMonitor?
+    private var monitorTask: Task<CLMonitor, Never>?
     private var eventsTask: Task<Void, Never>?
-    private var spots: [String: Spot] = [:]
-    private var lastRefresh = Date.distantPast
+    private var refreshTask: Task<Void, Never>?
+    private var spotLoad: Task<PlaceMemoryCatalog?, Never>?
+    private var catalog: PlaceMemoryCatalog?
+    private var lastRefresh: (at: ContinuousClock.Instant, withoutCandidates: Bool)?
     private var container: ModelContainer?
 
     private static let monitorName = "placeMemories"
     private static let radius: CLLocationDistance = 120
     private static let maxRegions = 20
-    private static let quietDays: TimeInterval = 7 * 24 * 3600
-    private static let frequentDays = 15
     private static let notifiedKey = "placeMemoriesNotified"
 
     /// 起動したときに呼ぶ（オンなら見張りの知らせを受け取り始める。アプリが終了していて場所で起こされたときも）
@@ -62,52 +54,100 @@ final class PlaceMemories {
             guard granted else { return false }
             UserDefaults.standard.set(true, forKey: Settings.key)
             startMonitor()
-            lastRefresh = .distantPast
+            lastRefresh = nil
             refresh()
             return true
         }
         UserDefaults.standard.set(false, forKey: Settings.key)
-        eventsTask?.cancel()
-        eventsTask = nil
-        if let monitor {
-            for id in await monitor.identifiers { await monitor.remove(id) }
+        let events = eventsTask
+        events?.cancel()
+        let refresh = refreshTask
+        refreshTask?.cancel()
+        refreshTask = nil
+        spotLoad?.cancel()
+        spotLoad = nil
+        catalog = nil
+        // 追加中の監視があれば、それが止まってから監視を解除する。
+        await refresh?.value
+        await events?.value
+        if let monitor = await monitorTask?.value {
+            for id in await monitor.identifiers {
+                guard !Settings.isEnabled else { return true }
+                await monitor.remove(id)
+            }
         }
-        monitor = nil
-        return false
+        return Settings.isEnabled
     }
 
     /// 前面に出たときに呼ぶ。今いる所の近くの場所を見張り直す（6時間に1回まで）
     func refresh() {
-        guard Settings.isEnabled, Date().timeIntervalSince(lastRefresh) > 6 * 3600,
-              let here = CLLocationManager().location, let context = container?.mainContext else { return }
-        lastRefresh = Date()
-        Task {
-            await loadSpots(context: context)
-            watchNearest(here)
+        guard Settings.isEnabled else { return }
+        startMonitor()
+        guard refreshTask == nil,
+              UIApplication.shared.applicationState == .active else { return }
+        if let lastRefresh, lastRefresh.at.duration(to: .now) <= .seconds(6 * 3600),
+           !lastRefresh.withoutCandidates || currentCatalog?.spots.isEmpty == true { return }
+        guard HomePresence.shared.canRequestFix else { return }
+        refreshTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            defer { if !Task.isCancelled { self.refreshTask = nil } }
+            guard let catalog = await self.loadSpots(), !Task.isCancelled, Settings.isEnabled else { return }
+            let nearest: [NearbySpot]
+            if catalog.spots.isEmpty {
+                nearest = []
+            } else {
+                guard UIApplication.shared.applicationState == .active,
+                      let here = await HomePresence.shared.recentFix(), !Task.isCancelled, self.isCurrent(catalog) else { return }
+                nearest = await self.nearestSpots(to: here.coordinate, in: catalog)
+            }
+            if await self.updateMonitor(with: nearest, catalog: catalog) {
+                self.lastRefresh = (.now, catalog.spots.isEmpty)
+            }
         }
     }
 
-    /// 今いる所の近くの場所（20km 以内の近い順）を見張る
-    private func watchNearest(_ here: CLLocation) {
-        let nearest = spots.values
-            .map { ($0, here.distance(from: CLLocation(latitude: $0.center.latitude, longitude: $0.center.longitude))) }
-            .filter { $0.1 < 20_000 }
-            .sorted { $0.1 < $1.1 }
-            .prefix(Self.maxRegions)
-            .map(\.0)
-        Task {
-            guard let monitor = await ensureMonitor() else { return }
-            let wanted = Set(nearest.map(\.key))
-            for id in await monitor.identifiers where !wanted.contains(id) { await monitor.remove(id) }
-            let existing = Set(await monitor.identifiers)
-            for spot in nearest where !existing.contains(spot.key) {
-                let condition = CLMonitor.CircularGeographicCondition(
-                    center: CLLocationCoordinate2D(latitude: spot.center.latitude, longitude: spot.center.longitude),
-                    radius: Self.radius)
-                // 今その場所にいるなら、入ったことにしない（出てからまた入ったら知らせる）
-                await monitor.add(condition, identifier: spot.key, assuming: .unsatisfied)
-            }
+    private typealias NearbySpot = (spot: PlaceMemoryCatalog.Spot, distance: CLLocationDistance)
+
+    /// 今いる所の近くの場所を20km以内から近い順に選ぶ。
+    private func nearestSpots(to coordinate: CLLocationCoordinate2D, in catalog: PlaceMemoryCatalog) async -> [NearbySpot] {
+        let maximum = Self.maxRegions
+        let search = Task.detached(priority: .utility) {
+            let here = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+            let nearby = catalog.spots.values
+                .compactMap { spot -> NearbySpot? in
+                    guard !Task.isCancelled else { return nil }
+                    let distance = here.distance(from: CLLocation(latitude: spot.center.latitude, longitude: spot.center.longitude))
+                    return distance < 20_000 ? (spot, distance) : nil
+                }
+                .sorted { $0.distance < $1.distance }
+            return Array(nearby.prefix(maximum))
         }
+        return await withTaskCancellationHandler {
+            await search.value
+        } onCancel: {
+            search.cancel()
+        }
+    }
+
+    private func updateMonitor(with nearest: [NearbySpot], catalog: PlaceMemoryCatalog) async -> Bool {
+        guard !Task.isCancelled, Settings.isEnabled else { return false }
+        let monitor = await ensureMonitor()
+        let wanted = Set(nearest.map { $0.spot.key })
+        let existing = Set(await monitor.identifiers)
+        guard !Task.isCancelled, Settings.isEnabled, isCurrent(catalog) else { return false }
+        for id in existing where !wanted.contains(id) {
+            guard !Task.isCancelled, Settings.isEnabled else { return false }
+            await monitor.remove(id)
+        }
+        for (spot, distance) in nearest where !existing.contains(spot.key) {
+            guard !Task.isCancelled, Settings.isEnabled, isCurrent(catalog) else { return false }
+            let condition = CLMonitor.CircularGeographicCondition(
+                center: CLLocationCoordinate2D(latitude: spot.center.latitude, longitude: spot.center.longitude),
+                radius: Self.radius)
+            // 今その場所にいるなら、入ったことにしない（出てからまた入ったら知らせる）
+            await monitor.add(condition, identifier: spot.key, assuming: distance <= Self.radius ? .satisfied : .unsatisfied)
+        }
+        return !Task.isCancelled && Settings.isEnabled && isCurrent(catalog)
     }
 
     // MARK: - 見張り
@@ -115,7 +155,11 @@ final class PlaceMemories {
     private func startMonitor() {
         guard eventsTask == nil else { return }
         eventsTask = Task { [weak self] in
-            guard let monitor = await self?.ensureMonitor() else { return }
+            defer {
+                self?.eventsTask = nil
+                if Task.isCancelled, Settings.isEnabled { self?.startMonitor() }
+            }
+            guard let monitor = await self?.ensureMonitor(), !Task.isCancelled else { return }
             do {
                 for try await event in await monitor.events where event.state == .satisfied {
                     self?.entered(event.identifier)
@@ -124,23 +168,28 @@ final class PlaceMemories {
         }
     }
 
-    private func ensureMonitor() async -> CLMonitor? {
-        if let monitor { return monitor }
-        let created = await CLMonitor(Self.monitorName)
-        monitor = created
-        return created
+    private func ensureMonitor() async -> CLMonitor {
+        if let monitorTask { return await monitorTask.value }
+        // 初期化中に監視の更新とイベント受信が重なっても、同じ名前の監視を二重に開かない。
+        let opening = Task { await CLMonitor(Self.monitorName) }
+        monitorTask = opening
+        return await opening.value
     }
 
     private func entered(_ key: String) {
         guard Settings.isEnabled else { return }
-        if spots.isEmpty, let context = container?.mainContext {
-            Task {
-                await loadSpots(context: context)
-                if !spots.isEmpty { entered(key) }
-            }
+        if let catalog = currentCatalog {
+            notify(at: key, in: catalog)
             return
         }
-        guard let spot = spots[key] else { return }
+        Task { [weak self] in
+            guard let self, let catalog = await self.loadSpots(), Settings.isEnabled else { return }
+            self.notify(at: key, in: catalog)
+        }
+    }
+
+    private func notify(at key: String, in catalog: PlaceMemoryCatalog) {
+        guard Settings.isEnabled, isCurrent(catalog), let spot = catalog.spots[key] else { return }
         var notified = UserDefaults.standard.dictionary(forKey: Self.notifiedKey) as? [String: Double] ?? [:]
         let now = Date().timeIntervalSince1970
         if let last = notified[key], now - last < 24 * 3600 { return }
@@ -167,37 +216,45 @@ final class PlaceMemories {
 
     // MARK: - 場所
 
-    /// 曲を聴いた場所（1年以内）を升目でまとめる
-    /// 過去1年の記録から、場所ごとに最後に聴いた曲を集める。
-    /// ルートを読み解くのは重い（記録が何千曲もあると数秒かかる）ので、メインスレッドでは記録の生のデータを集めるだけにし、
-    /// 読み解くのは裏で行う（前面に戻ったときに画面が固まらないように。長くスリープしたあとに開くと、ちょうどここを通る）
-    private func loadSpots(context: ModelContext) async {
-        let since = Date().addingTimeInterval(-365 * 24 * 3600)
-        let processed = TrackPlayStatus.processed.rawValue
-        let plays = (try? context.fetch(FetchDescriptor<TrackPlayRecord>(
-            predicate: #Predicate { $0.statusRaw == processed && $0.observedAt >= since }))) ?? []
-        let rows = plays.map { play in
-            (routeData: play.routeData, trackID: play.trackID, title: play.title, artist: play.artist,
-             heardAt: play.startedAt ?? play.observedAt)
+    private var currentCatalog: PlaceMemoryCatalog? {
+        guard let catalog, isCurrent(catalog) else { return nil }
+        return catalog
+    }
+
+    private func isCurrent(_ catalog: PlaceMemoryCatalog) -> Bool {
+        catalog.isCurrent(historyVersion: RecordChanges.shared.version, calendar: .current, now: .now)
+    }
+
+    private func loadSpots() async -> PlaceMemoryCatalog? {
+        guard Settings.isEnabled, let container else { return nil }
+        if let currentCatalog { return currentCatalog }
+        if let spotLoad { return await spotLoad.value }
+        let load = Task(priority: .utility) { [weak self] () -> PlaceMemoryCatalog? in
+            guard let self else { return nil }
+            defer { if !Task.isCancelled { self.spotLoad = nil } }
+            // 読み込み中に記録が変わったら、一度だけ読み直す。
+            for _ in 0..<2 {
+                guard !Task.isCancelled, Settings.isEnabled else { return nil }
+                let version = RecordChanges.shared.version
+                let calendar = Calendar.current
+                let now = Date()
+                let previous = self.catalog
+                let changedIDs = previous.flatMap { RecordChanges.shared.playIDsChanged(after: $0.historyVersion) }
+                let worker = Task.detached(priority: .utility) {
+                    try PlaceMemoryCatalog.read(in: container, historyVersion: version, now: now, calendar: calendar,
+                                                previous: previous, changedIDs: changedIDs)
+                }
+                let result = await withTaskCancellationHandler(operation: { try? await worker.value },
+                                                               onCancel: { worker.cancel() })
+                guard !Task.isCancelled, Settings.isEnabled, let result else { return nil }
+                if self.isCurrent(result) {
+                    self.catalog = result
+                    return result
+                }
+            }
+            return nil
         }
-        let quietSince = Date().addingTimeInterval(-Self.quietDays)
-        let frequentDays = Self.frequentDays
-        spots = await Task.detached(priority: .utility) {
-            var latest: [String: Spot] = [:]
-            var days: [String: Set<Date>] = [:]
-            let calendar = Calendar.current
-            for row in rows {
-                guard let middle = PlaceNames.middle(of: row.routeData) else { continue }
-                // 約150mの升目
-                let key = "\(Int((middle.latitude * 750).rounded())):\(Int((middle.longitude * 600).rounded()))"
-                days[key, default: []].insert(calendar.startOfDay(for: row.heardAt))
-                if let current = latest[key], current.heardAt >= row.heardAt { continue }
-                latest[key] = Spot(key: key, center: middle, trackID: row.trackID, title: row.title,
-                                   artist: row.artist, heardAt: row.heardAt)
-            }
-            return latest.filter { key, spot in
-                spot.heardAt < quietSince && (days[key]?.count ?? 0) < frequentDays
-            }
-        }.value
+        spotLoad = load
+        return await load.value
     }
 }

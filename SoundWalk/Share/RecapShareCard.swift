@@ -35,12 +35,12 @@ struct RecapShareData {
 
     var hasRoute: Bool { lines.contains { $0.count >= 2 } }
 
-    init(recap: WeeklyRecap) {
+    init(recap: WeeklyRecap, lines: [[GeoPoint]]) {
         title = recap.title
         distance = TimeText.distance(recap.distanceMeters)
         walkDays = recap.walkDays
         songCount = recap.uniqueSongCount
-        lines = recap.lines
+        self.lines = lines
         artists = recap.topArtists.map { Artist(name: $0.name, artworkURL: $0.artworkURL, trackID: $0.trackID) }
         songs = recap.topSongs.prefix(2).map { Song(title: $0.title, artist: $0.artist, artworkURL: $0.artworkURL, trackID: $0.trackID) }
         trackPlays = recap.trackPlays
@@ -95,14 +95,7 @@ enum RecapShareMap {
     static let color = WalkShareData.routeColor
 
     static func render(lines: [[GeoPoint]], size: CGSize, dark: Bool) async -> UIImage? {
-        var rect = MKMapRect.null
-        for line in lines where line.count >= 2 {
-            for p in line {
-                let point = MKMapPoint(p.clCoordinate)
-                rect = rect.union(MKMapRect(x: point.x, y: point.y, width: 0, height: 0))
-            }
-        }
-        guard !rect.isNull else { return nil }
+        guard let rect = RouteMapBounds.covering(lines.lazy.filter { $0.count >= 2 }, pointSize: 0) else { return nil }
         // 線の太さと光の分だけ縁を空け、地図の縦横比に合わせて広げる（近すぎる道は、200m 四方までは寄らない）
         let margin: CGFloat = 16
         let minSpan = 200 * MKMapPointsPerMeterAtLatitude(rect.origin.coordinate.latitude)
@@ -115,9 +108,9 @@ enum RecapShareMap {
         options.scale = 3
         options.traitCollection = UITraitCollection(userInterfaceStyle: dark ? .dark : .light)
         options.pointOfInterestFilter = .excludingAll
-        guard let shot = try? await MKMapSnapshotter(options: options).start() else { return nil }
+        guard let shot = await RouteSnapshot.capture(options) else { return nil }
 
-        return UIGraphicsImageRenderer(size: size).image { context in
+        let image = UIGraphicsImageRenderer(size: size).image { context in
             shot.image.draw(at: .zero)
             let cg = context.cgContext
             cg.setLineCap(.round)
@@ -127,6 +120,7 @@ enum RecapShareMap {
             // 同じ色の淡い光を下に（線は1色のまま）
             cg.setShadow(offset: .zero, blur: 6, color: UIColor(color).withAlphaComponent(dark ? 0.9 : 0.5).cgColor)
             for line in lines where line.count >= 2 {
+                guard !Task.isCancelled else { return }
                 for (i, p) in line.enumerated() {
                     let point = shot.point(for: p.clCoordinate)
                     i == 0 ? cg.move(to: point) : cg.addLine(to: point)
@@ -134,6 +128,7 @@ enum RecapShareMap {
                 cg.strokePath()
             }
         }
+        return Task.isCancelled ? nil : image
     }
 }
 
@@ -356,8 +351,9 @@ struct RecapShareView: View {
     @State private var artworks: [URL: UIImage] = [:]
     @State private var tint: Color = .gray
     /// 撮った地図（形と、昼・夜の色ごと）
-    @State private var maps: [String: UIImage] = [:]
-    @State private var image: UIImage?
+    @State private var maps: [ShareCardRenderSelection.Map: UIImage] = [:]
+    @State private var failedMap: ShareCardRenderSelection.Map?
+    @State private var rendered: ShareCardRenderSelection.Image?
     @State private var loaded = false
 
     @MainActor
@@ -365,11 +361,23 @@ struct RecapShareView: View {
         ShareSheetPresenter.present { close in RecapShareView(data: data, onClose: close) }
     }
 
+    private var selection: ShareCardRenderSelection { .init(format: format, style: style) }
+    private var mapRequest: ShareCardRenderSelection.Map? { loaded && data.hasRoute ? selection.map : nil }
+
+    private var readySelection: ShareCardRenderSelection? {
+        guard loaded else { return nil }
+        if let mapRequest, maps[mapRequest] == nil, failedMap != mapRequest { return nil }
+        return selection
+    }
+
     var body: some View {
+        let mapRequest = mapRequest
+        let readySelection = readySelection
         NavigationStack {
             ScrollView {
                 VStack(spacing: 24) {
-                    ShareCardPreviewImage(image: image, format: format)
+                    ShareCardImagePreview(format: format, selection: readySelection, source: .recap,
+                                          rendered: $rendered, card: makeCard)
                         .frame(maxHeight: 420)
                         .padding(.horizontal, format == .square ? 24 : 60)
                     ShareCardOptions(format: $format, style: $style, tint: tint)
@@ -379,16 +387,14 @@ struct RecapShareView: View {
             }
             .background(Color(uiColor: .systemGroupedBackground))
             .safeAreaInset(edge: .bottom) {
-                Button {
-                    if let image { ActivityShare.present(image: image, title: data.shareTitle, url: nil) }
-                } label: {
-                    Label("画像を共有", systemImage: "square.and.arrow.up")
+                ShareCardExportButton(selection: readySelection, rendered: rendered, source: .recap,
+                                      title: data.shareTitle, card: makeCard) { preparing in
+                    Label(preparing ? "画像を準備中…" : "画像を共有", systemImage: "square.and.arrow.up")
                         .font(.headline)
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
-                .disabled(image == nil)
                 .padding(.horizontal, 20)
                 .padding(.vertical, 12)
                 .background(Color(uiColor: .systemGroupedBackground))
@@ -400,13 +406,17 @@ struct RecapShareView: View {
             }
         }
         .task { await load() }
-        .task(id: "\(format)-\(style)") { await render() }
+        .task(id: mapRequest) {
+            if let mapRequest { await prepareMap(mapRequest) }
+        }
     }
 
     private func load() async {
+        guard !loaded else { return }
         style = colorScheme == .dark ? .dark : .light
         var filled = data
         await filled.fillFromCatalog()
+        guard !Task.isCancelled else { return }
         data = filled
         await withTaskGroup(of: (URL, UIImage?).self) { group in
             for url in data.artworkURLs {
@@ -418,21 +428,25 @@ struct RecapShareView: View {
                 if let image { artworks[url] = image }
             }
         }
+        guard !Task.isCancelled else { return }
         tint = ShareTint.color(of: data.songs.first?.artworkURL.flatMap { artworks[$0] }, fallbackKey: data.title)
         loaded = true
-        await render()
     }
 
-    private func render() async {
-        guard loaded else { return }
-        let format = format, style = style
-        let key = "\(format)-\(style.isDark)"
-        if maps[key] == nil, data.hasRoute,
-           let map = await RecapShareMap.render(lines: data.lines, size: RecapShareCard.mapSize(format), dark: style.isDark) {
-            maps[key] = map
+    private func prepareMap(_ request: ShareCardRenderSelection.Map) async {
+        guard !Task.isCancelled, request == mapRequest, maps[request] == nil else { return }
+        if failedMap == request { failedMap = nil }
+        let map = await RecapShareMap.render(lines: data.lines, size: RecapShareCard.mapSize(request.format), dark: request.isDark)
+        guard !Task.isCancelled, request == mapRequest else { return }
+        if let map {
+            maps[request] = map
+        } else {
+            failedMap = request
         }
-        guard format == self.format, style == self.style else { return }
-        image = ShareCardRenderer.image(RecapShareCard(data: data, map: maps[key], artworks: artworks, tint: tint,
-                                                       style: style, format: format), format: format)
+    }
+
+    private func makeCard(_ selection: ShareCardRenderSelection) -> RecapShareCard {
+        RecapShareCard(data: data, map: maps[selection.map], artworks: artworks, tint: tint,
+                      style: selection.style, format: selection.format)
     }
 }

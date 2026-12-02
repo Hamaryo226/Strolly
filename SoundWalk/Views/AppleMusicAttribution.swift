@@ -22,7 +22,8 @@ enum MusicLinks {
     /// 曲を選んだ状態のアルバムのページ
     static func albumURL(albumID: String, trackID: String?) -> URL? {
         guard isCatalogID(albumID) else { return nil }
-        return URL(string: "https://music.apple.com/album/\(albumID)" + (trackID.map { "?i=\($0)" } ?? ""))
+        let trackQuery = trackID.flatMap { isCatalogID($0) ? "?i=\($0)" : nil } ?? ""
+        return URL(string: "https://music.apple.com/album/\(albumID)" + trackQuery)
     }
 
     static func artistURL(_ artistID: String) -> URL? {

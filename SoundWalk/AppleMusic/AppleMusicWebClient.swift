@@ -41,23 +41,24 @@ final class AppleMusicWebClient {
         return URLSession(configuration: config, delegate: publicRedirectGuard, delegateQueue: nil)
     }()
 
-    var authenticationSummary: String {
-        "歌詞：\(authenticationSummary(scope: "lyrics"))／動画：\(authenticationSummary(scope: "motion"))"
+    private static let motionAuthentication = "Web公開クライアント認証（自動）"
+
+    func authenticationSummary() async -> String {
+        let lyricsAuthentication: String
+        do { lyricsAuthentication = Self.describeCredentials(try await AppleMusicCredentials.read()) }
+        catch { lyricsAuthentication = "保存した認証情報を読み取れません" }
+        return "歌詞：\(lyricsAuthentication)／動画：\(Self.motionAuthentication)"
     }
 
-    private func authenticationSummary(scope: String) -> String {
-        if scope == "motion" { return "Web公開クライアント認証（自動）" }
-        let credentials: AppleMusicCredentials?
-        do { credentials = try AppleMusicCredentials.load() }
-        catch { return "保存した認証情報を読み取れません" }
+    private static func describeCredentials(_ credentials: AppleMusicCredentials?) -> String {
         if let credentials, !credentials.bearer.isEmpty {
-            return scope == "lyrics" && !credentials.userToken.isEmpty ? "保存済みBearer＋ユーザートークン" : "保存済みBearer"
+            return !credentials.userToken.isEmpty ? "保存済みBearer＋ユーザートークン" : "保存済みBearer"
         }
         if let credentials, !credentials.userToken.isEmpty { return "Web公開クライアント認証＋ユーザートークン" }
         return "MusicKit（アプリの権限）"
     }
 
-    func saveCredentials(bearer: String, userToken: String) throws {
+    func saveCredentials(bearer: String, userToken: String) async throws {
         let value = AppleMusicCredentials(bearer: bearer.trimmingCharacters(in: .whitespacesAndNewlines),
                                         userToken: userToken.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !(value.bearer.isEmpty && value.userToken.isEmpty),
@@ -65,12 +66,12 @@ final class AppleMusicWebClient {
               !value.userToken.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
             throw Failure.message("Bearerまたはユーザートークンを入力してください。改行や制御文字は使えません。")
         }
-        try value.save()
+        try await value.store()
         reset()
     }
 
-    func deleteCredentials() throws {
-        try AppleMusicCredentials.delete()
+    func deleteCredentials() async throws {
+        try await AppleMusicCredentials.remove()
         reset()
     }
 
@@ -98,6 +99,15 @@ final class AppleMusicWebClient {
         var catalogHasLyrics: Bool?
         var failedStatuses: [Int] = []
         do {
+            let credentials: AppleMusicCredentials?
+            do { credentials = try await AppleMusicCredentials.read() }
+            catch {
+                record("認証：保存した認証情報を読み取れません", scope: "lyrics", traceID: traceID)
+                throw error
+            }
+            try Task.checkCancellation()
+            guard generation == revision else { return nil }
+            record("認証：\(Self.describeCredentials(credentials))", scope: "lyrics", traceID: traceID)
             let storefront = try await storefront()
             if AppleMusicCatalog.isAuthorized, let song = try? await AppleMusicCatalog.shared.song(id: trackID) {
                 if song.hasLyrics == true {
@@ -115,7 +125,7 @@ final class AppleMusicWebClient {
                 plain.queryItems = nil
                 for candidate in [url, plain.url!] {
                     do {
-                        let payload = try await request(candidate, scope: "lyrics", traceID: traceID)
+                        let payload = try await request(candidate, scope: "lyrics", traceID: traceID, credentials: credentials)
                         guard generation == revision, AppleMusicWebSettings.lyricsEnabled else { return nil }
                         if let ttml = payload.ttml {
                             if activeTraces["lyrics"] == traceID { lyricsStatus = "\(kind)：TTML取得成功" }
@@ -220,14 +230,14 @@ final class AppleMusicWebClient {
         return AppleMusicWebSettings.storefront
     }
 
-    private func request(_ url: URL, scope: String, traceID: UUID) async throws -> AppleMusicPayload {
+    private func request(_ url: URL, scope: String, traceID: UUID,
+                         credentials: AppleMusicCredentials? = nil) async throws -> AppleMusicPayload {
         try Task.checkCancellation()
         guard !denied.contains(scope) else { throw Failure.message("認証が拒否されています。認証情報を更新して再試行してください。") }
         guard retryAfter[scope, default: .distantPast] <= .now else { throw Failure.message("通信を一時停止しています。1分後に再試行できます。") }
         let generation = revision
         do {
             let data: Data
-            let credentials = scope == "lyrics" ? try AppleMusicCredentials.load() : nil
             if scope == "motion" || credentials != nil {
                 record("GET \(url.host ?? "")\(url.path)\(url.query == nil ? "（基本要求）" : "（拡張要求）")", scope: scope, traceID: traceID)
                 var request = URLRequest(url: url)
@@ -328,8 +338,9 @@ final class AppleMusicWebClient {
     private func beginTrace(scope: String, trackID: String) -> UUID {
         let id = UUID()
         activeTraces[scope] = id
-        let heading = "曲ID \(trackID)／認証：\(authenticationSummary(scope: scope))"
-        if scope == "lyrics" { lyricsDiagnostics = [heading] } else { motionDiagnostics = [heading] }
+        let heading = "曲ID \(trackID)"
+        if scope == "lyrics" { lyricsDiagnostics = [heading] }
+        else { motionDiagnostics = ["\(heading)／認証：\(Self.motionAuthentication)"] }
         return id
     }
 
@@ -392,14 +403,28 @@ private final class AppleMusicRedirectGuard: NSObject, URLSessionTaskDelegate, @
     }
 }
 
-private struct AppleMusicCredentials: Codable {
+private struct AppleMusicCredentials: Codable, Sendable {
     let bearer: String
     let userToken: String
     // 研究版で保存した項目をそのまま継承するため service/account は変更しない。
     private static let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                                kSecAttrService as String: "com.ryotahamaguchi.soundwalk.research",
                                                kSecAttrAccount as String: "apple-music"]
-    static func load() throws -> Self? {
+    private static let queue = DispatchQueue(label: "com.soundwalk.apple-music-keychain", qos: .utility)
+
+    static func read() async throws -> Self? { try await perform { try load() } }
+
+    func store() async throws { try await Self.perform { try save() } }
+
+    static func remove() async throws { try await perform { try delete() } }
+
+    private static func perform<Value: Sendable>(_ work: @escaping @Sendable () throws -> Value) async throws -> Value {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { continuation.resume(with: Result(catching: work)) }
+        }
+    }
+
+    private static func load() throws -> Self? {
         var query = query
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -409,7 +434,7 @@ private struct AppleMusicCredentials: Codable {
         guard status == errSecSuccess, let data = value as? Data else { throw keychainError }
         return try JSONDecoder().decode(Self.self, from: data)
     }
-    func save() throws {
+    private func save() throws {
         let data = try JSONEncoder().encode(self)
         let attributes: [String: Any] = [kSecValueData as String: data,
                                        kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
@@ -420,7 +445,7 @@ private struct AppleMusicCredentials: Codable {
             guard SecItemAdd(query as CFDictionary, nil) == errSecSuccess else { throw Self.keychainError }
         } else if status != errSecSuccess { throw Self.keychainError }
     }
-    static func delete() throws {
+    private static func delete() throws {
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw keychainError }
     }

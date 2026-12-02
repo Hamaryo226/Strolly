@@ -38,8 +38,8 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         # バージョン（App Store・TestFlight に出る）とビルド番号。TestFlight に上げるたびにビルド番号を増やす
         MARKETING_VERSION: "1.0"
-        CURRENT_PROJECT_VERSION: "2"
-        # アプリアイコン（仮。足跡の形の音符）。1024px の1枚から各サイズを作る
+        CURRENT_PROJECT_VERSION: "320"
+        # 地図とルートのアプリアイコン。表示モードごとの1024px画像から各サイズを作る
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     # SharePlay（一緒に聴く）
     entitlements:
@@ -78,6 +78,12 @@ targets:
         # 開発用に書き出した移動ログ（書類の MovementLogs）を、ファイルアプリや Mac の Finder から取り出せるようにする
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: com.ryotahamaguchi.soundwalk.backup
+            UTTypeDescription: Strolly のバックアップ
+            UTTypeConformsTo: [public.data, public.content]
+            UTTypeTagSpecification:
+              public.filename-extension: [footnote]
     # Xcode Cloud のワークフローが使っているスキーム（Strolly に切り替えたら消す）
     scheme: {}
 
@@ -98,7 +104,7 @@ targets:
         CODE_SIGN_STYLE: Automatic
         TARGETED_DEVICE_FAMILY: "1"
         MARKETING_VERSION: "1.0"
-        CURRENT_PROJECT_VERSION: "2"
+        CURRENT_PROJECT_VERSION: "320"
     entitlements:
       path: Widgets/FootnoteWidgets.entitlements
       properties:
@@ -112,6 +118,84 @@ targets:
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
 
+  BottomBarUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources: [Tests/BottomBar/UITests]
+    dependencies:
+      - target: SoundWalk
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ryotahamaguchi.soundwalk.bottom-bar-tests
+        GENERATE_INFOPLIST_FILE: YES
+        TARGETED_DEVICE_FAMILY: "1"
+
+  RecordingPersistenceTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests/Recording/UnitTests
+      - SoundWalk/AppleMusic/AudioOutputChanges.swift
+      - SoundWalk/AppleMusic/PlaybackDisplayClock.swift
+      - SoundWalk/Debug/AppEventLog.swift
+      - SoundWalk/Lyrics/LyricGlyphTiming.swift
+      - SoundWalk/Lyrics/LyricLine.swift
+      - SoundWalk/Lyrics/LyricPlaybackTimeline.swift
+      - SoundWalk/Location/MotionHistory.swift
+      - SoundWalk/Location/LocationRecorder.swift
+      - SoundWalk/Models/PersistenceModels.swift
+      - SoundWalk/Recording/InterruptedRecordingRecovery.swift
+      - SoundWalk/Recording/PendingLocationJournal.swift
+      - SoundWalk/Recording/PlaybackSampler.swift
+      - SoundWalk/Recording/RecordChanges.swift
+      - SoundWalk/Recording/RecordingInputWriter.swift
+      - SoundWalk/Recording/RouteLocationSamples.swift
+      - SoundWalk/Recording/RouteMaintenance.swift
+      - SoundWalk/Recording/RouteMatchingWork.swift
+      - SoundWalk/Records/DayRecordSnapshot.swift
+      - SoundWalk/Records/HomeListeningHistory.swift
+      - SoundWalk/Records/LegacyArtworkRepair.swift
+      - SoundWalk/Records/ListeningStats.swift
+      - SoundWalk/Records/ListeningStatsHistory.swift
+      - SoundWalk/Records/LocalMusicHistory.swift
+      - SoundWalk/Records/MusicRecommendationHistory.swift
+      - SoundWalk/Records/PlaceMemoryCatalog.swift
+      - SoundWalk/Records/PlayHistoryLoader.swift
+      - SoundWalk/Records/PlayHistoryPage.swift
+      - SoundWalk/Records/RecordBackup.swift
+      - SoundWalk/Records/RecordBackupArchive.swift
+      - SoundWalk/Records/RecordDay.swift
+      - SoundWalk/Records/RecordDayLoader.swift
+      - SoundWalk/Records/RecordPageReader.swift
+      - SoundWalk/Records/ReplayActiveStroke.swift
+      - SoundWalk/Records/ReplayPlaybackClock.swift
+      - SoundWalk/Records/ReplayRouteChains.swift
+      - SoundWalk/Records/RecordedSongSearch.swift
+      - SoundWalk/Records/RouteMapBounds.swift
+      - SoundWalk/Records/RouteSnapshot.swift
+      - SoundWalk/Records/SpotlightIndexState.swift
+      - SoundWalk/Records/SpotlightRoutePoints.swift
+      - SoundWalk/Records/StoredRecordBatches.swift
+      - SoundWalk/Records/WalkPhotoRequest.swift
+      - SoundWalk/Records/WeeklyRecap.swift
+      - SoundWalk/Views/AppleMusicAttribution.swift
+      - SoundWalk/Views/GeoPoint+MapKit.swift
+      - SoundWalk/Views/ListeningHeatGrid.swift
+      - SoundWalk/Views/MapAnnotationViewport.swift
+      - SoundWalk/Views/MapEdgeEffectRemover.swift
+      - SoundWalk/Views/MapHistoryUpdate.swift
+      - SoundWalk/Views/MapRouteBoundsIndex.swift
+      - SoundWalk/Views/MapRouteStrokeGeometry.swift
+      - SoundWalk/Views/NearbyRouteArea.swift
+      - SoundWalk/Views/RecordingTrailStroke.swift
+    dependencies:
+      - package: SoundWalkCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ryotahamaguchi.soundwalk.recording-tests
+        GENERATE_INFOPLIST_FILE: YES
+
 # アーカイブの名前はスキームの名前になるので、Strolly のスキームも作る
 schemes:
   Strolly:
@@ -122,6 +206,7 @@ schemes:
       config: Debug
     test:
       config: Debug
+      targets: [BottomBarUITests, RecordingPersistenceTests]
     profile:
       config: Release
     analyze:

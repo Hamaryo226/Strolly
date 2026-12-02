@@ -8,17 +8,30 @@ import UserNotifications
 @MainActor @Observable
 final class HomePresence: NSObject, CLLocationManagerDelegate {
     static let shared = HomePresence()
-    private let manager = CLLocationManager()
+    private static let enabledKey = "homePause.enabled"
+    @ObservationIgnored private lazy var manager: CLLocationManager = {
+        let manager = CLLocationManager()
+        manager.delegate = self
+        manager.desiredAccuracy = kCLLocationAccuracyBest
+        return manager
+    }()
     private let defaults = UserDefaults.standard
     private let innerID = "footnote.home.arrival"
     private let outerID = "footnote.home.departure"
     private(set) var coordinate: CLLocationCoordinate2D?
     private(set) var enabled = false
     private(set) var isHome: Bool?
-    private(set) var lastFix: CLLocation?
+    @ObservationIgnored private var lastFix: CLLocation?
     private(set) var notificationsEnabled = false
     private(set) var error: String?
     var onChange: (() -> Void)?
+    @ObservationIgnored private var isRequestingFix = false
+    @ObservationIgnored private var needsHomeAccuracy = false
+    @ObservationIgnored private var fixWaiters: [UUID: AsyncStream<CLLocation>.Continuation] = [:]
+
+    #if DEBUG
+    private static let profilesHomeMap = ProcessInfo.processInfo.arguments.contains("--profile-home-map")
+    #endif
 
     var pausesRecording: Bool { enabled && coordinate != nil && isHome != false }
     var status: String {
@@ -32,9 +45,7 @@ final class HomePresence: NSObject, CLLocationManagerDelegate {
 
     private override init() {
         super.init()
-        manager.delegate = self
-        manager.desiredAccuracy = kCLLocationAccuracyBest
-        enabled = defaults.bool(forKey: "homePause.enabled")
+        enabled = defaults.bool(forKey: Self.enabledKey)
         notificationsEnabled = defaults.bool(forKey: "homePause.notifications")
         if let lat = defaults.object(forKey: "homePause.latitude") as? Double,
            let lon = defaults.object(forKey: "homePause.longitude") as? Double {
@@ -55,7 +66,7 @@ final class HomePresence: NSObject, CLLocationManagerDelegate {
 
     func setEnabled(_ value: Bool) {
         enabled = value && coordinate != nil
-        defaults.set(enabled, forKey: "homePause.enabled")
+        defaults.set(enabled, forKey: Self.enabledKey)
         defaults.removeObject(forKey: "homePause.lastState")
         isHome = nil
         onChange?()
@@ -70,30 +81,126 @@ final class HomePresence: NSObject, CLLocationManagerDelegate {
     }
 
     func refreshMonitoring() {
-        for region in manager.monitoredRegions where region.identifier == innerID || region.identifier == outerID {
-            manager.stopMonitoring(for: region)
-        }
-        guard enabled, let coordinate else { return }
-        if manager.authorizationStatus == .authorizedAlways,
+        // 一度も設定していなければ解除対象もない。位置取得に使うまでマネージャーを作らない。
+        guard defaults.object(forKey: Self.enabledKey) != nil else { return }
+        let existing = manager.monitoredRegions.filter { $0.identifier == innerID || $0.identifier == outerID }
+        if enabled, let coordinate, manager.authorizationStatus == .authorizedAlways,
            CLLocationManager.isMonitoringAvailable(for: CLCircularRegion.self) {
             for (id, radius) in [(innerID, HomeBoundary.arrivalMeters), (outerID, HomeBoundary.departureMeters)] {
-                let region = CLCircularRegion(center: coordinate, radius: radius, identifier: id)
-                manager.startMonitoring(for: region)
+                let region: CLCircularRegion
+                if let registered = existing.first(where: { $0.identifier == id }) as? CLCircularRegion,
+                   matches(registered), abs(registered.radius - radius) < 0.01,
+                   registered.notifyOnEntry, registered.notifyOnExit {
+                    region = registered
+                } else {
+                    // 同じIDで開始すると iOS が古い範囲を置き換える。
+                    region = CLCircularRegion(center: coordinate, radius: radius, identifier: id)
+                    manager.startMonitoring(for: region)
+                }
                 manager.requestState(for: region)
             }
+        } else {
+            for region in existing { manager.stopMonitoring(for: region) }
+        }
+        refreshHomeState()
+    }
+
+    func refreshHomeState(reusingRecent: Bool = false) {
+        guard enabled, coordinate != nil else { return }
+        if reusingRecent, canRequestFix,
+           let fix = cachedRecentFix(maximumAccuracy: HomeBoundary.maximumAccuracyMeters, maximumAge: 5) {
+            updateHomeState(using: fix)
+            return
         }
         requestFix()
     }
 
-    func requestFix() {
+    private func requestFix() {
         error = nil
-        guard manager.authorizationStatus == .authorizedAlways || manager.authorizationStatus == .authorizedWhenInUse else { return }
+        guard canRequestFix else { return }
+        needsHomeAccuracy = true
+        requestLocation()
+    }
+
+    var canRequestFix: Bool {
+        manager.authorizationStatus == .authorizedAlways || manager.authorizationStatus == .authorizedWhenInUse
+    }
+
+    /// 記録や自宅の判定に届いた現在地を再利用し、必要なときだけ1回取得する。
+    func recentFix() async -> CLLocation? {
+        guard canRequestFix, !Task.isCancelled else { return nil }
+        if let fix = cachedRecentFix() { return fix }
+        return await nextFix()
+    }
+
+    /// 地図の初期表示は直近の精度のよい位置を使う。「現在地を表示」は改めて測る。
+    func mapFix(reusingRecent: Bool) async -> CLLocation? {
+        guard !Task.isCancelled else { return nil }
+        error = nil
+        guard canRequestFix else { return nil }
+        if reusingRecent, let fix = cachedRecentFix(maximumAccuracy: HomeBoundary.maximumAccuracyMeters) {
+            #if DEBUG
+            if Self.profilesHomeMap { AppEventLog.record("homeMapReusedFix") }
+            #endif
+            return fix
+        }
+        return await nextFix(highAccuracy: true)
+    }
+
+    private func cachedRecentFix(maximumAccuracy: Double = .infinity, maximumAge: TimeInterval = 30) -> CLLocation? {
+        if let lastFix, Self.isRecent(lastFix, maximumAge: maximumAge), lastFix.horizontalAccuracy <= maximumAccuracy {
+            return lastFix
+        }
+        guard let fix = manager.location, Self.isRecent(fix, maximumAge: maximumAge),
+              fix.horizontalAccuracy <= maximumAccuracy else { return nil }
+        return fix
+    }
+
+    private func nextFix(highAccuracy: Bool = false) async -> CLLocation? {
+        guard !Task.isCancelled else { return nil }
+        let (stream, waiter) = AsyncStream.makeStream(of: CLLocation.self, bufferingPolicy: .bufferingNewest(1))
+        let id = UUID()
+        fixWaiters[id] = waiter
+        defer { fixWaiters[id] = nil }
+        if highAccuracy { needsHomeAccuracy = true }
+        requestLocation()
+        for await fix in stream { return Task.isCancelled ? nil : fix }
+        return nil
+    }
+
+    private func requestLocation() {
+        // 自宅の確認が重なったら、同じ要求の精度を上げる。
+        manager.desiredAccuracy = needsHomeAccuracy ? kCLLocationAccuracyBest : kCLLocationAccuracyHundredMeters
+        guard !isRequestingFix else { return }
+        isRequestingFix = true
+        #if DEBUG
+        if Self.profilesHomeMap { AppEventLog.record("homeLocationRequested") }
+        #endif
         manager.requestLocation()
     }
 
+    private static func isRecent(_ fix: CLLocation, maximumAge: TimeInterval = 30) -> Bool {
+        fix.horizontalAccuracy >= 0 && abs(fix.timestamp.timeIntervalSinceNow) <= maximumAge
+            && CLLocationCoordinate2DIsValid(fix.coordinate)
+    }
+
+    private func finishFixWaiters(with fix: CLLocation?) {
+        guard !fixWaiters.isEmpty else { return }
+        for waiter in fixWaiters.values {
+            if let fix { waiter.yield(fix) }
+            waiter.finish()
+        }
+        fixWaiters.removeAll()
+    }
+
     func observe(_ fix: CLLocation) {
-        guard fix.horizontalAccuracy >= 0, abs(fix.timestamp.timeIntervalSinceNow) <= 30 else { return }
+        guard Self.isRecent(fix) else { return }
         lastFix = fix
+        finishFixWaiters(with: fix)
+        updateHomeState(using: fix)
+    }
+
+    private func updateHomeState(using fix: CLLocation) {
         guard enabled, let coordinate else { return }
         let center = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
         if let value = HomeBoundary.isHome(distance: fix.distance(from: center), accuracy: fix.horizontalAccuracy,
@@ -132,10 +239,23 @@ final class HomePresence: NSObject, CLLocationManagerDelegate {
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        MainActor.assumeIsolated { for location in locations { observe(location) } }
+        MainActor.assumeIsolated {
+            isRequestingFix = false
+            needsHomeAccuracy = false
+            for location in locations { observe(location) }
+            finishFixWaiters(with: nil)
+        }
     }
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        MainActor.assumeIsolated { refreshMonitoring() }
+        MainActor.assumeIsolated {
+            if !canRequestFix, isRequestingFix {
+                manager.stopUpdatingLocation()
+                isRequestingFix = false
+                needsHomeAccuracy = false
+                finishFixWaiters(with: nil)
+            }
+            refreshMonitoring()
+        }
     }
     private func matches(_ region: CLRegion) -> Bool {
         guard enabled, let coordinate, let circle = region as? CLCircularRegion else { return false }
@@ -161,7 +281,12 @@ final class HomePresence: NSObject, CLLocationManagerDelegate {
         }
     }
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError failure: Error) {
-        MainActor.assumeIsolated { error = "現在地を取得できませんでした。もう一度お試しください。" }
+        MainActor.assumeIsolated {
+            if needsHomeAccuracy { error = "現在地を取得できませんでした。もう一度お試しください。" }
+            isRequestingFix = false
+            needsHomeAccuracy = false
+            finishFixWaiters(with: nil)
+        }
     }
     nonisolated func locationManager(_ manager: CLLocationManager, monitoringDidFailFor region: CLRegion?, withError failure: Error) {
         MainActor.assumeIsolated { error = "自宅の見守りを開始できませんでした。位置情報の許可を確認してください。" }

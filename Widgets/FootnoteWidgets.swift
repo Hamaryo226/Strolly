@@ -42,8 +42,9 @@ struct TodayProvider: TimelineProvider {
         let data = WidgetData.load()?.forToday
             ?? WidgetData(updatedAt: Date(), todaySongs: 0, todayMeters: 0, title: nil, artist: nil, isPlaying: false)
         // 日付が変わったら 0 に戻すため、次の日の始まりにも描き直す
-        let tomorrow = Calendar.current.startOfDay(for: Date().addingTimeInterval(86_400))
-        completion(Timeline(entries: [TodayEntry(date: Date(), data: data)], policy: .after(tomorrow)))
+        let now = Date()
+        let tomorrow = Calendar.current.dateInterval(of: .day, for: now)?.end ?? now.addingTimeInterval(86_400)
+        completion(Timeline(entries: [TodayEntry(date: now, data: data)], policy: .after(tomorrow)))
     }
 }
 
@@ -52,9 +53,7 @@ struct TodayWidgetView: View {
     @Environment(\.widgetFamily) private var family
 
     private var data: WidgetData { entry.data }
-    private var distance: String {
-        data.todayMeters >= 1000 ? String(format: "%.1fkm", data.todayMeters / 1000) : "\(Int(data.todayMeters))m"
-    }
+    private var distance: String { data.distanceText }
 
     var body: some View {
         switch family {

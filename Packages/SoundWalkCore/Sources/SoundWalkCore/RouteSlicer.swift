@@ -29,7 +29,8 @@ public struct RouteSlicer: Sendable {
     ///   - holdsPosition: 位置の記録が途切れずに続いていた（サンプルがない＝動いていない）とき true。
     ///     最初のサンプルより後の時刻は、次のサンプルが来るまでその地点に留まっていたとみなす
     public func slice(runs: [PlayRun], locations: [TimedCoordinate], holdsPosition: Bool = false) throws -> PlayRoute {
-        let samples = locations.sorted { $0.timestamp < $1.timestamp }
+        let outOfOrder = locations.indices.dropFirst().contains { locations[$0].timestamp < locations[$0 - 1].timestamp }
+        let samples = outOfOrder ? locations.sorted { $0.timestamp < $1.timestamp } : locations
         guard !samples.isEmpty else { throw RouteSliceError.noLocationCoverage }
 
         var approximate = false
@@ -39,13 +40,26 @@ public struct RouteSlicer: Sendable {
                   let end = position(at: run.wallEnd, in: samples, holds: holdsPosition, approximate: &approximate) else {
                 throw RouteSliceError.noLocationCoverage
             }
-            let interior = samples.filter { $0.timestamp > run.wallStart && $0.timestamp < run.wallEnd }
-            let points = [TimedCoordinate(timestamp: run.wallStart, coordinate: start)]
-                + interior
-                + [TimedCoordinate(timestamp: run.wallEnd, coordinate: end)]
+            let lower = boundary(in: samples) { $0 <= run.wallStart }
+            let upper = boundary(in: samples) { $0 < run.wallEnd }
+            var points: [TimedCoordinate] = []
+            points.reserveCapacity(max(0, upper - lower) + 2)
+            points.append(TimedCoordinate(timestamp: run.wallStart, coordinate: start))
+            if lower < upper { points.append(contentsOf: samples[lower..<upper]) }
+            points.append(TimedCoordinate(timestamp: run.wallEnd, coordinate: end))
             segments.append(RouteSegment(songStartMs: run.songStartMs, songEndMs: run.songEndMs, points: points))
         }
         return PlayRoute(segments: segments, hasApproximateEdges: approximate)
+    }
+
+    private func boundary(in samples: [TimedCoordinate], after test: (Date) -> Bool) -> Int {
+        var lower = 0
+        var upper = samples.count
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2
+            if test(samples[middle].timestamp) { lower = middle + 1 } else { upper = middle }
+        }
+        return lower
     }
 
     private func position(at t: Date, in samples: [TimedCoordinate], holds: Bool,

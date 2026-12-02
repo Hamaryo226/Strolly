@@ -7,6 +7,7 @@ import SwiftUI
 struct DeveloperSettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var madeDemo = false
+    @State private var isMakingDemo = false
     @State private var catalogStatus: String?
 
     var body: some View {
@@ -36,16 +37,22 @@ struct DeveloperSettingsView: View {
                     SettingLabel("疑似再生", symbol: "play.circle", tint: .green)
                 }
                 Button {
-                    model.makeDemoRecords()
-                    madeDemo = true
+                    isMakingDemo = true
+                    Task {
+                        await model.makeDemoRecords()
+                        madeDemo = true
+                        isMakingDemo = false
+                    }
                 } label: {
                     SettingLabel("デモの記録を作る", symbol: "plus.circle", tint: .blue)
                 }
+                .disabled(isMakingDemo)
                 Button(role: .destructive) {
                     model.removeDemoRecords()
                 } label: {
                     SettingLabel("デモの記録を消す", symbol: "trash", tint: .red)
                 }
+                .disabled(isMakingDemo)
             } header: {
                 Text("デモ")
             } footer: {
@@ -55,9 +62,7 @@ struct DeveloperSettingsView: View {
             #endif
 
             Section {
-                NavigationLink {
-                    MovementLogExportView()
-                } label: {
+                NavigationLink(value: HomeRoute.movementLog) {
                     SettingLabel("移動ログを書き出す", symbol: "square.and.arrow.up", tint: .teal)
                 }
             } header: {

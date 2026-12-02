@@ -20,6 +20,7 @@ targets:
       - ../../SoundWalk/AppleMusic/AppleMusicConnectionSettingsView.swift
       - ../../SoundWalk/AppleMusic/AppleMusicWebClient.swift
       - ../../SoundWalk/AppleMusic/AppleMusicWebSettings.swift
+      - ../../SoundWalk/Views/NavigationAppearance.swift
     dependencies:
       - package: SoundWalkCore
     settings:
@@ -37,7 +38,34 @@ targets:
     platform: iOS
     sources:
       - UnitTests
+      - ../../SoundWalk/AppleMusic/ArtistMotionArtworkClient.swift
       - ../../SoundWalk/AppleMusic/AppleMusicWebSettings.swift
+      - ../../SoundWalk/AppleMusic/PlaybackResumeStorage.swift
+      - ../../SoundWalk/AppleMusic/PlaybackRequests.swift
+      - ../../SoundWalk/AppleMusic/PlaybackPositionCache.swift
+      - ../../SoundWalk/AppleMusic/PlaybackTransportFeedback.swift
+      - ../../SoundWalk/AppleMusic/PlaybackResumeSongLoader.swift
+      - ../../SoundWalk/AppleMusic/PlaybackQueueEntries.swift
+      - ../../SoundWalk/AppleMusic/PlaybackQueueRows.swift
+      - ../../SoundWalk/AppleMusic/QueueArtworkRequests.swift
+      - ../../SoundWalk/AppleMusic/MusicDetailCache.swift
+      - ../../SoundWalk/AppleMusic/MusicDetailLoader.swift
+      - ../../SoundWalk/AppleMusic/MusicFavoriteRatings.swift
+      - ../../SoundWalk/AppleMusic/MusicLibraryShelfFreshness.swift
+      - ../../SoundWalk/AppleMusic/MusicGenreSessionCache.swift
+      - ../../SoundWalk/AppleMusic/MusicPlaylistTrackPages.swift
+      - ../../SoundWalk/AppleMusic/MusicRecentAlbumRequests.swift
+      - ../../SoundWalk/AppleMusic/MusicRecentShelf.swift
+      - ../../SoundWalk/AppleMusic/MusicShelfModels.swift
+      - ../../SoundWalk/AppleMusic/MusicRequestDeadline.swift
+      - ../../SoundWalk/AppleMusic/AutomaticQueueRefill.swift
+      - ../../SoundWalk/AppleMusic/MusicRecommendationRequests.swift
+      - ../../SoundWalk/AppleMusic/MusicRecommendationSeedCache.swift
+      - ../../SoundWalk/Views/MusicSearchDebounce.swift
+      - ../../SoundWalk/AppleMusic/SharedMusicRequests.swift
+      - ../../SoundWalk/Views/AppleMusicAttribution.swift
+    dependencies:
+      - package: SoundWalkCore
 schemes:
   AppleMusicSettingsRegression:
     build:

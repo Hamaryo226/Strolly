@@ -153,32 +153,46 @@ struct MapLyricsPill: View {
     var maxWidth: CGFloat?
     /// 画面の幅に対する横幅の上限
     var widthFraction: CGFloat = 0.62
+    var isVisible = true
     var onTap: () -> Void = {}
 
     @Environment(AppModel.self) private var model
+    @Environment(\.isAppPageActive) private var isPageActive
+    @Environment(\.isExpandedPlayerPresented) private var isExpandedPlayerPresented
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage(LyricsSettings.key) private var showsLyrics = true
     @AppStorage(LyricsSettings.onMapKey) private var showsOnMap = true
     @AppStorage(AppleMusicWebSettings.lyricsKey) private var retrievesLyrics = true
     @AppStorage(AppleMusicWebSettings.revisionKey) private var lyricsRevision = 0
-    @State private var lyrics: [LyricLine]?
-    @State private var lyricsTrackID: String?
+    @State private var lyrics: LyricPlaybackTimeline?
+    @State private var loadedRequest: LyricsRequest?
     /// 前奏・間奏の間か。地図では「…」を出さず、ガラスごと引っ込める（地図の上に中身のない飾りを残さない）
     @State private var isInterlude = true
+
+    private struct LyricsRequest: Equatable {
+        let trackID: String
+        let revision: Int
+    }
 
     private var coordinator: RecordingCoordinator { model.coordinator }
 
     var body: some View {
         let now = coordinator.nowPlaying
+        let enabled = showsLyrics && showsOnMap && retrievesLyrics
+        let active = isVisible && isPageActive && !isExpandedPlayerPresented && scenePhase == .active
+        let request = enabled && active ? now.map { LyricsRequest(trackID: $0.track.id, revision: lyricsRevision) } : nil
+        let tick = request == loadedRequest && lyrics != nil && now?.isPlaying == true ? request?.trackID : nil
         // 曲が変わったら、新しい曲の歌詞が来るまで前の曲の歌詞は出さない
-        let visible = showsLyrics && showsOnMap && retrievesLyrics && now?.isPlaying == true && lyricsTrackID == now?.track.id && !isInterlude
+        let visible = tick != nil && !isInterlude
         ZStack {
             if visible, let now, let lyrics {
-                LyricsLine(lines: lyrics, isPlaying: now.isPlaying,
+                LyricsLine(timeline: lyrics, isPlaying: now.isPlaying,
                            positionMs: { positionMs(duration: max(now.track.durationMs, 1)) },
                            font: .system(.subheadline, design: .default).weight(.bold),
                            backgroundFont: .system(.caption, design: .default).weight(.bold), lineLimit: nil,
                            // 後ろで重ねて歌う声は、本文のガラスの下に別の小さなガラスで出す
-                           chrome: LyricChrome(horizontal: 14, vertical: 7, cornerRadius: 16))
+                           chrome: LyricChrome(horizontal: 14, vertical: 7, cornerRadius: 16),
+                           playheadRevision: { AppleMusicCatalog.shared.lyricPlayheadRevision })
                     .contentShape(Rectangle())
                     .onTapGesture(perform: onTap)
                     .accessibilityAddTraits(.isButton)
@@ -192,54 +206,66 @@ struct MapLyricsPill: View {
         .fixedSize(horizontal: false, vertical: true)
         .animation(.spring(duration: 0.45, bounce: 0), value: visible)
         .animation(.spring(duration: 0.45, bounce: 0), value: now?.track.id)
-        .task(id: "\(showsLyrics && showsOnMap && retrievesLyrics ? now?.track.id ?? "" : ""):lyrics:\(lyricsRevision)") { await load() }
+        .task(id: request) {
+            guard active else { return }
+            await load(request)
+        }
         // 前奏・間奏に入ったか・抜けたかを見張る（行の切り替えと同じ決め方）
-        .task(id: lyricsTrackID) {
+        .task(id: tick) {
+            guard let tick else { return }
             var current: LyricLine?
-            while !Task.isCancelled {
-                if let lyrics, let now = coordinator.nowPlaying {
-                    let heard = positionMs(duration: max(now.track.durationMs, 1)) - LyricsLine.outputLatencyMs
-                    current = LyricSweep.currentLine(in: lyrics, heardMs: heard, previous: current)
-                    let interlude = current?.isInterlude ?? true
-                    if interlude != isInterlude { isInterlude = interlude }
+            var lastDelay: Int?
+            var firstTick = true
+            while !Task.isCancelled, let lyrics, let now = coordinator.nowPlaying,
+                  now.isPlaying, now.track.id == tick {
+                if !firstTick, MusicLinks.isCatalogID(tick) {
+                    AppleMusicCatalog.shared.refreshDisplayPosition(for: tick)
                 }
+                firstTick = false
+                LyricsOutputTiming.shared.refreshIfNeeded()
+                let delay = LyricsOutputTiming.shared.milliseconds
+                let heard = positionMs(duration: max(now.track.durationMs, 1)) - delay
+                current = lyrics.currentLine(heardMs: heard, previous: delay == lastDelay ? current : nil)
+                lastDelay = delay
+                let interlude = current?.isInterlude ?? true
+                if interlude != isInterlude { isInterlude = interlude }
                 try? await Task.sleep(for: .milliseconds(250))
             }
         }
     }
 
-    private func load() async {
-        guard showsLyrics, showsOnMap, retrievesLyrics, let track = coordinator.nowPlaying?.track else {
+    private func load(_ request: LyricsRequest?) async {
+        guard let request, let track = coordinator.nowPlaying?.track, track.id == request.trackID else {
             lyrics = nil
-            lyricsTrackID = nil
+            loadedRequest = nil
             return
         }
+        if request == loadedRequest, lyrics != nil { return }
         lyrics = nil
-        lyricsTrackID = nil
+        loadedRequest = nil
         isInterlude = true
         #if DEBUG
         if model.isDemoPlayback {
-            lyrics = DemoLyrics.lines
-            lyricsTrackID = track.id
+            lyrics = LyricPlaybackTimeline(lines: DemoLyrics.lines)
+            loadedRequest = request
             return
         }
         #endif
         // プレイヤーと同じ所から探す（一度調べた曲は覚えているので、プレイヤーを開いても探し直さない）
         // 通信できなかったときは、少し待って探し直す（曲が変わればやめる）
         let found = await LyricsService.shared.lyricsRetrying(for: track)
-        guard !Task.isCancelled, track.id == coordinator.nowPlaying?.track.id else { return }
-        lyrics = found
-        lyricsTrackID = track.id
+        guard !Task.isCancelled, track.id == coordinator.nowPlaying?.track.id, request.revision == lyricsRevision else { return }
+        lyrics = found.map(LyricPlaybackTimeline.init(lines:))
+        loadedRequest = request
         // 次の曲の歌詞も先に探しておく
         await LyricsPrefetch.upcoming(after: track, model: model)
     }
 
     /// 前回取れた位置から時計で進めた、今の曲内位置
     private func positionMs(duration: Int) -> Int {
-        // Apple Music は、プレイヤーから直に読む
-        if let id = coordinator.nowPlaying?.track.id, MusicLinks.isCatalogID(id),
-           let live = AppleMusicCatalog.shared.livePositionMs(trackID: id) {
-            return min(max(live, 0), duration)
+        if let id = coordinator.nowPlaying?.track.id,
+           let sample = AppleMusicCatalog.shared.displaySample(for: id) {
+            return min(max(sample.position(at: .now), 0), duration)
         }
         guard let snapshot = coordinator.lastSnapshot, snapshot.track?.id == coordinator.nowPlaying?.track.id else { return 0 }
         var ms = snapshot.progressMs

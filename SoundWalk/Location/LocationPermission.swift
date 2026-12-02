@@ -26,6 +26,7 @@ final class LocationPermission: NSObject {
     private(set) var accuracy: CLAccuracyAuthorization
 
     @ObservationIgnored private let manager = CLLocationManager()
+    @ObservationIgnored var onAuthorizationChange: (() -> Void)?
 
     override init() {
         authorization = manager.authorizationStatus
@@ -85,8 +86,12 @@ final class LocationPermission: NSObject {
     }
 
     private func refresh() {
-        authorization = manager.authorizationStatus
-        accuracy = manager.accuracyAuthorization
+        let status = manager.authorizationStatus
+        let precision = manager.accuracyAuthorization
+        let changed = authorization != status
+        if changed { authorization = status }
+        if accuracy != precision { accuracy = precision }
+        if changed { onAuthorizationChange?() }
     }
 }
 

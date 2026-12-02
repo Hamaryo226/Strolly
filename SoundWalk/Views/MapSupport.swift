@@ -4,7 +4,7 @@ import SoundWalkCore
 import SwiftUI
 
 /// マップに描く1曲分のデータ。TrackPlayRecord のJSONを毎フレームデコードしないようにまとめて持つ
-struct PlayOverlay: Identifiable, Equatable {
+struct PlayOverlay: Identifiable, Equatable, Sendable {
     let id: UUID
     let trackID: String
     let title: String
@@ -13,7 +13,9 @@ struct PlayOverlay: Identifiable, Equatable {
     let durationMs: Int
     let startedAt: Date?
     let endedAt: Date?
-    let route: PlayRoute
+    let startPointIndex: Int?
+    /// 曲の再生時間の中央に対応する、ジャケットを載せる共有座標の添字。
+    let middlePointIndex: Int?
     let roadMatch: RoadMatchStatus?
     /// 再生履歴から補った再生（以前の Spotify の版。シーク・スキップは未確認）
     let isEstimated: Bool
@@ -23,7 +25,7 @@ struct PlayOverlay: Identifiable, Equatable {
     let hasRail: Bool
     let color: Color
     /// 地図に描く線（毎回の描き直しで座標を変換し直さないよう、先に作っておく）
-    let lines: [[CLLocationCoordinate2D]]
+    let lines: [MapRouteStrokeGeometry]
     /// ルートが変わった時刻（道沿い補正）。同じかどうかの比べ合いは、これと番号・色だけで行う
     /// （ルートの点を全部比べると、地図を描き直すたびに重い）
     let version: Date?
@@ -34,15 +36,11 @@ struct PlayOverlay: Identifiable, Equatable {
         a.id == b.id && a.version == b.version && a.color == b.color
     }
 
-    /// - Parameter route: デコード済みのルート（なければ記録からデコードする）
-    /// - Parameters:
-    ///   - lines: 変換済みの地図に描く線（あれば使う。なければルートから作る）
-    init?(record: TrackPlayRecord, color: Color, route decoded: PlayRoute? = nil,
-          lines precomputed: [[CLLocationCoordinate2D]]? = nil, hasMovement moved: Bool? = nil) {
-        guard let route = decoded ?? record.route, !route.segments.isEmpty else { return nil }
-        version = record.roadMatchedAt
-        lines = precomputed ?? route.polylines.map { $0.map(\.clCoordinate) }
-        hasMovement = moved ?? (route.distanceMeters >= 1)
+    init(record: MapPlayRecord, color: Color, geometry: MapRouteCache.Geometry,
+         startPointIndex: Int?, middlePointIndex: Int?) {
+        version = record.routeVersion
+        lines = geometry.lines
+        hasMovement = geometry.hasMovement
         id = record.playID
         trackID = record.trackID
         title = record.title
@@ -51,11 +49,12 @@ struct PlayOverlay: Identifiable, Equatable {
         durationMs = record.durationMs
         startedAt = record.startedAt
         endedAt = record.endedAt
-        self.route = route
-        roadMatch = record.roadMatch
+        self.startPointIndex = startPointIndex
+        self.middlePointIndex = middlePointIndex
+        roadMatch = record.roadMatchRaw.flatMap(RoadMatchStatus.init(rawValue:))
         isEstimated = record.isEstimated
         isRecovered = record.isRecovered
-        hasRail = record.railStretchCount > 0
+        hasRail = record.hasRail
         self.color = color
     }
 }
@@ -74,16 +73,6 @@ enum RoutePalette {
     ]
 
     static func color(at index: Int) -> Color { colors[index % colors.count] }
-}
-
-extension GeoPoint {
-    var clCoordinate: CLLocationCoordinate2D {
-        CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
-    }
-
-    init(_ coordinate: CLLocationCoordinate2D) {
-        self.init(latitude: coordinate.latitude, longitude: coordinate.longitude)
-    }
 }
 
 extension PlayRoute {
@@ -107,19 +96,22 @@ extension PlayRoute {
     /// - Parameter topCoveredFraction: 地図の上に重ねた部品で隠れる、見えている高さの割合。その分だけ上に空ける
     static func cameraPosition(for routes: [PlayRoute], padding: Double = 0.35,
                                minimumMeters: Double = 150, topCoveredFraction: Double = 0) -> MapCameraPosition? {
-        let corners = routes.compactMap(\.bounds).flatMap { [MKMapPoint($0.southWest.clCoordinate),
-                                                              MKMapPoint($0.northEast.clCoordinate)] }
-        guard let first = corners.first, let latitude = routes.compactMap(\.bounds).first?.southWest.latitude else {
-            return nil
-        }
-        var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
-        for p in corners {
-            minX = min(minX, p.x); maxX = max(maxX, p.x)
-            minY = min(minY, p.y); maxY = max(maxY, p.y)
+        cameraPosition(forBounds: routes.compactMap(\.bounds), padding: padding,
+                       minimumMeters: minimumMeters, topCoveredFraction: topCoveredFraction)
+    }
+
+    static func cameraPosition(forBounds bounds: [(southWest: GeoPoint, northEast: GeoPoint)], padding: Double,
+                               minimumMeters: Double = 150, topCoveredFraction: Double = 0) -> MapCameraPosition? {
+        guard let first = bounds.first else { return nil }
+        var minX = Double.infinity, maxX = -Double.infinity, minY = Double.infinity, maxY = -Double.infinity
+        for item in bounds {
+            let sw = MKMapPoint(item.southWest.clCoordinate), ne = MKMapPoint(item.northEast.clCoordinate)
+            minX = min(minX, sw.x, ne.x); maxX = max(maxX, sw.x, ne.x)
+            minY = min(minY, sw.y, ne.y); maxY = max(maxY, sw.y, ne.y)
         }
         var rect = MKMapRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
         // 短いルート（その場で聴いた曲など）でも寄りすぎないよう最低の範囲を確保
-        let minimumSide = minimumMeters * MKMapPointsPerMeterAtLatitude(latitude)
+        let minimumSide = minimumMeters * MKMapPointsPerMeterAtLatitude(first.southWest.latitude)
         let side = max(rect.width, rect.height, minimumSide)
         rect = rect.insetBy(dx: -(side - rect.width) / 2 - side * padding,
                             dy: -(side - rect.height) / 2 - side * padding)

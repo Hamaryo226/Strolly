@@ -11,6 +11,8 @@ import Observation
 /// 2秒より大きくずれたら、位置を合わせ直す
 struct ListenTogetherActivity: GroupActivity {
     static let activityIdentifier = "com.ryotahamaguchi.soundwalk.listen-together"
+    // iOS 17 ではセッションから開始端末を判定できないため、開始ごとの ID を使う。
+    var activationID: UUID?
 
     var metadata: GroupActivityMetadata {
         var metadata = GroupActivityMetadata()
@@ -26,6 +28,27 @@ struct ListenTogetherState: Codable, Equatable {
     let positionMs: Int
     let isPlaying: Bool
     let sentAt: Date
+    var senderEpoch: UUID?
+    var sequence: UInt64?
+
+    var isValid: Bool {
+        MusicLinks.isCatalogID(songID) && positionMs >= 0 && positionMs < Int.max / 2
+            && sentAt.timeIntervalSinceReferenceDate.isFinite
+    }
+
+    func isNewer(than previous: Self) -> Bool {
+        if let senderEpoch, senderEpoch == previous.senderEpoch, let sequence, let prior = previous.sequence {
+            return sequence > prior
+        }
+        return sentAt > previous.sentAt
+    }
+
+    func position(at now: Date, duration: TimeInterval? = nil) -> TimeInterval {
+        let elapsed = isPlaying ? now.timeIntervalSince(sentAt) : 0
+        let position = max(0, Double(positionMs) / 1000 + elapsed)
+        if let duration, duration.isFinite, duration > 0 { return min(position, duration) }
+        return min(position, Double(Int.max) / 2000)
+    }
 }
 
 @MainActor
@@ -35,16 +58,20 @@ final class ListenTogether {
 
     /// SharePlay の最中か
     private(set) var isActive = false
-    /// 自分が始めた（自分の再生をほかの人に合わせてもらう）か
-    private(set) var isHost = false
-    /// 一緒に聴いている人数（自分を含む）
-    private(set) var participantCount = 0
-
-    private var session: GroupSession<ListenTogetherActivity>?
-    private var messenger: GroupSessionMessenger?
-    private var tasks: [Task<Void, Never>] = []
-    private var lastSent: ListenTogetherState?
-    private var listening = false
+    var isFollowing: Bool { isActive && !initiatesSession }
+    private typealias Session = GroupSession<ListenTogetherActivity>
+    @ObservationIgnored private var session: Session?
+    @ObservationIgnored private var tasks: [Task<Void, Never>] = []
+    @ObservationIgnored private var listening = false
+    @ObservationIgnored private var starting = false
+    @ObservationIgnored private var initiatesSession = false
+    @ObservationIgnored private var pendingActivationID: UUID?
+    @ObservationIgnored private var broadcastTask: Task<Void, Never>?
+    @ObservationIgnored private var broadcastingTo: Set<Participant> = []
+    @ObservationIgnored private var senderEpoch = UUID()
+    @ObservationIgnored private var sequence: UInt64 = 0
+    @ObservationIgnored private var latestReceived: ListenTogetherState?
+    @ObservationIgnored private var application: (id: UUID, songID: String, task: Task<Void, Never>)?
 
     /// 起動したときに呼ぶ（FaceTime でほかの人が始めた SharePlay に入れるよう、待ち受ける）
     func startListening() {
@@ -59,15 +86,21 @@ final class ListenTogether {
 
     /// 自分の再生を、FaceTime の相手と一緒に聴く
     func start() async -> String? {
-        let activity = ListenTogetherActivity()
+        guard session == nil, !starting else { return nil }
+        starting = true
+        defer { starting = false }
+        let id = UUID()
+        let activity = ListenTogetherActivity(activationID: id)
         switch await activity.prepareForActivation() {
         case .activationPreferred:
+            guard session == nil else { return nil }
+            pendingActivationID = id
             do {
-                isHost = true
-                _ = try await activity.activate()
+                let activated = try await activity.activate()
+                if !activated, pendingActivationID == id { pendingActivationID = nil }
                 return nil
             } catch {
-                isHost = false
+                if pendingActivationID == id { pendingActivationID = nil }
                 return "SharePlay を始められませんでした"
             }
         case .activationDisabled:
@@ -80,99 +113,174 @@ final class ListenTogether {
     }
 
     func end() {
-        session?.end()
+        let previous = session
         reset()
+        previous?.end()
     }
 
-    private func configure(_ session: GroupSession<ListenTogetherActivity>) {
+    private func configure(_ session: Session) {
+        guard self.session?.id != session.id else { return }
+        self.session?.leave()
         reset()
         self.session = session
-        let messenger = GroupSessionMessenger(session: session)
-        self.messenger = messenger
+        let initiates: Bool
+        if #available(iOS 18.0, *) {
+            initiates = session.isLocallyInitiated
+        } else {
+            initiates = pendingActivationID.map { $0 == session.activity.activationID } ?? false
+        }
+        if let pendingActivationID, pendingActivationID == session.activity.activationID {
+            self.pendingActivationID = nil
+        }
+        initiatesSession = initiates
+        let messenger = GroupSessionMessenger(session: session, deliveryMode: .reliable)
         tasks.append(Task {
-            for await state in session.$state.values {
+            for await _ in session.$state.values {
+                guard isCurrent(session) else { return }
+                let state = session.state
                 if case .invalidated = state {
                     reset()
                     return
                 }
                 isActive = state == .joined
+                if initiates { updateBroadcasting(in: session, messenger: messenger) }
             }
         })
-        tasks.append(Task {
-            for await participants in session.$activeParticipants.values {
-                participantCount = participants.count
-                // あとから入った人にも、今の状態を送る
-                if isHost { lastSent = nil; await broadcast() }
-            }
-        })
+        if initiates {
+            tasks.append(Task {
+                for await _ in session.$activeParticipants.values {
+                    guard isCurrent(session) else { return }
+                    updateBroadcasting(in: session, messenger: messenger)
+                }
+            })
+        } else {
+            receive(in: session, messenger: messenger)
+        }
+        session.join()
+        AppEventLog.record("sharePlay", initiates ? "host" : "join")
+    }
+
+    private func isCurrent(_ session: Session) -> Bool {
+        !Task.isCancelled && self.session?.id == session.id
+    }
+
+    private func receive(in session: Session, messenger: GroupSessionMessenger) {
         tasks.append(Task {
             for await (state, _) in messenger.messages(of: ListenTogetherState.self) {
-                guard !isHost else { continue }
-                await apply(state)
+                guard isCurrent(session) else { return }
+                guard session.state == .joined, state.isValid,
+                      latestReceived.map({ state.isNewer(than: $0) }) ?? true else { continue }
+                isActive = true
+                latestReceived = state
+                scheduleApplication(for: state.songID, in: session)
             }
         })
-        // 共有する人は、状態が変わったとき（2秒ごとに確かめる）と10秒ごとに送る
-        tasks.append(Task {
-            var lastPeriodic = Date.distantPast
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
-                guard isHost else { continue }
-                let periodic = Date().timeIntervalSince(lastPeriodic) >= 10
-                if periodic { lastPeriodic = Date(); lastSent = nil }
-                await broadcast()
+    }
+
+    private func scheduleApplication(for songID: String, in session: Session) {
+        // 同じ曲の更新は最新の状態にまとめ、曲が変われば前の曲の取得をキャンセルする。
+        guard application?.songID != songID else { return }
+        application?.task.cancel()
+        let id = UUID()
+        let task = Task {
+            defer { if application?.id == id { application = nil } }
+            var lastApplied: ListenTogetherState?
+            while let next = desiredState(for: songID, in: session), next != lastApplied {
+                await apply(songID: songID, in: session)
+                lastApplied = next
             }
-        })
-        session.join()
-        AppEventLog.record("sharePlay", isHost ? "host" : "join")
+        }
+        application = (id, songID, task)
     }
 
     private func reset() {
+        application?.task.cancel()
+        application = nil
+        broadcastTask?.cancel()
+        broadcastTask = nil
+        broadcastingTo = []
         tasks.forEach { $0.cancel() }
         tasks = []
         session = nil
-        messenger = nil
-        lastSent = nil
+        latestReceived = nil
+        senderEpoch = UUID()
+        sequence = 0
         isActive = false
-        isHost = false
-        participantCount = 0
+        initiatesSession = false
     }
 
-    /// 今の再生の状態を送る（前に送ったものから曲・再生中か・位置の進み方が変わったときだけ）
-    private func broadcast() async {
-        guard let messenger, let state = currentState() else { return }
-        if let lastSent, lastSent.songID == state.songID, lastSent.isPlaying == state.isPlaying {
-            let expected = lastSent.positionMs
-                + (lastSent.isPlaying ? Int(state.sentAt.timeIntervalSince(lastSent.sentAt) * 1000) : 0)
-            if abs(expected - state.positionMs) < 1500 { return }
+    /// 相手がいる間だけ再生状態を確認し、参加者が増えたら次の周期を待たずに送る。
+    private func updateBroadcasting(in session: Session, messenger: GroupSessionMessenger) {
+        let peers = session.state == .joined ? session.activeParticipants.subtracting([session.localParticipant]) : []
+        guard broadcastingTo != peers else { return }
+        broadcastTask?.cancel()
+        broadcastTask = nil
+        broadcastingTo = peers
+        guard !peers.isEmpty else { return }
+        broadcastTask = Task {
+            var lastSent: (state: ListenTogetherState, at: ContinuousClock.Instant)?
+            while isCurrent(session), session.state == .joined {
+                if var state = currentState(), shouldSend(state, after: lastSent) {
+                    sequence &+= 1
+                    state.senderEpoch = senderEpoch
+                    state.sequence = sequence
+                    do {
+                        try await messenger.send(state, to: .only(peers))
+                        lastSent = (state, .now)
+                    } catch {
+                        // 次の確認で現在の状態を送る。
+                    }
+                }
+                do { try await Task.sleep(for: .seconds(2)) }
+                catch { return }
+            }
         }
-        lastSent = state
-        try? await messenger.send(state)
+    }
+
+    private func shouldSend(_ state: ListenTogetherState,
+                            after lastSent: (state: ListenTogetherState, at: ContinuousClock.Instant)?) -> Bool {
+        guard let lastSent, lastSent.state.songID == state.songID, lastSent.state.isPlaying == state.isPlaying,
+              lastSent.at.duration(to: .now) < .seconds(10) else { return true }
+        return abs(lastSent.state.position(at: state.sentAt) - Double(state.positionMs) / 1000) >= 1.5
     }
 
     private func currentState() -> ListenTogetherState? {
-        let player = ApplicationMusicPlayer.shared
-        guard case .song(let song)? = player.queue.currentEntry?.item, MusicLinks.isCatalogID(song.id.rawValue) else {
+        guard !PhotoVideoPreview.isActive else { return nil }
+        let player = AppleMusicPlayback.shared
+        guard let sample = player.synchronize(position: .exact),
+              let song = player.queue.currentEntry?.soundWalkSong, MusicLinks.isCatalogID(song.id.rawValue) else {
             return nil
         }
-        let seconds = player.playbackTime
-        return ListenTogetherState(songID: song.id.rawValue, positionMs: seconds.isFinite ? Int(seconds * 1000) : 0,
-                                   isPlaying: player.state.playbackStatus == .playing, sentAt: Date())
+        let seconds = sample.seconds
+        let position = seconds.isFinite && seconds >= 0 && seconds < Double(Int.max) / 2000 ? Int(seconds * 1000) : 0
+        return ListenTogetherState(songID: song.id.rawValue, positionMs: position,
+                                   isPlaying: sample.isPlaying, sentAt: sample.at)
     }
 
-    /// 受け取った状態に合わせる（曲が違えば鳴らし直し、2秒より大きくずれていれば位置を合わせる）
-    private func apply(_ state: ListenTogetherState) async {
-        let player = ApplicationMusicPlayer.shared
-        let target = state.positionMs + (state.isPlaying ? Int(Date().timeIntervalSince(state.sentAt) * 1000) : 0)
-        let current: String?
-        if case .song(let song)? = player.queue.currentEntry?.item { current = song.id.rawValue } else { current = nil }
-        if current != state.songID {
-            try? await AppleMusicCatalog.shared.play(trackIDs: [state.songID], from: 0)
-            player.playbackTime = Double(target) / 1000
-            if !state.isPlaying { player.pause() }
+    private func desiredState(for songID: String, in session: Session) -> ListenTogetherState? {
+        guard isCurrent(session), session.state == .joined, let latestReceived, latestReceived.songID == songID else { return nil }
+        return latestReceived
+    }
+
+    /// 曲を取得している間も次の指示を受け付け、終了したセッションや古い曲の準備で再生を変えない。
+    private func apply(songID: String, in session: Session) async {
+        guard desiredState(for: songID, in: session) != nil else { return }
+        let player = AppleMusicPlayback.shared
+        if player.queue.currentEntry?.soundWalkSong?.id.rawValue != songID {
+            let catalog = AppleMusicCatalog.shared
+            guard let song = try? await catalog.song(id: songID) else { return }
+            try? await catalog.playInApp(ApplicationMusicPlayer.Queue(for: [song]), shuffle: nil, sharedStart: {
+                guard let state = self.desiredState(for: songID, in: session) else { return nil }
+                return (state.position(at: .now, duration: song.duration), state.isPlaying)
+            })
             return
         }
-        let now = player.playbackTime.isFinite ? Int(player.playbackTime * 1000) : 0
-        if abs(now - target) > 2000 { player.playbackTime = Double(target) / 1000 }
+        await player.endPreview()
+        guard let state = desiredState(for: songID, in: session),
+              let current = player.queue.currentEntry?.soundWalkSong, current.id.rawValue == songID else { return }
+        let target = state.position(at: .now, duration: current.duration)
+        let currentTime = player.playbackTime
+        if !currentTime.isFinite || abs(currentTime - target) > 2 { player.playbackTime = target }
         let playing = player.state.playbackStatus == .playing
         if state.isPlaying && !playing {
             try? await player.play()

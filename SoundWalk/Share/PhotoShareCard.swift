@@ -1,6 +1,8 @@
 import SwiftUI
 import SoundWalkCore
 import AVKit
+import CoreTransferable
+import PhotosUI
 
 /// 共有する散歩中の写真と、撮ったときに聴いていた曲
 struct PhotoShareItem {
@@ -10,24 +12,18 @@ struct PhotoShareItem {
     let song: MusicShareItem?
     let songPositionMs: Int?
     let songDurationMs: Int?
+    var isCustom = false
 
-    init(photo: WalkPhoto, play: TrackPlayRecord?) {
-        photoID = photo.id
-        takenAt = photo.takenAt
-        song = play.map { .song(id: $0.trackID, title: $0.title, artist: $0.artist, album: $0.album, artworkURL: $0.artworkURL) }
-        songPositionMs = play.flatMap { ShareVideoTiming.songPosition(at: photo.takenAt, runs: $0.runs) }
-        songDurationMs = play?.durationMs
-    }
-
-    init(photoID: String, takenAt: Date, song: MusicShareItem?, songPositionMs: Int? = nil, songDurationMs: Int? = nil) {
+    init(photoID: String, takenAt: Date, song: MusicShareItem?, songPositionMs: Int? = nil, songDurationMs: Int? = nil, isCustom: Bool = false) {
         self.photoID = photoID
         self.takenAt = takenAt
         self.song = song
         self.songPositionMs = songPositionMs
         self.songDurationMs = songDurationMs
+        self.isCustom = isCustom
     }
 
-    var shareTitle: String { song.map { "♪ \($0.shareTitle)" } ?? "散歩中に撮った写真" }
+    var shareTitle: String { song.map { "♪ \($0.shareTitle)" } ?? (isCustom ? "写真" : "散歩中に撮った写真") }
 }
 
 /// 写真の共有の画像。写真を端まで大きく出し、下の方だけプレイヤーの没入表示と同じく、ぼかした写真へ滑らかに溶かして
@@ -118,7 +114,7 @@ struct PhotoShareCard: View {
                 // アプリの印（四角い板のない、ルートと印だけのもの。文字と同じ色）
                 FootnoteLogo(style: .glyph, size: story ? 17 : 15)
                     .foregroundStyle(foreground)
-                Text(item.takenAt.formatted(.dateTime.month().day().hour().minute()))
+                Text(item.isCustom ? "SoundWalk" : item.takenAt.formatted(.dateTime.month().day().hour().minute()))
                     .font(.system(size: story ? 11 : 10, weight: .semibold).monospacedDigit())
                     .foregroundStyle(foreground.opacity(0.75))
                     .lineLimit(1)
@@ -185,114 +181,387 @@ struct PhotoShareView: View {
     @State private var artwork: UIImage?
     @State private var tint: Color = .gray
     @State private var loaded = false
-    @State private var image: UIImage?
+    @State private var renderedPreview: (request: PreviewRequest, image: UIImage)?
+    @State private var previewRevision = 0
+    @State private var imageShareRequest: PreviewContent?
+    @State private var brightForeground = false
     @State private var isVideo = false
     @State private var video = PhotoVideoShare()
+    @State private var selectedItem: PhotoShareItem?
+    @State private var selectedPhoto: PhotosPickerItem?
+    @State private var loadingPhoto = false
+    @State private var photoError: String?
+    @State private var choosingSong = false
+    @State private var songRevision = 0
+    @State private var hasLoadedPhoto = false
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.displayScale) private var displayScale
+    private var shareItem: PhotoShareItem { selectedItem ?? item }
+
+    private struct PreviewContent: Equatable {
+        let revision: Int
+        let format: ShareCardFormat
+        let isVideo: Bool
+    }
+
+    private struct PreviewRequest: Equatable {
+        let content: PreviewContent
+        let scale: CGFloat
+    }
+
+    private var previewContent: PreviewContent? {
+        guard loaded, photo != nil, !isVideo || video.player == nil else { return nil }
+        return PreviewContent(revision: previewRevision, format: format, isVideo: isVideo)
+    }
+
+    private var previewImage: UIImage? {
+        guard let previewContent, renderedPreview?.request.content == previewContent else { return nil }
+        return renderedPreview?.image
+    }
 
     @MainActor
     static func present(_ item: PhotoShareItem, photo: UIImage? = nil) {
         ShareSheetPresenter.present { close in PhotoShareView(item: item, onClose: close, preloaded: photo) }
     }
 
+    @MainActor static func presentComposer() {
+        present(PhotoShareItem(photoID: "", takenAt: Date(), song: nil, isCustom: true))
+    }
+
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 24) {
-                    Group {
-                        if isVideo, let player = video.player {
-                            VideoPlayer(player: player)
-                                .aspectRatio(format.size.width / format.size.height, contentMode: .fit)
-                                .clipShape(RoundedRectangle(cornerRadius: 20))
-                                .accessibilityLabel("書き出した動画のプレビュー")
-                        } else {
-                            ShareCardPreviewImage(image: image, format: format)
+            GeometryReader { geometry in
+                ScrollView {
+                    VStack(spacing: isVideo ? 12 : 20) {
+                        Picker("共有するもの", selection: $isVideo) {
+                            Label("写真", systemImage: "photo").tag(false)
+                            Label("動画", systemImage: "video").tag(true)
                         }
+                        .pickerStyle(.segmented)
+                        .padding(.horizontal, 20)
+                        .disabled(video.exporting)
+                        .accessibilityIdentifier("share.media")
+                        if loaded, photo == nil, shareItem.photoID.isEmpty {
+                            ContentUnavailableView("好きな写真と、好きな曲を", systemImage: "photo.on.rectangle", description: Text("下のボタンから写真と楽曲を選んでください。"))
+                                .frame(height: min(geometry.size.height * 0.32, 220))
+                        } else if loaded, photo == nil {
+                            ContentUnavailableView {
+                                Label("写真を読み込めませんでした", systemImage: "photo.badge.exclamationmark")
+                            } description: {
+                                Text("写真へのアクセスや、元の写真を確認してください。")
+                            } actions: {
+                                Button("再読み込み") { hasLoadedPhoto = false; Task { await load() } }.buttonStyle(.bordered)
+                            }
+                        } else {
+                            SharePreviewStage(format: format, height: min(geometry.size.height * (isVideo ? 0.36 : 0.52), isVideo ? 270 : 350)) { size in
+                                let request = previewRequest(for: size)
+                                preview.task(id: request) { renderPreview(request) }
+                            }
+                        }
+                        VStack(spacing: 12) {
+                            selections
+                            if let photoError { Text(photoError).font(.caption).foregroundStyle(.red).frame(maxWidth: .infinity, alignment: .leading) }
+                            if isVideo, video.output == nil {
+                                PhotoVideoPreviewControls(video: video, item: shareItem)
+                                    .disabled(loadingPhoto || !loaded || video.importingAudio)
+                            }
+                            if !isVideo {
+                                ShareEditorSection(title: "レイアウト") { ShareFormatPicker(format: $format) }
+                            }
+                            if isVideo {
+                                if video.output != nil {
+                                    Label("動画の準備ができました", systemImage: "checkmark.circle.fill")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.green)
+                                        .accessibilityIdentifier("photo.video.ready")
+                                }
+                                PhotoVideoOptions(video: video, item: shareItem, format: $format)
+                                if video.output != nil, video.audioURL == nil, let song = shareItem.song {
+                                    PhotoVideoInstagramHelp(song: song, start: video.startSeconds)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 20)
                     }
-                        .frame(maxHeight: 460)
-                        .padding(.horizontal, format == .square ? 24 : 60)
-                    Picker("形", selection: $format) {
-                        ForEach(ShareCardFormat.allCases) { Text($0.label).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(.horizontal, 20)
-                    .disabled(video.exporting)
-                    Picker("出力", selection: $isVideo) {
-                        Text("画像").tag(false)
-                        Text("動画").tag(true)
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(.horizontal, 20)
-                    .disabled(video.exporting)
-                    if isVideo { PhotoVideoOptions(video: video, item: item) }
+                    .padding(.top, 8)
+                    .padding(.bottom, 24)
                 }
-                .padding(.vertical, 16)
+                .scrollDismissesKeyboard(.interactively)
             }
             .background(Color(uiColor: .systemGroupedBackground))
             .safeAreaInset(edge: .bottom) {
                 if isVideo {
-                    PhotoVideoActions(video: video, item: item, photo: photo, artwork: artwork, tint: tint, format: format)
+                    PhotoVideoActions(video: video, item: shareItem, photo: photo, artwork: artwork, tint: tint, format: format)
+                        .disabled(loadingPhoto || !loaded || video.importingAudio)
                 } else {
-                Button {
-                    if let image { ActivityShare.present(image: image, title: item.shareTitle, url: item.song?.url) }
-                } label: {
-                    Label(item.song?.url == nil ? "画像を共有" : "画像とリンクを共有", systemImage: "square.and.arrow.up")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .disabled(image == nil)
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
-                .background(Color(uiColor: .systemGroupedBackground))
+                    ShareEditorFooter {
+                        Button {
+                            imageShareRequest = previewContent
+                        } label: {
+                            SharePrimaryLabel(title: imageShareRequest == nil ? "写真を共有" : "画像を準備中…")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.large)
+                        .disabled(previewImage == nil || loadingPhoto || imageShareRequest != nil)
+                        .accessibilityIdentifier("share.image.send")
+                        Text(shareItem.song?.url == nil ? "写真を画像として共有します" : "曲の情報とApple Musicのリンクを添えて")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
-            .navigationTitle("写真を共有")
+            .navigationTitle("写真と音楽を共有")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("閉じる", action: onClose) }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("閉じる", systemImage: "xmark", action: onClose)
+                        .labelStyle(.iconOnly)
+                        .foregroundStyle(.secondary)
+                        .tint(Color.secondary)
+                        .accessibilityIdentifier("share.close")
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完了") { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil) }
+                }
             }
         }
-        .task { await load() }
-        .task(id: isVideo) { if isVideo { await video.prepare(item) } }
-        .onChange(of: format) { render(); video.invalidate() }
+        .tint(.pink)
+        .task(id: songRevision) { await load() }
+        .task(id: imageShareRequest) { if let imageShareRequest { shareImage(imageShareRequest) } }
+        .task(id: "\(isVideo)-\(songRevision)") { if isVideo { await video.prepare(shareItem) } }
+        .task(id: selectedPhoto) { if let selectedPhoto { await loadSelectedPhoto(selectedPhoto) } }
+        .sheet(isPresented: $choosingSong) {
+            ShareSongPicker { song, duration in
+                let previous = shareItem
+                selectedItem = PhotoShareItem(photoID: previous.photoID, takenAt: previous.takenAt, song: song,
+                                              songDurationMs: duration, isCustom: true)
+                video.stop()
+                video = PhotoVideoShare()
+                renderedPreview = nil
+                artwork = nil
+                loaded = false
+                songRevision += 1
+                choosingSong = false
+            }
+        }
+        .onChange(of: format) { video.invalidate() }
         .onChange(of: video.configuration) { video.invalidate() }
-        .onChange(of: isVideo) { if !isVideo { video.player?.pause() } }
+        .onChange(of: isVideo) {
+            if !isVideo { video.player?.pause(); video.preview.stop() }
+        }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { video.cancel(); video.player?.pause() }
+            if phase != .active { video.preview.stop(); video.player?.pause() }
+            if phase == .background { video.cancel() }
         }
         .onDisappear { video.stop() }
         .interactiveDismissDisabled(video.exporting)
         .alert("動画の共有", isPresented: Binding(get: { video.error != nil }, set: { if !$0 { video.error = nil } })) {
             Button("閉じる", role: .cancel) { video.error = nil }
         } message: { Text(video.error ?? "") }
+        .alert("楽曲の試聴", isPresented: Binding(get: { video.preview.error != nil }, set: { if !$0 { video.preview.error = nil } })) {
+            Button("閉じる", role: .cancel) { video.preview.error = nil }
+        } message: { Text(video.preview.error ?? "") }
+    }
+
+    @ViewBuilder private var preview: some View {
+        if isVideo, let player = video.player {
+            VideoPlayer(player: player)
+                .aspectRatio(format.size.width / format.size.height, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 18))
+                .accessibilityLabel("書き出した動画のプレビュー")
+                .accessibilityIdentifier("photo.video.exportedPreview")
+        } else if isVideo, let previewImage {
+            PhotoVideoPreviewCard(video: video, item: shareItem, artwork: artwork, tint: tint,
+                                  format: format, background: previewImage, bright: brightForeground)
+        } else {
+            ShareCardPreviewImage(image: previewImage, format: format)
+        }
     }
 
     private func load() async {
+        loaded = false
         // ストーリーズの縦 1920px が埋まる大きさで読む
-        artwork = await ShareArtworkLoader.image(item.song?.artworkURL, trackID: item.song?.trackID, pixels: 360)
-        if let preloaded {
-            photo = preloaded
-        } else {
-            photo = await WalkPhotos.image(id: item.photoID, side: 640)
+        let current = shareItem
+        let cover = await ShareArtworkLoader.image(current.song?.artworkURL, trackID: current.song?.trackID, pixels: 360)
+        guard !Task.isCancelled else { return }
+        artwork = cover
+        if !hasLoadedPhoto {
+            let initialPhoto: UIImage?
+            if let preloaded {
+                initialPhoto = preloaded
+            } else if !current.photoID.isEmpty {
+                initialPhoto = await WalkPhotos.image(id: current.photoID, targetSize: CGSize(width: 1920, height: 1920), contentMode: .aspectFill)
+            } else {
+                initialPhoto = nil
+            }
+            guard !Task.isCancelled else { return }
+            if !hasLoadedPhoto {
+                setPhoto(initialPhoto)
+                hasLoadedPhoto = true
+            }
         }
-        tint = ShareTint.color(of: artwork, fallbackKey: item.song?.title ?? item.photoID)
+        tint = ShareTint.color(of: artwork, fallbackKey: current.song?.title ?? current.photoID)
+        previewRevision &+= 1
         loaded = true
-        render()
         #if DEBUG
-        if videoDemo {
+        if videoDemo, songRevision == 0 {
             let demoFolder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("PhotoVideoDemo")
             video.useDemo(lines: PhotoVideoShareDemo.lines, motion: PhotoVideoShareDemo.motion,
                           audio: try? PhotoVideoShareDemo.audio(in: demoFolder))
+            if ShareEditorDemo.isEnabled { video.durationSeconds = 5 }
             isVideo = true
         }
         #endif
     }
 
-    private func render() {
-        guard loaded else { return }
-        image = ShareCardRenderer.image(PhotoShareCard(item: item, photo: photo, artwork: artwork, tint: tint, format: format),
-                                        format: format)
+    private func setPhoto(_ image: UIImage?) {
+        guard photo !== image else { return }
+        photo = image
+        brightForeground = image.map { ShareTint.isBright($0, bottom: 0.3) } ?? false
+        renderedPreview = nil
+    }
+
+    private func makeCard(format: ShareCardFormat) -> PhotoShareCard {
+        PhotoShareCard(item: shareItem, photo: photo, artwork: artwork, tint: tint,
+                       format: format, brightForeground: brightForeground)
+    }
+
+    private func previewRequest(for size: CGSize) -> PreviewRequest? {
+        guard let previewContent,
+              let scale = ShareCardRenderer.previewScale(fitting: size, format: previewContent.format, displayScale: displayScale) else { return nil }
+        return PreviewRequest(content: previewContent, scale: scale)
+    }
+
+    private func renderPreview(_ request: PreviewRequest?) {
+        guard !Task.isCancelled else { return }
+        guard let request, request.content == previewContent else {
+            if previewContent == nil { renderedPreview = nil }
+            return
+        }
+        guard renderedPreview?.request != request else { return }
+        let format = request.content.format
+        let card = makeCard(format: format)
+        let image: UIImage?
+        if request.content.isVideo {
+            image = ShareCardRenderer.image(card.background, format: format, scale: request.scale)
+        } else {
+            image = ShareCardRenderer.image(card, format: format, scale: request.scale)
+        }
+        if let image { renderedPreview = (request, image) }
+        #if DEBUG
+        profileRaster(image, purpose: request.content.isVideo ? "videoPreview" : "photoPreview")
+        #endif
+    }
+
+    private func shareImage(_ request: PreviewContent) {
+        defer { if imageShareRequest == request { imageShareRequest = nil } }
+        guard !Task.isCancelled, request == previewContent, !request.isVideo, !loadingPhoto else { return }
+        let image: UIImage?
+        if let renderedPreview, renderedPreview.request.content == request,
+           renderedPreview.request.scale == ShareCardRenderer.exportScale {
+            image = renderedPreview.image
+        } else {
+            image = ShareCardRenderer.image(makeCard(format: request.format), format: request.format)
+        }
+        guard !Task.isCancelled else { return }
+        guard let image else {
+            TopBanner.shared.error("共有する写真を準備できませんでした")
+            return
+        }
+        #if DEBUG
+        profileRaster(image, purpose: "photoExport")
+        #endif
+        ActivityShare.present(image: image, title: shareItem.shareTitle, url: shareItem.song?.url)
+    }
+
+    #if DEBUG
+    private static let profilesRasters = ProcessInfo.processInfo.arguments.contains("--profile-photo-share")
+
+    private func profileRaster(_ image: UIImage?, purpose: String) {
+        guard Self.profilesRasters, let image = image?.cgImage else { return }
+        AppEventLog.record("photoShareRaster", "purpose=\(purpose) width=\(image.width) height=\(image.height) bytes=\(image.bytesPerRow * image.height)")
+    }
+    #endif
+
+    private var selections: some View {
+        VStack(spacing: 0) {
+            PhotosPicker(selection: $selectedPhoto, matching: .images, preferredItemEncoding: .current) {
+                selectionRow(title: photo == nil ? "写真を選ぶ" : "写真を変更", subtitle: loadingPhoto ? "読み込み中…" : "写真ライブラリから", symbol: "photo", thumbnail: photo)
+                    .overlay(alignment: .trailing) { if loadingPhoto { ProgressView().padding(.trailing, 36) } }
+            }
+            .accessibilityIdentifier("share.photo.choose")
+            Divider().padding(.leading, 62)
+            Button { choosingSong = true; video.preview.stop(); video.player?.pause() } label: {
+                selectionRow(title: shareItem.song?.title ?? "楽曲を選ぶ", subtitle: shareItem.song?.subtitle ?? "曲名・アーティスト名で検索", symbol: "music.note", thumbnail: artwork)
+            }
+            .accessibilityIdentifier("share.song.choose")
+        }
+        .buttonStyle(.plain)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+        .disabled(video.exporting || loadingPhoto || !loaded)
+    }
+
+    private func selectionRow(title: String, subtitle: String, symbol: String, thumbnail: UIImage?) -> some View {
+        HStack(spacing: 12) {
+            Group {
+                if let thumbnail { Image(uiImage: thumbnail).resizable().scaledToFill() }
+                else { Image(systemName: symbol).foregroundStyle(.pink).frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.pink.opacity(0.08)) }
+            }
+            .frame(width: 40, height: 40).clipShape(RoundedRectangle(cornerRadius: 8))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
+                Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+        }
+        .padding(12).contentShape(Rectangle())
+    }
+
+    private func loadSelectedPhoto(_ selection: PhotosPickerItem) async {
+        loadingPhoto = true
+        photoError = nil
+        video.preview.stop()
+        video.player?.pause()
+        defer { if selectedPhoto == selection { loadingPhoto = false } }
+        do {
+            guard let imported = try await selection.loadTransferable(type: SharePhotoImport.self) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            guard !Task.isCancelled, selectedPhoto == selection else { return }
+            let previous = shareItem
+            selectedItem = PhotoShareItem(photoID: selection.itemIdentifier ?? UUID().uuidString, takenAt: Date(), song: previous.song,
+                                          songPositionMs: previous.songPositionMs, songDurationMs: previous.songDurationMs, isCustom: true)
+            setPhoto(imported.image)
+            hasLoadedPhoto = true
+            previewRevision &+= 1
+            video.invalidate()
+        } catch {
+            guard !Task.isCancelled, selectedPhoto == selection else { return }
+            photoError = "写真を読み込めませんでした。別の写真を選ぶか、もう一度お試しください。"
+            selectedPhoto = nil
+            loadingPhoto = false
+        }
+    }
+}
+
+private struct SharePhotoImport: Transferable {
+    let image: UIImage
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .image) { file in
+            try decode { ArtworkCache.downsample(file: file.file, pixels: 1920) }
+        }
+        DataRepresentation(importedContentType: .image) { data in
+            try decode { ArtworkCache.downsample(data, pixels: 1920) }
+        }
+    }
+
+    private static func decode(_ load: () -> UIImage?) throws -> Self {
+        try Task.checkCancellation()
+        guard let image = load() else { throw CocoaError(.fileReadCorruptFile) }
+        try Task.checkCancellation()
+        return Self(image: image)
     }
 }

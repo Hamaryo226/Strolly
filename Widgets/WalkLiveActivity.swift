@@ -16,7 +16,7 @@ struct WalkLiveActivity: Widget {
             let state = context.state
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    WalkArtwork(version: state.artworkVersion, size: 52)
+                    WalkArtwork(state: state, size: 52)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     VStack(alignment: .trailing, spacing: 2) {
@@ -46,7 +46,7 @@ struct WalkLiveActivity: Widget {
                     }
                 }
             } compactLeading: {
-                WalkArtwork(version: state.artworkVersion, size: 22)
+                WalkArtwork(state: state, size: 22)
             } compactTrailing: {
                 Text(state.distanceText).font(.caption.monospacedDigit()).foregroundStyle(.pink)
             } minimal: {
@@ -63,7 +63,7 @@ private struct WalkLockScreenView: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            WalkArtwork(version: state.artworkVersion, size: 56)
+            WalkArtwork(state: state, size: 56)
             VStack(alignment: .leading, spacing: 2) {
                 Text(state.title ?? "曲を聴きながら歩いています").font(.headline).lineLimit(1)
                 if let artist = state.artist {
@@ -97,14 +97,15 @@ private struct PlayPauseButton: View {
     }
 }
 
-/// 共有フォルダのジャケット（アプリが小さくして置いたもの）。version はジャケットが変わったときの描き直し用
+/// 共有フォルダにある、この曲のジャケット。
 private struct WalkArtwork: View {
-    let version: Int
+    let state: WalkActivityAttributes.ContentState
     let size: CGFloat
 
     var body: some View {
+        let file = state.artworkFile ?? (state.artworkVersion > 0 ? "artwork.jpg" : nil)
         Group {
-            if let url = WidgetData.folder?.appendingPathComponent("artwork.jpg"),
+            if let file, let url = WidgetData.folder?.appendingPathComponent(file),
                let image = UIImage(contentsOfFile: url.path) {
                 Image(uiImage: image).resizable().scaledToFill()
             } else {
@@ -114,6 +115,6 @@ private struct WalkArtwork: View {
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: size * 0.18, style: .continuous))
-        .id(version)
+        .id(file)
     }
 }

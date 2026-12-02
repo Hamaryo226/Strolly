@@ -16,17 +16,16 @@ enum WalkActivity {
         static var isEnabled: Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
     }
 
-    private static var activity: Activity<WalkActivityAttributes>?
+    // 最初の更新または終了操作で、アプリを終了する前から残っている表示を引き継ぐ。
+    private static var activity = Activity<WalkActivityAttributes>.activities.first {
+        $0.activityState == .active || $0.activityState == .stale
+    }
     private static var sent: State?
     private static var wasPlaying: Bool?
-    private static var artworkVersion = 0
     private static var endTask: Task<Void, Never>?
+    private static var updateTask: Task<Void, Never>?
+    private static var pendingUpdate: State?
     private static let idleLimit: Duration = .seconds(10 * 60)
-
-    /// 起動したとき。前に動いていたもの（アプリが終了しても残ることがある）を引き継ぐ
-    static func resume() {
-        activity = Activity<WalkActivityAttributes>.activities.first { $0.activityState == .active || $0.activityState == .stale }
-    }
 
     static func update(_ data: WidgetData) {
         guard Settings.isEnabled else {
@@ -34,7 +33,7 @@ enum WalkActivity {
             return
         }
         let state = State(title: data.title, artist: data.artist, isPlaying: data.isPlaying, todaySongs: data.todaySongs,
-                          todayMeters: data.todayMeters, artworkVersion: artworkVersion)
+                          todayMeters: data.todayMeters, artworkVersion: 0, artworkFile: data.artworkFile)
         let startedPlaying = data.isPlaying && wasPlaying != true
         wasPlaying = data.isPlaying
 
@@ -48,6 +47,7 @@ enum WalkActivity {
         guard let activity, activity.activityState == .active || activity.activityState == .stale else {
             // 動いていない（まだ始めていない・終えた・ロック画面で消された）。再生を始めたときだけ始める
             self.activity = nil
+            clearPendingUpdates()
             guard startedPlaying, ActivityAuthorizationInfo().areActivitiesEnabled else { return }
             self.activity = try? Activity.request(attributes: WalkActivityAttributes(startedAt: Date()),
                                                   content: ActivityContent(state: state, staleDate: nil))
@@ -56,16 +56,15 @@ enum WalkActivity {
         }
         guard state != sent else { return }
         sent = state
-        Task { await activity.update(ActivityContent(state: state, staleDate: nil)) }
-    }
-
-    /// ジャケットの画像を書き直したとき（同じファイル名なので、描き直してもらう）
-    static func artworkChanged() {
-        artworkVersion += 1
-        guard let activity, var state = sent else { return }
-        state.artworkVersion = artworkVersion
-        sent = state
-        Task { await activity.update(ActivityContent(state: state, staleDate: nil)) }
+        pendingUpdate = state
+        guard updateTask == nil else { return }
+        updateTask = Task {
+            while let state = pendingUpdate, !Task.isCancelled, self.activity?.id == activity.id {
+                pendingUpdate = nil
+                await activity.update(ActivityContent(state: state, staleDate: nil))
+            }
+            if !Task.isCancelled { updateTask = nil }
+        }
     }
 
     /// 今出ているものを終える（設定でオフにしたとき・一時停止が続いたとき）
@@ -75,7 +74,14 @@ enum WalkActivity {
         guard let activity else { return }
         self.activity = nil
         sent = nil
+        clearPendingUpdates()
         Task { await activity.end(nil, dismissalPolicy: .immediate) }
+    }
+
+    private static func clearPendingUpdates() {
+        updateTask?.cancel()
+        updateTask = nil
+        pendingUpdate = nil
     }
 
     private static func scheduleEnd() {

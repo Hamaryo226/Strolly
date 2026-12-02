@@ -28,7 +28,7 @@ public struct GeoPoint: Sendable, Hashable, Codable {
 }
 
 /// 時刻付きの座標。位置サンプルにも、切り出したルートの点にも使う
-public struct TimedCoordinate: Sendable, Equatable, Codable {
+public struct TimedCoordinate: Sendable, Hashable, Codable {
     public var timestamp: Date
     public var coordinate: GeoPoint
 
@@ -139,14 +139,16 @@ public struct PlayRoute: Sendable, Equatable, Codable {
 
     /// ルートを囲む範囲（南西・北東）。カメラを合わせるときに使う
     public var bounds: (southWest: GeoPoint, northEast: GeoPoint)? {
-        let all = segments.flatMap { $0.points.map(\.coordinate) }
-        guard let first = all.first else { return nil }
+        guard let first = segments.first(where: { !$0.points.isEmpty })?.points.first?.coordinate else { return nil }
         var sw = first, ne = first
-        for p in all {
-            sw.latitude = min(sw.latitude, p.latitude)
-            sw.longitude = min(sw.longitude, p.longitude)
-            ne.latitude = max(ne.latitude, p.latitude)
-            ne.longitude = max(ne.longitude, p.longitude)
+        for segment in segments {
+            for point in segment.points {
+                let coordinate = point.coordinate
+                sw.latitude = min(sw.latitude, coordinate.latitude)
+                sw.longitude = min(sw.longitude, coordinate.longitude)
+                ne.latitude = max(ne.latitude, coordinate.latitude)
+                ne.longitude = max(ne.longitude, coordinate.longitude)
+            }
         }
         return (sw, ne)
     }
