@@ -28,7 +28,8 @@ final class RailEdgeIndexTests: XCTestCase {
                                      longitude: 139 + Double(index % 7 - 3) * 0.00083)
                 let all = network.nearest(to: query, count: 8)
                 let closest = network.nearest(to: query)
-                for radius in [0.0, closest?.distance ?? 0, 60, 120, 200] {
+                let radii: [Double] = [0, closest?.distance ?? 0, 60, 120, 200]
+                for radius in radii {
                     XCTAssertEqual(network.nearest(to: query, count: 8, within: radius), all.filter { $0.distance <= radius })
                     XCTAssertEqual(network.nearest(to: query, within: radius), closest.flatMap { $0.distance <= radius ? $0 : nil })
                 }

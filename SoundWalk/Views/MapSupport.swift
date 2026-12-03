@@ -29,8 +29,6 @@ struct PlayOverlay: Identifiable, Equatable, Sendable {
     /// ルートが変わった時刻（道沿い補正）。同じかどうかの比べ合いは、これと番号・色だけで行う
     /// （ルートの点を全部比べると、地図を描き直すたびに重い）
     let version: Date?
-    /// 移動があったか（その場で止まって聴いた曲は false）
-    let hasMovement: Bool
 
     static func == (a: PlayOverlay, b: PlayOverlay) -> Bool {
         a.id == b.id && a.version == b.version && a.color == b.color
@@ -40,7 +38,6 @@ struct PlayOverlay: Identifiable, Equatable, Sendable {
          startPointIndex: Int?, middlePointIndex: Int?) {
         version = record.routeVersion
         lines = geometry.lines
-        hasMovement = geometry.hasMovement
         id = record.playID
         trackID = record.trackID
         title = record.title
@@ -83,12 +80,11 @@ extension PlayRoute {
 
     /// 曲を選んで詳細を見るときのカメラ位置。シークバーを動かしたときのピンの動きが見やすいよう、
     /// 移動の範囲が小さいほど寄る（その場で聴いた曲は通り1本ほどが見える高さ）
-    var detailCameraPosition: MapCameraPosition? {
-        guard let bounds else { return nil }
+    static func detailCameraPosition(for bounds: (southWest: GeoPoint, northEast: GeoPoint)) -> MapCameraPosition? {
         let span = bounds.southWest.distance(to: bounds.northEast)
         // 範囲が小さいほど余白も詰める（大きい範囲は周りの道も見えるように少し余白を取る）
         let padding = span < 300 ? 0.12 : span < 1000 ? 0.2 : 0.3
-        return Self.cameraPosition(for: [self], padding: padding, minimumMeters: 60)
+        return Self.cameraPosition(forBounds: [bounds], padding: padding, minimumMeters: 60)
     }
 
     /// 複数のルートがまとめて収まるカメラ位置

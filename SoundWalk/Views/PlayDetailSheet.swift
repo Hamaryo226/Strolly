@@ -1,20 +1,6 @@
 import SoundWalkCore
 import SwiftUI
 
-struct PlayDetailFacts: Sendable {
-    let distanceMeters: Double
-    let pausePositions: [Int]
-    let hasUnknownStretch: Bool
-    let hasApproximateEdges: Bool
-
-    init(route: PlayRoute) {
-        distanceMeters = route.distanceMeters
-        pausePositions = route.segments.dropLast().map(\.songEndMs)
-        hasUnknownStretch = route.unknownStretchCount > 0
-        hasApproximateEdges = route.hasApproximateEdges
-    }
-}
-
 /// 曲詳細。シークバーを動かすと、その瞬間にいた地点にマップ上のピンが移動する。
 /// マップ上で選択中のルートをタップすると、逆にシークバーがその地点の曲内位置に合う（MapScreen側で処理）。
 /// まとまりから開いたときは、下の点（1曲で1つ）でまとまりの中の曲を切り替えられる。
@@ -36,7 +22,7 @@ struct PlayDetailSheet: View {
                 .id(overlay.id)
                 .transition(.blurReplace)
             // その場で聴いた曲（移動がない）は、どこを動かしても同じ地点なのでシークバーを出さない
-            if overlay.hasMovement {
+            if facts.hasMovement {
                 seekBar
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }

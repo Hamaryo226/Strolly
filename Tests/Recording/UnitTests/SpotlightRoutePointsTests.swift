@@ -5,6 +5,30 @@ import XCTest
 
 @MainActor
 final class SpotlightRoutePointsTests: XCTestCase {
+    func testMiddleUsesTheStoredPointOrderAcrossSegments() throws {
+        let json = """
+        {"hasApproximateEdges":true,"segments":[
+          {"songStartMs":0,"songEndMs":1000,"points":[
+            {"timestamp":0,"coordinate":{"latitude":35,"longitude":139}},
+            {"timestamp":1,"coordinate":{"latitude":36,"longitude":140}}]},
+          {"songStartMs":1000,"songEndMs":2000,"points":[]},
+          {"songStartMs":2000,"songEndMs":3000,"points":[
+            {"timestamp":5,"coordinate":{"latitude":37,"longitude":141}},
+            {"timestamp":6,"coordinate":{"latitude":38,"longitude":142}},
+            {"timestamp":7,"coordinate":{"latitude":39,"longitude":143}}]}]}
+        """
+        let data = Data(json.utf8)
+        let decoded = try JSONDecoder().decode(PlayRoute.self, from: data)
+        let points = decoded.segments.flatMap(\.points)
+        XCTAssertEqual(SpotlightRoutePoints.middle(of: data), points[points.count / 2].coordinate)
+        XCTAssertEqual(SpotlightRoutePoints.middle(of: data), GeoPoint(latitude: 37, longitude: 141))
+        XCTAssertNil(SpotlightRoutePoints.middle(of: Data(#"{"segments":[],"hasApproximateEdges":false}"#.utf8)))
+
+        let corrupt = Data(json.replacingOccurrences(of: #""timestamp":7"#, with: #""timestamp":"invalid""#).utf8)
+        XCTAssertThrowsError(try JSONDecoder().decode(PlayRoute.self, from: corrupt))
+        XCTAssertNil(SpotlightRoutePoints.middle(of: corrupt))
+    }
+
     func testLegacyCacheIsUpgradedAndReloadedWithTheRouteRevision() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

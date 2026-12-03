@@ -101,13 +101,54 @@ struct SpotlightRoutePoints: Equatable, Sendable {
     }
 
     static func middle(of data: Data?) -> GeoPoint? {
-        guard let data, let route = try? JSONDecoder().decode(PlayRoute.self, from: data) else { return nil }
-        var index = route.segments.reduce(0) { $0 + $1.points.count } / 2
-        for segment in route.segments {
-            if index < segment.points.count { return segment.points[index].coordinate }
-            index -= segment.points.count
+        guard let data else { return nil }
+        return (try? JSONDecoder().decode(RouteMidpoint.self, from: data))?.coordinate
+    }
+
+    /// バックアップのJSONをそのまま検証し、検索・通知に必要な1点だけを残す。
+    private struct RouteMidpoint: Decodable {
+        private enum RouteKey: String, CodingKey { case segments, hasApproximateEdges }
+        private enum SegmentKey: String, CodingKey { case songStartMs, songEndMs, points }
+        private enum PointKey: String, CodingKey { case timestamp, coordinate }
+        private enum CoordinateKey: String, CodingKey { case latitude, longitude }
+
+        let coordinate: GeoPoint?
+
+        init(from decoder: Decoder) throws {
+            let route = try decoder.container(keyedBy: RouteKey.self)
+            _ = try route.decode(Bool.self, forKey: .hasApproximateEdges)
+            var segments = try route.nestedUnkeyedContainer(forKey: .segments)
+            var pointLists: [any UnkeyedDecodingContainer] = []
+            var pointCount = 0
+            while !segments.isAtEnd {
+                let segment = try segments.nestedContainer(keyedBy: SegmentKey.self)
+                _ = try segment.decode(Int.self, forKey: .songStartMs)
+                _ = try segment.decode(Int.self, forKey: .songEndMs)
+                let points = try segment.nestedUnkeyedContainer(forKey: .points)
+                guard let count = points.count else { throw CocoaError(.coderReadCorrupt) }
+                if count > 0 {
+                    pointLists.append(points)
+                    pointCount += count
+                }
+            }
+
+            let target = pointCount / 2
+            var offset = 0
+            var middle: GeoPoint?
+            for var points in pointLists {
+                while !points.isAtEnd {
+                    let point = try points.nestedContainer(keyedBy: PointKey.self)
+                    // 以前の読み込みと同じく、採用しない点も欠けた時刻や座標があれば経路を無効とする。
+                    _ = try point.decode(Double.self, forKey: .timestamp)
+                    let position = try point.nestedContainer(keyedBy: CoordinateKey.self, forKey: .coordinate)
+                    let latitude = try position.decode(Double.self, forKey: .latitude)
+                    let longitude = try position.decode(Double.self, forKey: .longitude)
+                    if offset == target { middle = GeoPoint(latitude: latitude, longitude: longitude) }
+                    offset += 1
+                }
+            }
+            coordinate = middle
         }
-        return nil
     }
 
     static func load(in container: ModelContainer) -> Self {
